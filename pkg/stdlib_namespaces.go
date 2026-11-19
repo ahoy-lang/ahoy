@@ -28,11 +28,13 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 		"mkdirp": "fs_mkdirp", "write": "fs_write", "remove": "fs_remove",
 		"copy": "fs_copy", "rename": "fs_rename", "list": "fs_list",
 		"mtime": "fs_mtime", "read_text": "fs_read_text",
+		"read_bytes": "fs_read_bytes", "write_bytes": "fs_write_bytes",
 		"join": "path_join", "parent": "path_parent", "name": "path_name",
 		"ends_with": "path_ends_with",
 	},
 	"os": {
 		"cwd": "cwd", "exe_dir": "exe_dir", "spawn": "spawn_detached",
+		"capture": "exec_capture", "getenv": "env_get",
 		"pid_alive": "pid_alive", "kill": "proc_kill",
 		"open_folder": "open_folder", "errno": "errno",
 		"errno_str": "errno_str", "exit": "exit",

@@ -629,6 +629,11 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 	if cached, ok := gen.callAliasCache[fn]; ok {
 		return cached
 	}
+	// sb_text returns the builder's live buffer, not a fresh string. Treat
+	// it like a global/static alias so callers do not free the builder.
+	if fn == "sb_text" || fn == "ptr_str_at" || fn == "env_get" {
+		return callAliasInfo{isAlias: true, isStatic: true}
+	}
 	info := callAliasInfo{}
 	gen.callAliasCache[fn] = info
 	body, ok := gen.funcBodies[fn]
@@ -657,7 +662,11 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 			return
 		}
 		if n.Type == ahoy.NODE_VARIABLE_DECLARATION {
-			if n.Value != "" {
+			// A function-local `static` is persistent storage, not a fresh
+			// local: returning it must classify the call as an alias to
+			// immortal/static storage so callers do not free it. This is
+			// what makes a `static` registry accessor safe to share.
+			if n.Value != "" && !n.IsStatic {
 				locals[n.Value] = true
 			}
 		}

@@ -190,6 +190,7 @@ type CodeGenerator struct {
 	arrayMethods                  map[string]bool                         // Track which array methods are used
 	mathBuiltins                  map[string]bool                         // Track which math/geometry builtins are used
 	fsBuiltins                    map[string]bool                         // Track which fs/path/clock/proc stdlib builtins are used
+	sbBuiltins                    map[string]bool                         // Track which string-builder builtins are used
 	randHelperEmitted             bool                                    // rand/rand_range used: helpers emitted in final assembly
 	stringMethods                 map[string]bool                         // Track which string methods are used
 	dictMethods                   map[string]bool                         // Track which dict methods are used
@@ -409,6 +410,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		arrayMethods:          make(map[string]bool),
 		mathBuiltins:          make(map[string]bool),
 		fsBuiltins:            make(map[string]bool),
+		sbBuiltins:            make(map[string]bool),
 		stringMethods:         make(map[string]bool),
 		dictMethods:           make(map[string]bool),
 		hasMainFunc:           false,
@@ -623,6 +625,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// Generate the fs/path/clock/process stdlib builtins the program uses
 	gen.writeFsStdlibHelpers()
+
+	// Generate growable text-builder helpers the program uses
+	gen.writeSbStdlibHelpers()
 
 	// Random helpers (rand/rand_range), written once at top level
 	gen.writeRandHelperFunctions()
@@ -1003,6 +1008,45 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	if gen.fsBuiltins["fs_read_text"] {
 		gen.header.WriteString("char* ahoy_std_fs_read_text(const char* path);\n")
 	}
+	if gen.fsBuiltins["fs_read_bytes"] {
+		gen.header.WriteString("AhoyArray* ahoy_std_fs_read_bytes(const char* path);\n")
+	}
+	if gen.fsBuiltins["fs_write_bytes"] {
+		gen.header.WriteString("int ahoy_std_fs_write_bytes(const char* path, AhoyArray* bytes);\n")
+	}
+	if gen.fsBuiltins["exec_capture"] {
+		gen.header.WriteString("char* ahoy_std_exec_capture(const char* cmd);\n")
+	}
+	if gen.fsBuiltins["shell_quote"] {
+		gen.header.WriteString("char* ahoy_std_shell_quote(const char* text);\n")
+	}
+	if gen.fsBuiltins["clipboard_set"] {
+		gen.header.WriteString("void ahoy_std_clipboard_set(const char* text);\n")
+	}
+	if gen.fsBuiltins["env_get"] {
+		gen.header.WriteString("char* ahoy_std_env_get(const char* name);\n")
+	}
+	if gen.fsBuiltins["ptr_u8_at"] {
+		gen.header.WriteString("int ahoy_std_ptr_u8_at(void* p, int i);\n")
+	}
+	if gen.fsBuiltins["ptr_set_u8"] {
+		gen.header.WriteString("void ahoy_std_ptr_set_u8(void* p, int i, int v);\n")
+	}
+	if gen.fsBuiltins["ptr_i32_at"] {
+		gen.header.WriteString("int ahoy_std_ptr_i32_at(void* p, int i);\n")
+	}
+	if gen.fsBuiltins["ptr_set_i32"] {
+		gen.header.WriteString("void ahoy_std_ptr_set_i32(void* p, int i, int v);\n")
+	}
+	if gen.fsBuiltins["ptr_f32_at"] {
+		gen.header.WriteString("float ahoy_std_ptr_f32_at(void* p, int i);\n")
+	}
+	if gen.fsBuiltins["ptr_set_f32"] {
+		gen.header.WriteString("void ahoy_std_ptr_set_f32(void* p, int i, float v);\n")
+	}
+	if gen.fsBuiltins["ptr_str_at"] {
+		gen.header.WriteString("char* ahoy_std_ptr_str_at(void* p, int i);\n")
+	}
 	if gen.fsBuiltins["clock_string"] {
 		gen.header.WriteString("char* ahoy_std_clock_string(void);\n")
 	}
@@ -1026,6 +1070,35 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	}
 	if gen.fsBuiltins["open_folder"] {
 		gen.header.WriteString("int ahoy_std_open_folder(const char* path);\n")
+	}
+	if gen.sbBuiltins["sb_add"] || gen.sbBuiltins["sb_add_int"] || gen.sbBuiltins["sb_add_float"] {
+		gen.header.WriteString("void ahoy_std_sb_add(int h, const char* text);\n")
+	}
+	for _, name := range []string{"sb_new", "sb_add_int", "sb_add_float", "sb_text", "sb_length", "sb_clear", "sb_free", "sb_save"} {
+		if gen.sbBuiltins[name] {
+			switch name {
+			case "sb_new", "sb_text":
+				if name == "sb_new" {
+					gen.header.WriteString("int ahoy_std_sb_new(void);\n")
+				} else {
+					gen.header.WriteString("char* ahoy_std_sb_text(int h);\n")
+				}
+			case "sb_add":
+				gen.header.WriteString("void ahoy_std_sb_add(int h, const char* text);\n")
+			case "sb_add_int":
+				gen.header.WriteString("void ahoy_std_sb_add_int(int h, int value);\n")
+			case "sb_add_float":
+				gen.header.WriteString("void ahoy_std_sb_add_float(int h, double value);\n")
+			case "sb_length":
+				gen.header.WriteString("int ahoy_std_sb_length(int h);\n")
+			case "sb_clear":
+				gen.header.WriteString("void ahoy_std_sb_clear(int h);\n")
+			case "sb_free":
+				gen.header.WriteString("void ahoy_std_sb_free(int h);\n")
+			case "sb_save":
+				gen.header.WriteString("int ahoy_std_sb_save(int h, const char* path);\n")
+			}
+		}
 	}
 	gen.header.WriteString("\n")
 
@@ -4942,6 +5015,18 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 		// Function-local `static x: T = v` persists across calls (exe-dir
 		// cache, fs-listing cache, shader registries). Emit C `static` and
 		// never auto-free it; reassignments leak soundly (see above).
+		//
+		// Heap initializers (array/dict/object literals, f-strings, calls)
+		// are not C constant expressions, so a static initializer cannot be
+		// emitted inline. Those get a guarded init-once assignment instead:
+		//
+		//   static AhoyArray* xs;
+		//   static int xs__ahoy_static_ready = 0;
+		//   if (!xs__ahoy_static_ready) { xs__ahoy_static_ready = 1; xs = ...; }
+		//
+		// This is what lets Ahoy keep persistent registries/indexes/caches
+		// without a C header.
+		staticGuarded := false
 		if node.IsStatic {
 			if gen.currentFunction == "" {
 				// Global `static` is redundant (globals already persist);
@@ -4949,7 +5034,10 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			} else {
 				gen.markStaticVar(node.Value)
 				gen.escapingVars[node.Value] = true
-				gen.output.WriteString("static ")
+				staticGuarded = staticInitNeedsGuard(valueNode)
+				if !staticGuarded {
+					gen.output.WriteString("static ")
+				}
 			}
 		}
 
@@ -5141,8 +5229,9 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 
 			cType := gen.mapType(varType)
 
-			// Check if value is a switch expression
-			if valueNode.Type == ahoy.NODE_SWITCH_STATEMENT {
+			if staticGuarded {
+				gen.emitGuardedStaticDeclaration(node, cType, valueNode)
+			} else if valueNode.Type == ahoy.NODE_SWITCH_STATEMENT {
 				// Generate switch as expression (assign in each case)
 				gen.output.WriteString(cType)
 				gen.output.WriteString(" ")
@@ -5294,7 +5383,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			// and push promotion becomes a no-op for these arrays. Without
 			// this, literal statics are freed as heap (crash) or never freed
 			// (leak). Skipped for arena-routed literals (rewind reclaims).
-			if gen.currentFunction != "" && valueNode.Type == ahoy.NODE_ARRAY_LITERAL && !gen.lastArrayLiteralArena {
+			if gen.currentFunction != "" && valueNode.Type == ahoy.NODE_ARRAY_LITERAL && !gen.lastArrayLiteralArena && !node.IsStatic {
 				hasStrings := false
 				for _, el := range valueNode.Children {
 					if t := gen.inferType(el); t == "string" || t == "char*" {
@@ -8689,6 +8778,48 @@ func staticPrefix(node *ahoy.ASTNode) string {
 	return ""
 }
 
+// staticInitNeedsGuard reports whether a static declaration's initializer is
+// not a C constant expression and therefore needs the init-once guard (arrays,
+// dicts, object literals, concatenations, f-strings, calls). Literals that C
+// accepts directly keep the simple `static T x = v;` form.
+func staticInitNeedsGuard(n *ahoy.ASTNode) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type {
+	case ahoy.NODE_NUMBER, ahoy.NODE_BOOLEAN, ahoy.NODE_NULL_LITERAL:
+		return false
+	}
+	return true
+}
+
+// emitGuardedStaticDeclaration emits a function-local static whose initializer
+// cannot appear in a C static initializer. The value expression runs once, on
+// the first entry; later calls see the persistent object.
+func (gen *CodeGenerator) emitGuardedStaticDeclaration(node *ahoy.ASTNode, cType string, value *ahoy.ASTNode) {
+	name := node.Value
+	init := name + "__ahoy_static_ready"
+	gen.output.WriteString("static ")
+	gen.output.WriteString(cType)
+	gen.output.WriteString(" ")
+	gen.output.WriteString(name)
+	gen.output.WriteString(";\n")
+	gen.output.WriteString("static int ")
+	gen.output.WriteString(init)
+	gen.output.WriteString(" = 0;\n")
+	gen.output.WriteString("if (!")
+	gen.output.WriteString(init)
+	gen.output.WriteString(") {\n")
+	gen.output.WriteString("    ")
+	gen.output.WriteString(init)
+	gen.output.WriteString(" = 1;\n")
+	gen.output.WriteString("    ")
+	gen.output.WriteString(name)
+	gen.output.WriteString(" = ")
+	gen.generateNode(value)
+	gen.output.WriteString(";\n}\n")
+}
+
 // enterScope increments scope depth for tracking nested allocations
 func (gen *CodeGenerator) enterScope() {
 	gen.scopeDepth++
@@ -11109,10 +11240,27 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		gen.output.WriteString(" else if (__cp < 0x10000) { __s[0]=(char)(0xE0|(__cp>>12)); __s[1]=(char)(0x80|((__cp>>6)&0x3F)); __s[2]=(char)(0x80|(__cp&0x3F)); __n=3; }")
 		gen.output.WriteString(" else { __s[0]='?'; __n=1; } __s[__n]=0; __s; })")
 
+	case "sb_new", "sb_add", "sb_add_int", "sb_add_float",
+		"sb_text", "sb_length", "sb_clear", "sb_free", "sb_save":
+		gen.sbBuiltins[node.Value] = true
+		gen.output.WriteString("ahoy_std_")
+		gen.output.WriteString(node.Value)
+		gen.output.WriteString("(")
+		for i, child := range node.Children {
+			if i > 0 {
+				gen.output.WriteString(", ")
+			}
+			gen.generateNode(child)
+		}
+		gen.output.WriteString(")")
+
 	case "path_join", "path_parent", "path_name", "path_ends_with",
 		"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
 		"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
-		"fs_read_text",
+		"fs_read_text", "fs_read_bytes", "fs_write_bytes", "exec_capture",
+		"shell_quote", "clipboard_set", "env_get",
+		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
+		"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
 		"clock_string", "clock_ms", "cwd", "exe_dir",
 		"spawn_detached", "pid_alive", "proc_kill", "open_folder":
 		// Filesystem/path/clock/process stdlib: one C helper per
@@ -11120,7 +11268,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// use the ahoy_std_ prefix so they never collide with bell's
 		// glue.h (ahoy_fs_list et al. are static there).
 		gen.fsBuiltins[node.Value] = true
-		if node.Value == "fs_list" {
+		if node.Value == "fs_list" || node.Value == "fs_read_bytes" {
 			gen.arrayImpls = true
 		}
 		gen.output.WriteString("ahoy_std_")
@@ -14968,6 +15116,24 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		if node.Value == "fs_list" {
 			return "array[string]"
+		}
+		if node.Value == "fs_read_bytes" {
+			return "array[int]"
+		}
+		if node.Value == "sb_new" || node.Value == "sb_length" {
+			return "int"
+		}
+		if node.Value == "sb_text" || node.Value == "exec_capture" || node.Value == "shell_quote" || node.Value == "ptr_str_at" || node.Value == "env_get" {
+			return "string"
+		}
+		if node.Value == "ptr_f32_at" {
+			return "float"
+		}
+		if node.Value == "ptr_u8_at" || node.Value == "ptr_i32_at" {
+			return "int"
+		}
+		if node.Value == "sb_save" || node.Value == "fs_write_bytes" {
+			return "bool"
 		}
 		if node.Value == "fs_mtime" || node.Value == "spawn_detached" {
 			return "int"
@@ -20261,6 +20427,220 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("    snprintf(cmd, sizeof(cmd), \"xdg-open \\\"%s\\\" >/dev/null 2>&1 &\", p);\n")
 		gen.funcDecls.WriteString("#endif\n")
 		gen.funcDecls.WriteString("    return (system(cmd) == 0) ? 1 : 0;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+
+	// ---- shell quoting + clipboard ----
+	if use("shell_quote") {
+		gen.funcDecls.WriteString("char* ahoy_std_shell_quote(const char* text) {\n")
+		gen.funcDecls.WriteString("    const char* s = text ? text : \"\";\n")
+		gen.funcDecls.WriteString("    size_t n = 2, i; char* out; size_t o = 0;\n")
+		gen.funcDecls.WriteString("    for (i = 0; s[i]; i++) n += (s[i] == '\\'') ? 4 : 1;\n")
+		gen.funcDecls.WriteString("    out = (char*)malloc(n + 1); if (!out) return strdup(\"''\");\n")
+		gen.funcDecls.WriteString("    out[o++] = '\\'';\n")
+		gen.funcDecls.WriteString("    for (i = 0; s[i]; i++) {\n")
+		gen.funcDecls.WriteString("        if (s[i] == '\\'') { out[o++]='\\''; out[o++]='\\\\'; out[o++]='\\''; out[o++]='\\''; }\n")
+		gen.funcDecls.WriteString("        else out[o++] = s[i];\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    out[o++] = '\\''; out[o] = 0;\n")
+		gen.funcDecls.WriteString("    return out;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("clipboard_set") {
+		gen.funcDecls.WriteString("void ahoy_std_clipboard_set(const char* text) {\n")
+		gen.funcDecls.WriteString("    const char* t = text ? text : \"\";\n")
+		gen.funcDecls.WriteString("#if defined(RAYLIB_H)\n")
+		gen.funcDecls.WriteString("    SetClipboardText(t);\n")
+		gen.funcDecls.WriteString("#elif defined(SDL_clipboard_h_)\n")
+		gen.funcDecls.WriteString("    SDL_SetClipboardText(t);\n")
+		gen.funcDecls.WriteString("#elif defined(_WIN32)\n")
+		gen.funcDecls.WriteString("    { FILE* p = _popen(\"clip\", \"w\"); if (p) { fwrite(t, 1, strlen(t), p); _pclose(p); } }\n")
+		gen.funcDecls.WriteString("#else\n")
+		gen.funcDecls.WriteString("    { FILE* p = popen(\"wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null\", \"w\"); if (p) { fwrite(t, 1, strlen(t), p); pclose(p); } }\n")
+		gen.funcDecls.WriteString("#endif\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+
+	// ---- environment + raw pointer lanes ----
+	if use("env_get") {
+		gen.funcDecls.WriteString("char* ahoy_std_env_get(const char* name) {\n")
+		gen.funcDecls.WriteString("    const char* v = (name && name[0]) ? getenv(name) : NULL;\n")
+		gen.funcDecls.WriteString("    return strdup(v ? v : \"\");\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("ptr_u8_at") || use("ptr_set_u8") {
+		gen.funcDecls.WriteString("int ahoy_std_ptr_u8_at(void* p, int i) { return p ? (int)((unsigned char*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u8(void* p, int i, int v) { if (p) ((unsigned char*)p)[i] = (unsigned char)v; }\n\n")
+	}
+	if use("ptr_i32_at") || use("ptr_set_i32") {
+		gen.funcDecls.WriteString("int ahoy_std_ptr_i32_at(void* p, int i) { return p ? ((int*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i32(void* p, int i, int v) { if (p) ((int*)p)[i] = v; }\n\n")
+	}
+	if use("ptr_f32_at") || use("ptr_set_f32") {
+		gen.funcDecls.WriteString("float ahoy_std_ptr_f32_at(void* p, int i) { return p ? ((float*)p)[i] : 0.0f; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_f32(void* p, int i, float v) { if (p) ((float*)p)[i] = v; }\n\n")
+	}
+	if use("ptr_str_at") {
+		gen.funcDecls.WriteString("char* ahoy_std_ptr_str_at(void* p, int i) { if (!p) return \"\"; { char* s = ((char**)p)[i]; return s ? s : \"\"; } }\n\n")
+	}
+
+	// ---- binary file I/O: array[int] byte images ----
+	if use("fs_read_bytes") {
+		gen.funcDecls.WriteString("AhoyArray* ahoy_std_fs_read_bytes(const char* path) {\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    arr->length = 0; arr->capacity = 1;\n")
+		gen.funcDecls.WriteString("    arr->data = (intptr_t*)malloc(sizeof(intptr_t));\n")
+		gen.funcDecls.WriteString("    arr->types = (AhoyValueType*)malloc(sizeof(AhoyValueType));\n")
+		gen.funcDecls.WriteString("    arr->is_typed = 1; arr->element_type = AHOY_TYPE_INT;\n")
+		gen.funcDecls.WriteString("    {\n")
+		gen.funcDecls.WriteString("        FILE* f; long n; size_t got, i; unsigned char* tmp;\n")
+		gen.funcDecls.WriteString("        if (!path || !path[0]) return arr;\n")
+		gen.funcDecls.WriteString("        f = fopen(path, \"rb\"); if (!f) return arr;\n")
+		gen.funcDecls.WriteString("        fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);\n")
+		gen.funcDecls.WriteString("        if (n < 0) { fclose(f); return arr; }\n")
+		gen.funcDecls.WriteString("        if (n > 64 * 1024 * 1024) n = 64 * 1024 * 1024;\n")
+		gen.funcDecls.WriteString("        if (n < 1) n = 1;\n")
+		gen.funcDecls.WriteString("        arr->data = (intptr_t*)realloc(arr->data, (size_t)n * sizeof(intptr_t));\n")
+		gen.funcDecls.WriteString("        arr->types = (AhoyValueType*)realloc(arr->types, (size_t)n * sizeof(AhoyValueType));\n")
+		gen.funcDecls.WriteString("        tmp = (unsigned char*)malloc((size_t)n); if (!tmp) { fclose(f); return arr; }\n")
+		gen.funcDecls.WriteString("        got = fread(tmp, 1, (size_t)n, f); fclose(f);\n")
+		gen.funcDecls.WriteString("        for (i = 0; i < got; i++) { arr->data[i] = (intptr_t)tmp[i]; arr->types[i] = AHOY_TYPE_INT; }\n")
+		gen.funcDecls.WriteString("        arr->length = (int)got; arr->capacity = (int)(n > 0 ? n : 1);\n")
+		gen.funcDecls.WriteString("        free(tmp);\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    return arr;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("fs_write_bytes") {
+		gen.funcDecls.WriteString("int ahoy_std_fs_write_bytes(const char* path, AhoyArray* bytes) {\n")
+		gen.funcDecls.WriteString("    FILE* f; int i;\n")
+		gen.funcDecls.WriteString("    if (!path || !bytes) return 0;\n")
+		gen.funcDecls.WriteString("    f = fopen(path, \"wb\"); if (!f) return 0;\n")
+		gen.funcDecls.WriteString("    for (i = 0; i < bytes->length; i++) { unsigned char b = (unsigned char)(bytes->data[i] & 255); fwrite(&b, 1, 1, f); }\n")
+		gen.funcDecls.WriteString("    fclose(f); return 1;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+
+	// ---- synchronous command capture (tools, lint, probes) ----
+	if use("exec_capture") {
+		gen.funcDecls.WriteString("char* ahoy_std_exec_capture(const char* cmd) {\n")
+		gen.funcDecls.WriteString("    FILE* p; char* out; char* merged; size_t len = 0, n;\n")
+		gen.funcDecls.WriteString("    if (!cmd || !cmd[0]) return strdup(\"\");\n")
+		gen.funcDecls.WriteString("    merged = (char*)malloc(strlen(cmd) + 9);\n")
+		gen.funcDecls.WriteString("    if (!merged) return strdup(\"\");\n")
+		gen.funcDecls.WriteString("    sprintf(merged, \"(%s) 2>&1\", cmd);\n")
+		gen.funcDecls.WriteString("#ifdef _WIN32\n")
+		gen.funcDecls.WriteString("    p = _popen(merged, \"r\");\n")
+		gen.funcDecls.WriteString("#else\n")
+		gen.funcDecls.WriteString("    p = popen(merged, \"r\");\n")
+		gen.funcDecls.WriteString("#endif\n")
+		gen.funcDecls.WriteString("    free(merged);\n")
+		gen.funcDecls.WriteString("    if (!p) return strdup(\"\");\n")
+		gen.funcDecls.WriteString("    out = (char*)malloc(1024 * 1024 + 1);\n")
+		gen.funcDecls.WriteString("    if (!out) {\n")
+		gen.funcDecls.WriteString("#ifdef _WIN32\n        _pclose(p);\n#else\n        pclose(p);\n#endif\n        return strdup(\"\");\n    }\n")
+		gen.funcDecls.WriteString("    while (len < 1024 * 1024) {\n")
+		gen.funcDecls.WriteString("        n = fread(out + len, 1, 1024 * 1024 - len, p);\n")
+		gen.funcDecls.WriteString("        if (n == 0) break;\n")
+		gen.funcDecls.WriteString("        len += n;\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    out[len] = 0;\n")
+		gen.funcDecls.WriteString("#ifdef _WIN32\n    _pclose(p);\n#else\n    pclose(p);\n#endif\n")
+		gen.funcDecls.WriteString("    return out;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+}
+
+// writeSbStdlibHelpers emits the growable text-builder runtime behind the
+// sb_* builtins. A builder is a small integer handle into a fixed pool; the
+// buffer grows by doubling. sb_text returns the live buffer (copy it with
+// `"" + sb_text(h)` when it must survive another append).
+func (gen *CodeGenerator) writeSbStdlibHelpers() {
+	if len(gen.sbBuiltins) == 0 {
+		return
+	}
+	gen.funcDecls.WriteString("// Growable text builders (sb_*)\n")
+	gen.funcDecls.WriteString("#define AHOY_STD_SB_MAX 64\n")
+	gen.funcDecls.WriteString("static char* ahoy_std_sb_buf[AHOY_STD_SB_MAX];\n")
+	gen.funcDecls.WriteString("static int ahoy_std_sb_len[AHOY_STD_SB_MAX];\n")
+	gen.funcDecls.WriteString("static int ahoy_std_sb_cap[AHOY_STD_SB_MAX];\n")
+	if gen.sbBuiltins["sb_new"] {
+		gen.funcDecls.WriteString("int ahoy_std_sb_new(void) {\n")
+		gen.funcDecls.WriteString("    int i;\n")
+		gen.funcDecls.WriteString("    for (i = 0; i < AHOY_STD_SB_MAX; i++) {\n")
+		gen.funcDecls.WriteString("        if (!ahoy_std_sb_buf[i]) {\n")
+		gen.funcDecls.WriteString("            ahoy_std_sb_cap[i] = 1024;\n")
+		gen.funcDecls.WriteString("            ahoy_std_sb_buf[i] = (char*)malloc(1024);\n")
+		gen.funcDecls.WriteString("            ahoy_std_sb_buf[i][0] = 0;\n")
+		gen.funcDecls.WriteString("            ahoy_std_sb_len[i] = 0;\n")
+		gen.funcDecls.WriteString("            return i;\n")
+		gen.funcDecls.WriteString("        }\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    return -1;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_add"] || gen.sbBuiltins["sb_add_int"] || gen.sbBuiltins["sb_add_float"] {
+		gen.funcDecls.WriteString("void ahoy_std_sb_add(int h, const char* text) {\n")
+		gen.funcDecls.WriteString("    size_t need;\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h] || !text) return;\n")
+		gen.funcDecls.WriteString("    need = (size_t)ahoy_std_sb_len[h] + strlen(text) + 1;\n")
+		gen.funcDecls.WriteString("    while ((int)need > ahoy_std_sb_cap[h]) {\n")
+		gen.funcDecls.WriteString("        ahoy_std_sb_cap[h] *= 2;\n")
+		gen.funcDecls.WriteString("        ahoy_std_sb_buf[h] = (char*)realloc(ahoy_std_sb_buf[h], (size_t)ahoy_std_sb_cap[h]);\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    strcat(ahoy_std_sb_buf[h], text);\n")
+		gen.funcDecls.WriteString("    ahoy_std_sb_len[h] = (int)strlen(ahoy_std_sb_buf[h]);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_add_int"] {
+		gen.funcDecls.WriteString("void ahoy_std_sb_add_int(int h, int value) {\n")
+		gen.funcDecls.WriteString("    char tmp[32]; snprintf(tmp, sizeof(tmp), \"%d\", value);\n")
+		gen.funcDecls.WriteString("    ahoy_std_sb_add(h, tmp);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_add_float"] {
+		gen.funcDecls.WriteString("void ahoy_std_sb_add_float(int h, double value) {\n")
+		gen.funcDecls.WriteString("    char tmp[64]; size_t n;\n")
+		gen.funcDecls.WriteString("    snprintf(tmp, sizeof(tmp), \"%.3f\", value);\n")
+		gen.funcDecls.WriteString("    n = strlen(tmp);\n")
+		gen.funcDecls.WriteString("    while (n > 0 && tmp[n-1] == '0') tmp[--n] = 0;\n")
+		gen.funcDecls.WriteString("    if (n > 0 && tmp[n-1] == '.') tmp[--n] = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_std_sb_add(h, tmp);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_text"] {
+		gen.funcDecls.WriteString("char* ahoy_std_sb_text(int h) {\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h]) return \"\";\n")
+		gen.funcDecls.WriteString("    return ahoy_std_sb_buf[h];\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_length"] {
+		gen.funcDecls.WriteString("int ahoy_std_sb_length(int h) {\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX) return 0;\n")
+		gen.funcDecls.WriteString("    return ahoy_std_sb_len[h];\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_clear"] {
+		gen.funcDecls.WriteString("void ahoy_std_sb_clear(int h) {\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h]) return;\n")
+		gen.funcDecls.WriteString("    ahoy_std_sb_buf[h][0] = 0; ahoy_std_sb_len[h] = 0;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_free"] {
+		gen.funcDecls.WriteString("void ahoy_std_sb_free(int h) {\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX) return;\n")
+		gen.funcDecls.WriteString("    free(ahoy_std_sb_buf[h]); ahoy_std_sb_buf[h] = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_std_sb_len[h] = 0; ahoy_std_sb_cap[h] = 0;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if gen.sbBuiltins["sb_save"] {
+		gen.funcDecls.WriteString("int ahoy_std_sb_save(int h, const char* path) {\n")
+		gen.funcDecls.WriteString("    FILE* f; size_t len, wrote;\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h] || !path) return 0;\n")
+		gen.funcDecls.WriteString("    f = fopen(path, \"wb\"); if (!f) return 0;\n")
+		gen.funcDecls.WriteString("    len = strlen(ahoy_std_sb_buf[h]);\n")
+		gen.funcDecls.WriteString("    wrote = fwrite(ahoy_std_sb_buf[h], 1, len, f);\n")
+		gen.funcDecls.WriteString("    fclose(f); return (wrote == len) ? 1 : 0;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 }

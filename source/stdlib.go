@@ -358,6 +358,39 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	"fs_list":      {Name: "fs_list", Category: "builtin", MethodName: "fs_list", ReturnType: "array[string]", Params: "dir:string", Doc: "Sorted entry names of a directory (directories first); empty when unreadable"},
 	"fs_mtime":     {Name: "fs_mtime", Category: "builtin", MethodName: "fs_mtime", ReturnType: "int", Params: "path:string", Doc: "Modification time (seconds since epoch); 0 when unknown"},
 	"fs_read_text": {Name: "fs_read_text", Category: "builtin", MethodName: "fs_read_text", ReturnType: "string", Params: "path:string", Doc: "Reads a whole text file; '' when missing or unreadable (never null)"},
+	// Binary file I/O: byte arrays in, byte arrays out. The array is a
+	// fresh heap allocation (caller-owned like fs_list); missing files
+	// yield an empty array / false.
+	"fs_read_bytes":  {Name: "fs_read_bytes", Category: "builtin", MethodName: "fs_read_bytes", ReturnType: "array[int]", Params: "path:string", Doc: "Reads a whole file as bytes (array[int]); empty when missing/unreadable"},
+	"fs_write_bytes": {Name: "fs_write_bytes", Category: "builtin", MethodName: "fs_write_bytes", ReturnType: "bool", Params: "path:string, bytes:array[int]", Doc: "Writes bytes (array[int]) to a file, truncating; false on failure"},
+	// Synchronous command capture for tools (lint output, version probes).
+	// Unlike spawn_detached this waits for EOF before returning.
+	"exec_capture":  {Name: "exec_capture", Category: "builtin", MethodName: "exec_capture", ReturnType: "string", Params: "cmd:string", Doc: "Runs cmd through sh and returns merged stdout+stderr (capped 1 MiB); '' on failure"},
+	"shell_quote":   {Name: "shell_quote", Category: "builtin", MethodName: "shell_quote", ReturnType: "string", Params: "text:string", Doc: "Single-quotes a string for /bin/sh (safe with spaces and apostrophes)"},
+	"clipboard_set": {Name: "clipboard_set", Category: "builtin", MethodName: "clipboard_set", ReturnType: "void", Params: "text:string", Doc: "Copies text to the OS clipboard (raylib/SDL when linked, shell fallback otherwise)"},
+	// Raw C pointer access. These are deliberately unchecked low-level
+	// operations for FFI buffers, pak records and mesh lanes; keep them in
+	// unsafe/known-size code. Index is in elements of the pointed type.
+	"ptr_u8_at":   {Name: "ptr_u8_at", Category: "builtin", MethodName: "ptr_u8_at", ReturnType: "int", Params: "p:any, i:int", Doc: "Read byte i through a raw pointer (0 when p is null)"},
+	"ptr_set_u8":  {Name: "ptr_set_u8", Category: "builtin", MethodName: "ptr_set_u8", ReturnType: "void", Params: "p:any, i:int, v:int", Doc: "Write a byte through a raw pointer"},
+	"ptr_i32_at":  {Name: "ptr_i32_at", Category: "builtin", MethodName: "ptr_i32_at", ReturnType: "int", Params: "p:any, i:int", Doc: "Read a 4-byte int lane through a raw pointer"},
+	"ptr_set_i32": {Name: "ptr_set_i32", Category: "builtin", MethodName: "ptr_set_i32", ReturnType: "void", Params: "p:any, i:int, v:int", Doc: "Write a 4-byte int lane through a raw pointer"},
+	"ptr_f32_at":  {Name: "ptr_f32_at", Category: "builtin", MethodName: "ptr_f32_at", ReturnType: "float", Params: "p:any, i:int", Doc: "Read a float lane through a raw pointer"},
+	"ptr_set_f32": {Name: "ptr_set_f32", Category: "builtin", MethodName: "ptr_set_f32", ReturnType: "void", Params: "p:any, i:int, v:float", Doc: "Write a float lane through a raw pointer"},
+	"ptr_str_at":  {Name: "ptr_str_at", Category: "builtin", MethodName: "ptr_str_at", ReturnType: "string", Params: "p:any, i:int", Doc: "Read a char* from a char** table (borrowed, never freed)"},
+	"env_get":     {Name: "env_get", Category: "builtin", MethodName: "env_get", ReturnType: "string", Params: "name:string", Doc: "Environment variable value, or '' when unset"},
+	// Growable text builders (the ahoy_sb_* pattern, in the language runtime).
+	// Handles are small integers; sb_text returns the builder's live buffer,
+	// so copy it ("" + sb_text(...)) when it must outlive the next append.
+	"sb_new":       {Name: "sb_new", Category: "builtin", MethodName: "sb_new", ReturnType: "int", Params: "", Doc: "Allocates a growable text builder; handle -1 when the pool is full"},
+	"sb_add":       {Name: "sb_add", Category: "builtin", MethodName: "sb_add", ReturnType: "void", Params: "h:int, text:string", Doc: "Appends text to a builder"},
+	"sb_add_int":   {Name: "sb_add_int", Category: "builtin", MethodName: "sb_add_int", ReturnType: "void", Params: "h:int, value:int", Doc: "Appends an integer in decimal"},
+	"sb_add_float": {Name: "sb_add_float", Category: "builtin", MethodName: "sb_add_float", ReturnType: "void", Params: "h:int, value:float", Doc: "Appends a float without trailing zeros (3 decimals max)"},
+	"sb_text":      {Name: "sb_text", Category: "builtin", MethodName: "sb_text", ReturnType: "string", Params: "h:int", Doc: "The builder's current text (live buffer, copy before reusing)"},
+	"sb_length":    {Name: "sb_length", Category: "builtin", MethodName: "sb_length", ReturnType: "int", Params: "h:int", Doc: "Current length in bytes"},
+	"sb_clear":     {Name: "sb_clear", Category: "builtin", MethodName: "sb_clear", ReturnType: "void", Params: "h:int", Doc: "Empties a builder but keeps its allocation"},
+	"sb_free":      {Name: "sb_free", Category: "builtin", MethodName: "sb_free", ReturnType: "void", Params: "h:int", Doc: "Releases a builder handle"},
+	"sb_save":      {Name: "sb_save", Category: "builtin", MethodName: "sb_save", ReturnType: "bool", Params: "h:int, path:string", Doc: "Writes the builder text to a file; false on failure"},
 	// Clock and place: wall-clock string, monotonic milliseconds,
 	// and where the program is.
 	"clock_string": {Name: "clock_string", Category: "builtin", MethodName: "clock_string", ReturnType: "string", Params: "", Doc: "Local wall-clock time as HH:MM:SS"},
@@ -393,7 +426,7 @@ func stdlibReturnType(name string) string {
 	}
 	switch fn.ReturnType {
 	case "float", "int", "bool", "string", "void", "array", "dict",
-		"array[string]", "buffer[f32]", "buffer[int]",
+		"array[string]", "array[int]", "buffer[f32]", "buffer[int]",
 		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32":
 		return fn.ReturnType
 	}

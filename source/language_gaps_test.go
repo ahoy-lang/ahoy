@@ -1,0 +1,90 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	ahoy "ahoy"
+)
+
+// Static heap state is the Ahoy replacement for C-header registries
+// (xform.h, fidx.h, sidx.h, ...). The initializer is not a C constant, so
+// codegen must emit the init-once guard and the accessor result must be
+// classified as an alias: the caller must never free persistent storage.
+func TestStaticHeapStateEmitsInitOnceAndBorrowedAccessor(t *testing.T) {
+	src := `program p
+
+@ registry || array[string]:
+	static xs: array[string] = []
+	return xs
+$
+
+@ use_registry || int:
+	r: registry()
+	r.push("x")
+	return r.length
+$
+
+@ main ||:
+	n: use_registry()
+	print(n)
+$
+`
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
+	out := GenerateCWithFilename(ast, "test.ahoy")
+	if !strings.Contains(out, "xs__ahoy_static_ready") {
+		t.Fatalf("static heap declaration must use the init-once guard:\n%s", out)
+	}
+	if strings.Contains(out, "static AhoyArray* xs = ({") {
+		t.Fatal("static heap declaration still has a non-constant C initializer")
+	}
+	if strings.Contains(out, "free(r)") {
+		t.Fatal("static accessor result must be borrowed, not freed by the caller")
+	}
+}
+
+// Builder, binary I/O and captured-process helpers are language runtime,
+// not bell glue. Check they emit the ahoy_std_* implementations on demand.
+func TestBuilderBytesAndExecBuiltinsEmit(t *testing.T) {
+	src := `program p
+
+@ main ||:
+	sb: int = sb_new()
+	sb_add(sb, "x")
+	sb_add_int(sb, 1)
+	sb_add_float(sb, 1.5)
+	t: string = sb_text(sb)
+	n: sb_length(sb)
+	ok: sb_save(sb, "/tmp/x")
+	bytes: array[int] = [1, 2, 3]
+	w: fs_write_bytes("/tmp/x.bin", bytes)
+	back: array[int] = fs_read_bytes("/tmp/x.bin")
+	o: string = exec_capture("echo hi")
+	q: string = shell_quote("a b")
+	e: string = env_get("HOME")
+	clipboard_set(t)
+	print(t, n, ok, w, back.length, o, q, e)
+	sb_free(sb)
+$
+`
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
+	out := GenerateCWithFilename(ast, "test.ahoy")
+	for _, want := range []string{
+		"ahoy_std_sb_new",
+		"ahoy_std_sb_add",
+		"ahoy_std_sb_text",
+		"ahoy_std_fs_read_bytes",
+		"ahoy_std_fs_write_bytes",
+		"ahoy_std_exec_capture",
+		"ahoy_std_shell_quote",
+		"ahoy_std_clipboard_set",
+		"ahoy_std_env_get",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("generated C missing %s", want)
+		}
+	}
+	if strings.Contains(out, "free(t)") {
+		t.Error("sb_text returns the builder's live buffer and must not be freed")
+	}
+}
