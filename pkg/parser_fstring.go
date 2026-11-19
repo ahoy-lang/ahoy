@@ -91,12 +91,12 @@ func (p *Parser) parseFStringChildren(value string, line int) []*ASTNode {
 	for _, pt := range parts {
 		if !pt.isExpr {
 			if pt.text != "" {
-				children = append(children, &ASTNode{
+				children = append(children, p.newNode(ASTNode{
 					Type:     NODE_STRING,
 					Value:    pt.text,
 					DataType: "string",
 					Line:     line,
-				})
+				}))
 			}
 			continue
 		}

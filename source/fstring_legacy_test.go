@@ -15,7 +15,7 @@ import (
 // same call site, and thread races.
 func legacyFStringC(t *testing.T, value string) string {
 	t.Helper()
-	gen := &CodeGenerator{}
+	gen := &CodeGenerator{output: &strings.Builder{}}
 	node := &ahoy.ASTNode{
 		Type:  ahoy.NODE_F_STRING,
 		Value: value,

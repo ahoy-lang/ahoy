@@ -377,7 +377,7 @@ func (gen *CodeGenerator) returnWouldFreeMentioned(names map[string]bool) bool {
 func (gen *CodeGenerator) bufferedNode(node *ahoy.ASTNode) string {
 	savedOutput := gen.output
 	savedIndent := gen.indent
-	gen.output = strings.Builder{}
+	gen.output = &strings.Builder{}
 	gen.indent = 0
 	gen.generateNode(node)
 	text := gen.output.String()

@@ -1,0 +1,35 @@
+program go_spawn_parallel
+
+? Real parallelism: two tasks each sleep one second. Sequentially this takes
+? about two seconds; on a worker pool it takes about one. The threshold is
+? deliberately loose (1.9s) so a loaded CI machine still passes while a
+? serialized implementation fails.
+
+@ nap |out:array[int], value:int| void:
+	sleep(1)
+	out[0] = value
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	b: array[int] = []
+	a.push(0)
+	b.push(0)
+
+	start: clock_ms()
+	ahoy nap(a, 1)
+	ahoy nap(b, 2)
+	ahoy_wait()
+	elapsed: clock_ms() - start
+
+	ok: elapsed < 1900
+	print(ok)
+	expected.push("1")
+
+	total: a[0] + b[0]
+	print(total)
+	expected.push("3")
+	print(expected)
+$

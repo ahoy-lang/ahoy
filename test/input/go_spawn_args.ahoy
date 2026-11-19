@@ -1,0 +1,39 @@
+program go_spawn_args
+
+? Int, float, string, f32 and array arguments all cross the task boundary
+? intact. Strings are copied, so the parent may rebind its own string while
+? the task runs.
+
+@ mix |i:int, f:float, s:string, g:f32, out:array[int]| void:
+	code: len(s)
+	out[0] = i + int(f) + int(g) + code
+$
+
+@ sizer |s:string, out:array[int]| void:
+	sleep(1)
+	out[0] = len(s)
+$
+
+@ main ||:
+	expected: []
+
+	out: array[int] = []
+	out.push(0)
+	ahoy mix(3, 2.5, "abcd", 1.0, out)
+	ahoy_wait()
+	print(out[0])
+	expected.push("10")
+
+	? A string is copied into the task environment; rebinding the parent
+	? variable after the spawn cannot change what the worker reads.
+	held: array[int] = []
+	held.push(0)
+	text: string = "original"
+	ahoy sizer(text, held)
+	text = "changed"
+	ahoy_wait()
+	print(held[0])
+	expected.push("8")
+
+	print(expected)
+$

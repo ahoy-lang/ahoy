@@ -1,5 +1,5 @@
 expected: []
-? S3 (7.5): p.parfor chunked parallel loop (deterministic chunks)
+? S3 (7.5): p.parloop chunked parallel loop (deterministic chunks)
 
 @ chunk |s:int, e:int, acc:buffer[f32]| void:
 	loop i:s to e do
@@ -9,7 +9,7 @@ $
 
 acc: buffer[f32] = buffer(1)
 p: pool = jobs(2)
-p.parfor(0, 100, &chunk, acc)
+p.parloop(0, 100, &chunk, acc)
 t: acc[0]
 print(t)
 expected.push("4950")

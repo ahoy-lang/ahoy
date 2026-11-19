@@ -1,0 +1,25 @@
+program go_spawn_loop_accumulator
+
+? A spawn inside a loop that mutates an outer accumulator is safe: the
+? block-end join completes each iteration before the next one starts.
+? The internal readers/writer graph also orders any overlap that survives.
+
+@ add_to |a:array[int], v:int| void:
+	a[0] = a[0] + v
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	a.push(0)
+
+	loop i:1 to 5 do
+		ahoy add_to(a, i)
+	$
+
+	ahoy_wait()
+	print(a[0])
+	expected.push("10")
+	print(expected)
+$

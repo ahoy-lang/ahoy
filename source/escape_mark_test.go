@@ -13,6 +13,21 @@ func compileAhoy(t *testing.T, src string) string {
 	return GenerateCWithFilename(ast, "test.ahoy")
 }
 
+// mainBody isolates the generated program TU. GenerateCWithFilename
+// concatenates every TU in map order, so the shared runtime (main.c) may
+// follow the program file; its helper names (free(a) in arena_destroy) would
+// otherwise look like user cleanup to these assertions.
+func mainBody(out string) string {
+	body := out
+	if i := strings.Index(out, "void ahoy_main"); i >= 0 {
+		body = out[i:]
+	}
+	if j := strings.Index(body, "#include \"main.h\""); j >= 0 {
+		body = body[:j]
+	}
+	return body
+}
+
 // Operands of a fresh copy (concat, f-string) assigned into a retaining
 // target must NOT be escape-marked: the copy owns its storage, the operands
 // are transient reads. Marking them suppressed their scope-exit frees —
@@ -39,10 +54,7 @@ $
 $
 `
 	out := compileAhoy(t, src)
-	body := out
-	if i := strings.Index(out, "void ahoy_main"); i >= 0 {
-		body = out[i:]
-	}
+	body := mainBody(out)
 	if !strings.Contains(body, "free(a)") {
 		t.Errorf("concat operand must still be freed at scope exit, got:\n%s", body)
 	}
@@ -72,10 +84,7 @@ $
 $
 `
 	out := compileAhoy(t, src)
-	body := out
-	if i := strings.Index(out, "void ahoy_main"); i >= 0 {
-		body = out[i:]
-	}
+	body := mainBody(out)
 	if strings.Contains(body, "free(a)") {
 		t.Errorf("plain alias must still escape-mark its source, got:\n%s", body)
 	}
@@ -98,10 +107,7 @@ func TestSelfRefReassignEvaluatesBeforeFree(t *testing.T) {
 $
 `
 	out := compileAhoy(t, src)
-	body := out
-	if i := strings.Index(out, "void ahoy_main"); i >= 0 {
-		body = out[i:]
-	}
+	body := mainBody(out)
 	tmp := strings.Index(body, "__reassign_")
 	if tmp < 0 {
 		t.Errorf("self-referential reassignment must evaluate into a temp first, got:\n%s", body)
@@ -136,10 +142,7 @@ func TestNestedConcatMiddleTempFreed(t *testing.T) {
 $
 `
 	out := compileAhoy(t, src)
-	body := out
-	if i := strings.Index(out, "void ahoy_main"); i >= 0 {
-		body = out[i:]
-	}
+	body := mainBody(out)
 	// Every stashed _ct_ temp must have a matching free in the same
 	// statement expression; count them textually.
 	stashes := strings.Count(body, "char* _ct_")

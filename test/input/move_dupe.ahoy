@@ -1,0 +1,26 @@
+program move_dupe
+
+? Phase 2: move-don't-alias for containers. b: a moves ownership;
+? use .dupe() to keep a copy. Use-after-move is a checker error.
+
+@ main ||:
+	expected: []
+	a: [1, 2, 3]
+	b: a.dupe()
+	print(a.length)
+	expected.push("3")
+	print(b.length)
+	expected.push("3")
+	s: "hello"
+	t: s.dupe()
+	print(s)
+	expected.push("hello")
+	print(t)
+	expected.push("hello")
+	? move: c takes ownership, a is dead after (so we don't touch a again)
+	c: [4, 5]
+	d: c
+	print(d.length)
+	expected.push("2")
+	print(expected)
+$

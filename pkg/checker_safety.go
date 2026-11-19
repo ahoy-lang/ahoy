@@ -361,7 +361,7 @@ func validStringMethods() map[string]bool {
 func validArrayMethods() map[string]bool {
 	return map[string]bool{
 		"length": true, "push": true, "pop": true, "sort": true, "sort_strings": true, "reverse": true, "contains": true,
-		"find": true, "filter": true, "map": true, "join": true, "slice": true, "sum": true, "has": true,
+		"find": true, "filter": true, "map": true, "join": true, "slice": true, "total": true, "has": true,
 		"fill": true, "shuffle": true, "pick": true, "index_of": true, "reduce": true, "insert": true,
 		"append": true, "erase": true, "dup": true, "dupe": true, "clear": true, "size": true,
 		"any": true, "all": true, "count_if": true, "find_index": true, "remove": true,

@@ -1,0 +1,36 @@
+program go_spawn_chain
+
+? Conflicting writers are serialized in spawn order by the internal
+? readers/writer graph: first sets 1, second adds 10, third reads +100.
+? The result is deterministic and race-free without any user lock.
+
+@ first |a:array[int]| void:
+	sleep(1)
+	a[0] = 1
+$
+
+@ second |a:array[int]| void:
+	a[0] = a[0] + 10
+$
+
+@ third |a:array[int], out:array[int]| void:
+	out[0] = a[0] + 100
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	out: array[int] = []
+	a.push(0)
+	out.push(0)
+
+	ahoy first(a)
+	ahoy second(a)
+	ahoy third(a, out)
+	ahoy_wait()
+
+	print(out[0])
+	expected.push("111")
+	print(expected)
+$

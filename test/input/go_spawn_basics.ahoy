@@ -1,0 +1,33 @@
+program go_spawn_basics
+
+? Two tasks fill independent arrays, then an explicit ahoy_wait() joins
+? them. Both results are visible and exact; this is the core GO-1 case.
+
+@ fill |a:array[int], base:int| void:
+	loop i:0 to 50 do
+		a[i] = base + i
+	$
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	b: array[int] = []
+	loop i:0 to 50 do
+		a.push(0)
+		b.push(0)
+	$
+
+	ahoy fill(a, 100)
+	ahoy fill(b, 1000)
+	ahoy_wait()
+
+	sa: a.total()
+	sb: b.total()
+	print(sa)
+	print(sb)
+	expected.push("6225")
+	expected.push("51225")
+	print(expected)
+$

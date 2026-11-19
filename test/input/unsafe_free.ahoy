@@ -1,0 +1,17 @@
+program unsafe_free
+
+? Phase 1: free is only allowed inside unsafe:. Autofree owns scope memory;
+? deliberate releases (Foreign/C-owned or early discard) go in unsafe blocks.
+
+@ main ||:
+	expected: []
+	s: "hello" + " world"
+	print(s)
+	expected.push("hello world")
+	unsafe:
+		free(s)
+	$
+	print("freed")
+	expected.push("freed")
+	print(expected)
+$

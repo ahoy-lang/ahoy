@@ -1,0 +1,33 @@
+program go_spawn_result_string
+
+? Task results can be owned strings. The consumer reads the returned
+? pointer only after the producer finishes; scope exit frees it once.
+
+@ spin |ms:int| void:
+	start: clock_ms()
+	deadline: start + float(ms)
+	loop while clock_ms() < deadline do
+	$
+$
+@ greet || string:
+	spin(500)
+	return "hello"
+$
+
+@ measure |s:string, out:array[int]| void:
+	out[0] = len(s)
+$
+
+@ main ||:
+	expected: []
+
+	out: array[int] = []
+	out.push(0)
+
+	r: ahoy greet()
+	ahoy measure(r, out)
+	print(out[0])
+
+	expected.push("5")
+	print(expected)
+$

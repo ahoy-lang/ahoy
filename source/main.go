@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"ahoy"
@@ -19,9 +21,72 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
+// raceDetector is set by the -race CLI flag. It forces a gcc/clang build
+// with ThreadSanitizer so data races in concurrent Ahoy programs (including
+// races that pass through FFI) are reported with stack traces.
+var raceDetector bool
+
+// concurrentProgram is set after codegen when the program contains spawns.
+// Even debug builds then prefer gcc/clang/MSVC over TCC: TCC has no TLS, so
+// per-worker arena pointers would alias the main thread's and corrupt memory.
+var concurrentProgram bool
+
+// hasConcurrentCall reports whether generated C actually *calls* a threaded
+// helper. The runtime declares and defines these helpers in every build, so a
+// plain strings.Contains would mark every program concurrent and force gcc for
+// debug builds. A call is a statement starting a line with the helper name;
+// declarations/definitions start with a return type (`void*`, `void`, `int`).
+func hasConcurrentCall(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		t := strings.TrimLeft(line, " \t")
+		for _, name := range []string{"ahoy_go_submit(", "ahoy_parloop(", "ahoy_parloop_retry("} {
+			if strings.HasPrefix(t, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // findCompiler finds the appropriate C compiler based on mode and OS
 // Returns: compiler path, args, isOptimized, error
 func findCompiler(releaseMode bool, debugMode bool, executablePath string) (string, []string, bool, error) {
+	if raceDetector {
+		raceArgs := []string{"-fsanitize=thread", "-g", "-O1",
+			"-Wno-parentheses-equality", "-Wno-unused-function",
+			"-Wno-unused-variable", "-Wno-unused-but-set-variable"}
+		if gccPath, err := exec.LookPath("gcc"); err == nil {
+			return gccPath, raceArgs, true, nil
+		}
+		if clangPath, err := exec.LookPath("clang"); err == nil {
+			return clangPath, raceArgs, true, nil
+		}
+		return "", nil, false, fmt.Errorf("-race requires gcc or clang with ThreadSanitizer support (libtsan); install one or drop -race")
+	}
+	if concurrentProgram {
+		dbgArgs := []string{"-O0", "-Wno-parentheses-equality", "-Wno-unused-function",
+			"-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers",
+			"-Wno-unused-but-set-variable"}
+		if releaseMode {
+			dbgArgs[0] = "-O3"
+		}
+		if debugMode {
+			dbgArgs = append([]string{"-g", "-fsanitize=address"}, dbgArgs...)
+		}
+		if gccPath, err := exec.LookPath("gcc"); err == nil {
+			return gccPath, dbgArgs, releaseMode, nil
+		}
+		if clangPath, err := exec.LookPath("clang"); err == nil {
+			return clangPath, dbgArgs, releaseMode, nil
+		}
+		if runtime.GOOS == "windows" {
+			if clPath, err := exec.LookPath("cl"); err == nil {
+				return clPath, []string{"/Od"}, false, nil
+			}
+		}
+		return "", nil, false, fmt.Errorf("programs using 'ahoy' tasks need a C compiler with thread-local storage (gcc, clang or MSVC); install one (TCC has no TLS and would corrupt worker arenas)")
+	}
+
 	// Prefer a system tcc when one is installed. The vendored tcc on some
 	// Linux systems ships a libtcc1.a that lacks __va_start, while the
 	// generated arena/f-string helpers are variadic: every `-r` build then
@@ -1125,6 +1190,25 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 
 // pthreadFlags returns the threading library flags for the host platform. The
 // job system uses pthreads; Windows has no -lpthread.
+// raceAwareRunCommand runs the built program. On Linux, ThreadSanitizer
+// needs a reduced ASLR entropy mapping to start (otherwise it aborts with
+// "unexpected memory mapping"); setarch -R provides that without asking the
+// user to remember a wrapper.
+func raceAwareRunCommand(executable string) *exec.Cmd {
+	if raceDetector && runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("setarch"); err == nil {
+			arch := runtime.GOARCH
+			if out, err := exec.Command("uname", "-m").Output(); err == nil {
+				if s := strings.TrimSpace(string(out)); s != "" {
+					arch = s
+				}
+			}
+			return exec.Command("setarch", arch, "-R", executable)
+		}
+	}
+	return exec.Command(executable)
+}
+
 func pthreadFlags() []string {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -1233,6 +1317,7 @@ func main() {
 	fileFlag := flag.String("f", "", "Input .ahoy source file")
 	runFlag := flag.Bool("r", false, "Run the compiled C program after compilation")
 	seaFlag := flag.Bool("sea", false, "Compile the generated C with the ahoy-sea compiler (instead of tcc) for speed comparison")
+	tokenPassFlag := flag.Bool("token-pass", false, "With -sea: use the experimental token-stream backend (falls back to single-pass, then default)")
 	formatFlag := flag.Bool("format", false, "Format the source file")
 	lintFlag := flag.Bool("lint", false, "Run linter to check for errors without compiling")
 	releaseFlag := flag.Bool("release", false, "Use optimizing compiler (gcc/clang) for release build")
@@ -1253,14 +1338,30 @@ func main() {
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
 	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Bell runs")
 	fastFlag := flag.Bool("fast", false, "Disable runtime array bounds checks (opt-in: only for programs proven in-bounds; violations become silent memory bugs)")
+	raceFlag := flag.Bool("race", false, "Build with ThreadSanitizer (gcc/clang) to report data races in concurrent programs")
 	defines := defineList{}
 	flag.Var(&defines, "D", "Define NAME for `when NAME:` blocks (repeatable, comma-separated)")
+	// -emit-c: run the normal front-end + C codegen, then write one unity C
+	// translation unit and exit. No .c/.h files are written, no C compiler is
+	// invoked, and no program is run. Used by the sea compiler's in-memory
+	// bridge (see PLAN_INMEMORY_INCREMENTAL.md).
+	emitCFlag := flag.Bool("emit-c", false, "Emit unity C on stdout (or -emit-c-out) and exit")
+	emitCOutFlag := flag.String("emit-c-out", "-", "Output for -emit-c: path, or - for stdout")
+	emitManifestFlag := flag.String("emit-manifest", "", "Write the -emit-c build manifest JSON to this path")
 	helpFlag := flag.Bool("h", false, "Show help")
 
 	flag.Parse()
 
+	// In -emit-c mode stdout is the generated C, so every diagnostic and
+	// status line must go to stderr. Restored right before the C is written.
+	realStdout := os.Stdout
+	if *emitCFlag {
+		os.Stdout = os.Stderr
+	}
+
 	ahoy.StrictLint = *strictFlag
 	noBoundsChecks = *fastFlag
+	raceDetector = *raceFlag
 	ArenaDebug = *debugFlag
 	quietWarnings = *quietFlag
 
@@ -1303,6 +1404,12 @@ func main() {
 		fmt.Println("Error: Cannot use both -hotreload and -coldreload")
 		fmt.Println("Choose one reload mode.")
 		os.Exit(1)
+	}
+
+	// -token-pass selects a sea C backend; without -sea no sea compiler
+	// runs, so say so instead of silently ignoring the flag.
+	if *tokenPassFlag && !*seaFlag {
+		fmt.Fprintln(os.Stderr, "Note: -token-pass only affects -sea builds; ignoring it for this build")
 	}
 
 	// Heap watchdog: abort a runaway build instead of OOMing the machine
@@ -1495,11 +1602,13 @@ func main() {
 						}
 					}
 					programMethods := ahoy.CollectMethods(methodASTs...)
+					programStructs := ahoy.CollectStructs(methodASTs...)
+					programEnums := ahoy.CollectEnums(methodASTs...)
 					diagnostics = nil
+					lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums)
 					for _, p := range packages {
 						for i := range p.Files {
 							file := &p.Files[i]
-							file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods)
 							diagnostics = append(diagnostics, file.SemanticErrors...)
 							sources[file.Path] = file.Content
 						}
@@ -1526,6 +1635,28 @@ func main() {
 	if err != nil {
 		fmt.Printf("Error resolving file path: %v\n", err)
 		os.Exit(1)
+	}
+
+	fastFlags := fastRunFlags{
+		SourceFile:  sourceFile,
+		AbsPath:     absPath,
+		OutputName:  *outputNameFlag,
+		Target:      *targetFlag,
+		Inc:         *incFlag,
+		Run:         *runFlag,
+		EmitC:       *emitCFlag,
+		HotReload:   *hotReloadFlag,
+		ColdReload:  *coldReloadFlag,
+		Sea:         *seaFlag,
+		Release:     *releaseFlag,
+		ShowLeaks:   *debugFlag,
+		Fast:        *fastFlag,
+		NoSemantics: *noSemanticsFlag,
+		Strict:      *strictFlag,
+		Profile:     *profCompFlag,
+	}
+	if code, handled := runFastCachedBuild(fastFlags); handled {
+		os.Exit(code)
 	}
 
 	// Initialize package manager. Per-package validation is off on this path:
@@ -1615,6 +1746,8 @@ func main() {
 			}
 		}
 		programMethods := ahoy.CollectMethods(methodASTs...)
+		programStructs := ahoy.CollectStructs(methodASTs...)
+		programEnums := ahoy.CollectEnums(methodASTs...)
 
 		// With -cache, skip the whole pass when every input is identical to
 		// the last validated build: the fingerprint covers each file's
@@ -1646,12 +1779,7 @@ func main() {
 			}
 		}
 		if !lintReused {
-			for _, p := range packages {
-				for i := range p.Files {
-					file := &p.Files[i]
-					file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods)
-				}
-			}
+			lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums)
 			if *incFlag {
 				collected := make(map[string][]ahoy.ParseError)
 				for _, p := range packages {
@@ -1696,14 +1824,42 @@ func main() {
 	// from gamers' release builds. Paths are relativized (see crashPathRoot)
 	// so binaries don't leak absolute build-machine paths. -fast drops it
 	// (the stores also false-share across threads in hot loops).
-	CrashLineTracking = !noBoundsChecks
+	// -race also drops the crash-location stores: every thread writing the
+	// same __ahoy_file/__ahoy_line globals is a real data race, and TSan
+	// would report it instead of the user's actual races.
+	CrashLineTracking = !noBoundsChecks && !raceDetector
 
-	// Generate C code with source filename for better error messages
-	headerCode, files := generateC(ast, sourceFile)
+	// Generate C code with source filename for better error messages.
+	// With -cache, a previous identical input set can reuse its generated
+	// translation units and skip codegen entirely (parse/lint above still ran
+	// or reused their own cache, so diagnostics are unchanged).
+	var headerCode string
+	var files map[string]string
+	codegenCached := false
+	SpawnUsed = false // reset per compile; cache hits are scanned below
+	if *incFlag && !*hotReloadFlag && !*coldReloadFlag {
+		genPackages := collectPackages(pkg, imports)
+		genProgram := codegenCacheProgramName(pkg.Name, absPath, *targetFlag)
+		genKey := codegenCacheKey(genPackages, sourceFile, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
+		if cachedHeader, cachedFiles, ok := loadCodegenCache(genProgram, genKey); ok {
+			headerCode, files = cachedHeader, cachedFiles
+			codegenCached = true
+		} else {
+			headerCode, files = generateC(ast, sourceFile)
+			if cCode, ok := files["main.c"]; ok && cCode != "" {
+				saveCodegenCache(genProgram, genKey, headerCode, files)
+			}
+		}
+	} else {
+		headerCode, files = generateC(ast, sourceFile)
+	}
+	if codegenCached && !quietWarnings {
+		fmt.Println("✓ Reused cached C (no changes)")
+	}
 	cCode, ok := files["main.c"]
 	if !ok || cCode == "" {
 		fmt.Println("❌ Code generation failed")
-		return
+		os.Exit(1)
 	}
 
 	codegenTime := time.Since(codegenStart)
@@ -1741,18 +1897,6 @@ func main() {
 	// box3d opts the binary into includes + libbox3d.a (see box3dLinkArgs).
 	hasBox3D, box3dRoot := detectBox3D(pkg, imports)
 
-	// Hot reload mode - generate shared library and host
-	if *hotReloadFlag {
-		handleHotReload(sourceFile, ast, absPath, hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
-		return // Hot reload runs indefinitely
-	}
-
-	// Cold reload mode - watch and auto-recompile
-	if *coldReloadFlag {
-		handleColdReload(sourceFile, absPath)
-		return // Cold reload runs indefinitely
-	}
-
 	// Determine output file name
 	baseName := filepath.Base(sourceFile)
 	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
@@ -1782,6 +1926,67 @@ func main() {
 	}
 	outputFile := filepath.Join(outputDir, baseName+cSuffix+".c")
 	executable := filepath.Join(outputDir, baseName)
+
+	// In-memory bridge: emit one self-contained unity TU and stop. This
+	// path deliberately writes nothing under outputDir; the caller holds
+	// the C in memory and compiles it itself.
+	if *emitCFlag {
+		if *hotReloadFlag || *coldReloadFlag {
+			fmt.Fprintln(os.Stderr, "Error: -emit-c cannot be combined with -hotreload or -coldreload")
+			os.Exit(1)
+		}
+		unityC := buildUnityC(headerCode, files)
+		if *emitManifestFlag != "" {
+			if err := writeEmitManifest(*emitManifestFlag, emitManifestData{
+				pkg:        pkg,
+				imports:    imports,
+				unityC:     unityC,
+				sourceFile: absPath,
+				outputDir:  outputDir,
+				primaryTU:  baseName + cSuffix + ".c",
+				defines:    buildDefines,
+				flags: map[string]string{
+					"single_tu":           fmt.Sprintf("%t", singleTU),
+					"arena_routing":       arenaRoutingLevel,
+					"arena_marks":         fmt.Sprintf("%t", arenaMarksEnabled),
+					"fstring_legacy":      fmt.Sprintf("%t", fstringLegacy),
+					"bounds_checks":       fmt.Sprintf("%t", !noBoundsChecks),
+					"crash_line_tracking": fmt.Sprintf("%t", CrashLineTracking),
+					"target":              *targetFlag,
+				},
+				linkArgs: ahoyLinkArgs(hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot),
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "Error writing manifest: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		os.Stdout = realStdout
+		if *emitCOutFlag == "" || *emitCOutFlag == "-" {
+			fmt.Print(unityC)
+			return
+		}
+		out := *emitCOutFlag
+		if dir := filepath.Dir(out); dir != "" && dir != "." {
+			os.MkdirAll(dir, 0755)
+		}
+		if err := os.WriteFile(out, []byte(relativizeCIncludes(unityC, out)), 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "Error writing -emit-c output: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Hot reload mode - generate shared library and host
+	if *hotReloadFlag {
+		handleHotReload(sourceFile, ast, absPath, hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
+		return // Hot reload runs indefinitely
+	}
+
+	// Cold reload mode - watch and auto-recompile
+	if *coldReloadFlag {
+		handleColdReload(sourceFile, absPath)
+		return // Cold reload runs indefinitely
+	}
 
 	// Create output directory if it doesn't exist
 	os.MkdirAll(outputDir, 0755)
@@ -1874,7 +2079,9 @@ func main() {
 				for _, line := range strings.Split(string(data), "\n") {
 					tl := strings.TrimSpace(line)
 					if strings.HasPrefix(tl, "#include") {
-						if seenInc[tl] { continue }
+						if seenInc[tl] {
+							continue
+						}
 						seenInc[tl] = true
 					}
 					buf.WriteString(line)
@@ -1891,12 +2098,21 @@ func main() {
 			cacheKey := ""
 			if cacheready, cerr := os.UserCacheDir(); cerr == nil && os.Getenv("AHOY_SEA_NOCACHE") == "" {
 				if data, rerr := os.ReadFile(combined); rerr == nil {
-					h := sha1.Sum(data)
+					h := sha1.New()
+					h.Write(data)
+					// Fold the sea binary identity into the key: a compiler
+					// upgrade must not keep serving executables built by the
+					// old backend (silent wrong-code reuse).
+					if fi, serr := os.Stat(seaBin); serr == nil {
+						fmt.Fprintf(h, "\x00seabin:%d:%d", fi.ModTime().Unix(), fi.Size())
+					}
 					mode := "default"
-					if os.Getenv("AHOY_SEA_SP") != "0" {
+					if *tokenPassFlag {
+						mode = "token"
+					} else if os.Getenv("AHOY_SEA_SP") != "0" {
 						mode = "spass"
 					}
-					cacheKey = fmt.Sprintf("%s-%s", hex.EncodeToString(h[:8]), mode)
+					cacheKey = fmt.Sprintf("%s-%s", hex.EncodeToString(h.Sum(nil)[:8]), mode)
 					_ = cacheready
 				}
 			}
@@ -1910,11 +2126,15 @@ func main() {
 					if cdata, rerr := os.ReadFile(cachedExe); rerr == nil {
 						os.MkdirAll(filepath.Dir(executable), 0755)
 						if werr := os.WriteFile(executable, cdata, 0755); werr == nil {
+							if fastFlags.eligible() {
+								linkArgs := ahoyLinkArgs(hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
+								saveFastRunCache(fastFlags, pkg, imports, executable, linkArgs)
+							}
 							fmt.Printf("✓ Compiled C code to %s (%s %s: %s, total: %s)\n",
 								executable, "sea", "cached", formatTime(time.Since(cCompileStart)), formatTime(time.Since(totalStart)))
 							fmt.Println("Running program:")
 							fmt.Println("==================")
-							runCmd := exec.Command(executable)
+							runCmd := raceAwareRunCommand(executable)
 							runCmd.Stdout = os.Stdout
 							runCmd.Stderr = os.Stderr
 							rerr := runCmd.Run()
@@ -1929,52 +2149,47 @@ func main() {
 				}
 			}
 			// Sea CLI: ccompiler <source> [options]; source must be first.
-			// Fast path first: try the single-pass backend (faster;
-			// passes the Sea test suite and renders Gridstone), retrying
-			// with the default backend when spass refuses unsupported
-			// constructs (loud error, never silent). AHOY_SEA_SP=0 opts
-			// out to the default backend directly.
+			// Backend preference: explicit -token-pass wins, else the
+			// single-pass backend (faster; passes the Sea test suite and
+			// renders Gridstone), retrying with the default backend when
+			// a backend refuses unsupported constructs (loud error,
+			// never silent). AHOY_SEA_SP=0 opts out to the default
+			// backend directly (unless -token-pass was given).
 			spassFirst := os.Getenv("AHOY_SEA_SP") != "0"
+			tokenFirst := *tokenPassFlag
+			if tokenFirst {
+				spassFirst = false
+			}
+			seaBackendFlag := ""
 			seaFallback := false
 			seaArgs := []string{combined, "-o", executable}
-			if spassFirst {
+			if tokenFirst {
+				seaBackendFlag = "-token-pass"
+				seaArgs = append(seaArgs, "-token-pass")
+			} else if spassFirst {
+				seaBackendFlag = "-single-pass"
 				seaArgs = append(seaArgs, "-single-pass")
 			}
-			if hasRaylib {
-				if raylibPath != "" {
-					seaArgs = append(seaArgs, "-I"+raylibPath)
-				}
-				raylibArg, needsLibPath := raylibStaticLinkArg(raylibPath)
-				if needsLibPath && raylibPath != "" {
-					seaArgs = append(seaArgs, "-L"+raylibPath)
-				}
-				seaArgs = append(seaArgs, raylibArg, "-lm", "-lpthread", "-ldl", "-lrt", "-lX11")
-			} else {
-				seaArgs = append(seaArgs, "-lm")
-				seaArgs = append(seaArgs, pthreadFlags()...)
-			}
-			if hasSDL {
-				seaArgs = append(seaArgs, sdlLinkArgs(sdlRoot)...)
-			}
-			if hasBox2D {
-				seaArgs = append(seaArgs, box2dLinkArgs(box2dRoot)...)
-			}
-			if hasBox3D {
-				seaArgs = append(seaArgs, box3dLinkArgs(box3dRoot)...)
-			}
-			seaArgs = withDefines(seaArgs)
+			seaArgs = append(seaArgs, ahoyLinkArgs(hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)...)
 			cmd := exec.Command(seaBin, seaArgs...)
 			output, err := cmd.CombinedOutput()
-			if spassFirst && err != nil {
-				// Single-pass refused unsupported constructs: retry with
-				// the default backend (remove the -single-pass flag).
+			if seaBackendFlag != "" && err != nil {
+				// Backend refused unsupported constructs: retry with
+				// the default backend (drop the backend flag). The
+				// token backend already falls back to single-pass
+				// internally, so reaching here means both experimental
+				// backends refused.
 				retryArgs := make([]string, 0, len(seaArgs))
 				for _, a := range seaArgs {
-					if a != "-single-pass" {
+					if a != "-single-pass" && a != "-token-pass" {
 						retryArgs = append(retryArgs, a)
 					}
 				}
-				fmt.Println("(single-pass backend unsupported, retrying with default)")
+				if seaBackendFlag == "-token-pass" {
+					fmt.Println("(token-pass backend unsupported, retrying with default)")
+				} else {
+					fmt.Println("(single-pass backend unsupported, retrying with default)")
+				}
 				cmd = exec.Command(seaBin, retryArgs...)
 				output, err = cmd.CombinedOutput()
 				if err == nil && cacheKey != "" {
@@ -1986,11 +2201,12 @@ func main() {
 				fmt.Printf("Error compiling C code:\n%s\n", output)
 				os.Exit(1)
 			}
-			// If spass was requested but default produced the binary,
-			// mangle the cache key so we don't serve a default-built
-			// result to a later run that asked for single-pass.
+			// If an experimental backend was requested but default produced
+			// the binary, mangle the cache key so we don't serve a
+			// default-built result to a later run that asked for it.
 			if seaFallback && cacheKey != "" {
 				cacheKey = strings.ReplaceAll(cacheKey, "-spass", "-default")
+				cacheKey = strings.ReplaceAll(cacheKey, "-token", "-default")
 			}
 			// Store for the next identical run (ignored on error).
 			if cacheKey != "" {
@@ -2006,12 +2222,16 @@ func main() {
 
 			cCompileTime := time.Since(cCompileStart)
 			totalTime := time.Since(totalStart)
+			if fastFlags.eligible() {
+				linkArgs := ahoyLinkArgs(hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
+				saveFastRunCache(fastFlags, pkg, imports, executable, linkArgs)
+			}
 			fmt.Printf("✓ Compiled C code to %s (%s %s: %s, total: %s)\n",
 				executable, "sea", "debug", formatTime(cCompileTime), formatTime(totalTime))
 			fmt.Println("Running program:")
 			fmt.Println("==================")
 
-			runCmd := exec.Command(executable)
+			runCmd := raceAwareRunCommand(executable)
 			runCmd.Stdout = os.Stdout
 			runCmd.Stderr = os.Stderr
 			err = runCmd.Run()
@@ -2021,6 +2241,20 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		}
+		// Spawned tasks need per-worker TLS arenas. Detect them in the
+		// generated (or cached) C so even a cache hit picks the right
+		// compiler. Raw parloop threads run normal generated functions too,
+		// so they need the same TLS arenas (TCC aliases them and corrupts
+		// memory once two chunks run).
+		concurrentProgram = SpawnUsed
+		if !concurrentProgram {
+			for _, content := range files {
+				if hasConcurrentCall(content) {
+					concurrentProgram = true
+					break
+				}
+			}
 		}
 		compiler, baseArgs, isOptimized, err := findCompiler(*releaseFlag, *debugFlag, executable)
 		if err != nil {
@@ -2046,7 +2280,9 @@ func main() {
 				for _, line := range strings.Split(string(data), "\n") {
 					tl := strings.TrimSpace(line)
 					if strings.HasPrefix(tl, "#include") {
-						if seenInc[tl] { continue }
+						if seenInc[tl] {
+							continue
+						}
 						seenInc[tl] = true
 					}
 					buf.WriteString(line)
@@ -2091,6 +2327,10 @@ func main() {
 			fmt.Printf("Error compiling C code:\n%s\n", output)
 			os.Exit(1)
 		}
+		if fastFlags.eligible() {
+			linkArgs := ahoyLinkArgs(hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
+			saveFastRunCache(fastFlags, pkg, imports, executable, linkArgs)
+		}
 
 		cCompileTime := time.Since(cCompileStart)
 		totalTime := time.Since(totalStart)
@@ -2107,7 +2347,7 @@ func main() {
 		fmt.Println("==================")
 
 		// Run the executable
-		runCmd := exec.Command(executable)
+		runCmd := raceAwareRunCommand(executable)
 		runCmd.Stdout = os.Stdout
 		runCmd.Stderr = os.Stderr
 		err = runCmd.Run()
@@ -2433,6 +2673,55 @@ func validationFingerprint(packages []*Package, defines defineList) string {
 	return computeChecksum(sb.String())
 }
 
+// lintPackagesParallel runs the whole-program semantic pass for every file in
+// parallel. Each checker works on one file with read-only program names and
+// method tables, and writes only that file's SemanticErrors, so the results are
+// deterministic when flattened in package/file order afterwards.
+//
+// The cap matters more than the core count: each checker allocates a parser
+// and its scope maps, and spawning one per file on a many-core machine spikes
+// peak memory without improving the wall time much past a dozen workers.
+func lintPackagesParallel(packages []*Package, programNames []string, programMethods map[string]map[string]*ahoy.MethodEntry, programStructs map[string]*ahoy.StructDefinition, programEnums map[string]*ahoy.EnumDefinition) {
+	files := make([]*PackageFile, 0)
+	for _, p := range packages {
+		for i := range p.Files {
+			files = append(files, &p.Files[i])
+		}
+	}
+	if len(files) == 0 {
+		return
+	}
+	if len(files) == 1 {
+		files[0].SemanticErrors = validateSemanticsWithTokens(files[0].lintTokens(), files[0].Path, programNames, programMethods, programStructs, programEnums)
+		return
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(files) {
+		workers = len(files)
+	}
+	if workers > 16 {
+		workers = 16
+	}
+
+	jobs := make(chan *PackageFile)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for file := range jobs {
+				file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods, programStructs, programEnums)
+			}
+		}()
+	}
+	for _, file := range files {
+		jobs <- file
+	}
+	close(jobs)
+	wg.Wait()
+}
+
 // collectPackages returns the main package plus every imported package, without
 // duplicates.
 func collectPackages(pkg *Package, imports map[string]*Package) []*Package {
@@ -2600,6 +2889,8 @@ func showHelp() {
 	fmt.Println("  -f <file>     Input .ahoy source file (required)")
 	fmt.Println("  -r            Run the compiled C program")
 	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3) for release build")
+	fmt.Println("  -race         Build with ThreadSanitizer (gcc/clang) to report data races")
+	fmt.Println("  -fast         Disable runtime array bounds checks (expert opt-in)")
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")
 	fmt.Println("  -target <t>   Cross-compile to target: linux, windows, macos, web, or all")
 	fmt.Println("  -format       Format the source file")
@@ -2609,6 +2900,9 @@ func showHelp() {
 	fmt.Println("  -quiet        Suppress warnings (errors still fail); for clean Bell runs")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
+	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")
+	fmt.Println("  -emit-c-out <path>  -emit-c output path (default - = stdout)")
+	fmt.Println("  -emit-manifest <path>  Write the -emit-c build manifest JSON")
 	fmt.Println("  -D NAME       Define NAME for `when NAME then` blocks (repeatable, comma-separated)")
 	fmt.Println("  -o NAME       Override output executable name (default: input file basename)")
 	fmt.Println("  -hotreload    Enable hot code reloading (development only, keeps window open)")
@@ -2622,9 +2916,13 @@ func showHelp() {
 	fmt.Println()
 	fmt.Println("Compilation modes:")
 	fmt.Println("  Default (debug): Uses TCC for fast compilation (~5ms)")
+	fmt.Println("  ahoy tasks:      gcc/clang/MSVC even in debug (per-worker TLS arenas)")
 	fmt.Println("  -sea (-r): Compile the generated C with the ahoy-sea compiler")
 	fmt.Println("             instead of TCC (fast single-pass path, falls back to")
 	fmt.Println("             the default backend; opt out with AHOY_SEA_SP=0)")
+	fmt.Println("  -token-pass: With -sea: use the experimental token-stream backend")
+	fmt.Println("             instead of single-pass (falls back to single-pass,")
+	fmt.Println("             then default)")
 	fmt.Println("  Release (-release): Uses gcc/clang with -O3 optimization")
 	fmt.Println()
 	fmt.Println("Development modes:")
@@ -3290,7 +3588,7 @@ func compileAndRunCold(sourceFile string, isInitial bool) {
 	}
 	fmt.Println("==================")
 
-	runCmd := exec.Command(executable)
+	runCmd := raceAwareRunCommand(executable)
 	runCmd.Stdout = os.Stdout
 	runCmd.Stderr = os.Stderr
 	err = runCmd.Run()
@@ -3326,4 +3624,302 @@ func findTCCCompiler() string {
 	}
 
 	return ""
+}
+
+// ---------------------------------------------------------------------------
+// In-memory C bridge (-emit-c)
+// ---------------------------------------------------------------------------
+
+// ahoyLinkArgs returns every argument the sea compiler needs for this program
+// after the source and -o. Shared by the normal `-sea` path and the -emit-c
+// manifest so a cached build is linked exactly like a fresh one.
+func ahoyLinkArgs(hasRaylib bool, raylibPath string, hasSDL bool, sdlRoot string, hasBox2D bool, box2dRoot string, hasBox3D bool, box3dRoot string) []string {
+	args := []string{}
+	if hasRaylib {
+		if raylibPath != "" {
+			args = append(args, "-I"+raylibPath)
+		}
+		raylibArg, needsLibPath := raylibStaticLinkArg(raylibPath)
+		if needsLibPath && raylibPath != "" {
+			args = append(args, "-L"+raylibPath)
+		}
+		args = append(args, raylibArg, "-lm", "-lpthread", "-ldl", "-lrt", "-lX11")
+	} else {
+		args = append(args, "-lm")
+		args = append(args, pthreadFlags()...)
+	}
+	if hasSDL {
+		args = append(args, sdlLinkArgs(sdlRoot)...)
+	}
+	if hasBox2D {
+		args = append(args, box2dLinkArgs(box2dRoot)...)
+	}
+	if hasBox3D {
+		args = append(args, box3dLinkArgs(box3dRoot)...)
+	}
+	return withDefines(args)
+}
+
+// buildUnityC assembles one self-contained C translation unit from the
+// generated per-file TUs. main.h is inlined (the in-memory path writes no
+// files), duplicate #include lines and AHOY_MAIN_TU defines are dropped, and
+// main.c is kept first so the runtime definitions precede per-file bodies.
+func buildUnityC(headerCode string, files map[string]string) string {
+	var buf strings.Builder
+	buf.WriteString(headerCode)
+	if !strings.HasSuffix(headerCode, "\n") {
+		buf.WriteString("\n")
+	}
+	buf.WriteString("\n")
+
+	names := make([]string, 0, len(files))
+	for name := range files {
+		if name == "main.h" {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	ordered := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "main.c" {
+			ordered = append(ordered, name)
+		}
+	}
+	for _, name := range names {
+		if name != "main.c" {
+			ordered = append(ordered, name)
+		}
+	}
+
+	seenInc := make(map[string]bool)
+	seenMainTU := make(map[string]bool)
+	for _, name := range ordered {
+		for _, line := range strings.Split(files[name], "\n") {
+			tl := strings.TrimSpace(line)
+			if tl == `#include "main.h"` {
+				continue // header is inlined at the top
+			}
+			if strings.HasPrefix(tl, "#include") {
+				if seenInc[tl] {
+					continue
+				}
+				seenInc[tl] = true
+			} else if strings.HasPrefix(tl, "#define AHOY_MAIN_TU") {
+				if seenMainTU[tl] {
+					continue
+				}
+				seenMainTU[tl] = true
+			}
+			buf.WriteString(line)
+			buf.WriteString("\n")
+		}
+		buf.WriteString("\n")
+	}
+	return buf.String()
+}
+
+type emitManifestInput struct {
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"mtime"`
+	SHA1    string `json:"sha1,omitempty"`
+}
+
+type emitManifestDir struct {
+	Path    string              `json:"path"`
+	Program string              `json:"program,omitempty"`
+	Entries []emitManifestInput `json:"entries"`
+}
+
+type emitManifest struct {
+	Version    int                 `json:"version"`
+	Program    string              `json:"program"`
+	SourceFile string              `json:"source_file"`
+	OutputDir  string              `json:"output_dir"`
+	PrimaryTU  string              `json:"primary_tu"`
+	UnitySHA1  string              `json:"unity_sha1"`
+	Defines    []string            `json:"defines"`
+	Flags      map[string]string   `json:"flags"`
+	Files      []emitManifestInput `json:"files"`
+	Dirs       []emitManifestDir   `json:"dirs"`
+	Headers    []emitManifestInput `json:"headers"`
+	LinkArgs   []string            `json:"link_args"`
+	LinkInputs []emitManifestInput `json:"link_inputs,omitempty"`
+	AhoyBin    emitManifestInput   `json:"ahoy_bin"`
+}
+
+type emitManifestData struct {
+	pkg        *Package
+	imports    map[string]*Package
+	unityC     string
+	sourceFile string
+	outputDir  string
+	primaryTU  string
+	defines    []string
+	flags      map[string]string
+	linkArgs   []string
+}
+
+// fileManifestInput stats path and, when withHash is set, records its SHA1.
+// Missing files are returned with empty SHA1 so the sea side can detect the
+// mismatch and rebuild instead of reusing a stale cache entry.
+func fileManifestInput(path string, withHash bool) emitManifestInput {
+	in := emitManifestInput{Path: path}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return in
+	}
+	in.Size = fi.Size()
+	in.ModTime = fi.ModTime().UnixNano()
+	if withHash {
+		if data, err := os.ReadFile(path); err == nil {
+			sum := sha1.Sum(data)
+			in.SHA1 = hex.EncodeToString(sum[:])
+		}
+	}
+	return in
+}
+
+func writeEmitManifest(path string, d emitManifestData) error {
+	absOut, err := filepath.Abs(d.outputDir)
+	if err != nil {
+		absOut = d.outputDir
+	}
+	m := emitManifest{
+		Version:    1,
+		Program:    d.pkg.Name,
+		SourceFile: d.sourceFile,
+		OutputDir:  absOut,
+		PrimaryTU:  d.primaryTU,
+		UnitySHA1:  func() string { s := sha1.Sum([]byte(d.unityC)); return hex.EncodeToString(s[:]) }(),
+		Defines:    append([]string{}, d.defines...),
+		Flags:      d.flags,
+		LinkArgs:   append([]string{}, d.linkArgs...),
+		AhoyBin:    emitManifestInput{},
+	}
+	if exe, err := os.Executable(); err == nil {
+		m.AhoyBin = fileManifestInput(exe, false)
+	}
+	for _, arg := range d.linkArgs {
+		lower := strings.ToLower(arg)
+		if strings.HasSuffix(lower, ".a") || strings.HasSuffix(lower, ".so") ||
+			strings.HasSuffix(lower, ".o") || strings.HasSuffix(lower, ".dylib") ||
+			strings.HasSuffix(lower, ".lib") || strings.HasSuffix(lower, ".dll") {
+			m.LinkInputs = append(m.LinkInputs, fileManifestInput(arg, false))
+		}
+	}
+
+	// Every .ahoy source that participated in the merge. Directory listings
+	// are recorded only for packages that share a `program NAME` across
+	// files: a standalone script never absorbs its neighbours, so unrelated
+	// scratch files in the same folder must not invalidate its cache.
+	packages := collectPackages(d.pkg, d.imports)
+	dirProgram := make(map[string]string) // dir -> program name
+	seenFiles := make(map[string]bool)
+	for _, p := range packages {
+		prog := ""
+		for _, f := range p.Files {
+			if f.ProgramName != "" {
+				prog = f.ProgramName
+				break
+			}
+		}
+		for _, f := range p.Files {
+			abs, err := filepath.Abs(f.Path)
+			if err != nil {
+				abs = f.Path
+			}
+			if seenFiles[abs] {
+				continue
+			}
+			seenFiles[abs] = true
+			m.Files = append(m.Files, fileManifestInput(abs, true))
+			if prog != "" {
+				dirProgram[filepath.Dir(abs)] = prog
+			}
+		}
+	}
+	sort.Slice(m.Files, func(i, j int) bool { return m.Files[i].Path < m.Files[j].Path })
+
+	dirs := make([]string, 0, len(dirProgram))
+	for dir := range dirProgram {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		prog := dirProgram[dir]
+		entry := emitManifestDir{Path: dir, Program: prog}
+		des, err := os.ReadDir(dir)
+		if err == nil {
+			for _, de := range des {
+				if de.IsDir() || !strings.HasSuffix(de.Name(), ".ahoy") {
+					continue
+				}
+				p := filepath.Join(dir, de.Name())
+				if peekProgramName(p) != prog {
+					continue
+				}
+				entry.Entries = append(entry.Entries, fileManifestInput(p, false))
+			}
+		}
+		m.Dirs = append(m.Dirs, entry)
+	}
+
+	// C headers the generated program includes (quoted includes), plus the
+	// .h imports from each Ahoy file. This is what the sea preprocessor will
+	// read, so a changed header must invalidate the cache.
+	seenHeaders := make(map[string]bool)
+	addHeader := func(p string) {
+		if p == "" || seenHeaders[p] {
+			return
+		}
+		seenHeaders[p] = true
+		m.Headers = append(m.Headers, fileManifestInput(p, true))
+	}
+	for _, line := range strings.Split(d.unityC, "\n") {
+		t := strings.TrimSpace(line)
+		const prefix = "#include \""
+		if !strings.HasPrefix(t, prefix) || !strings.HasSuffix(t, "\"") {
+			continue
+		}
+		p := t[len(prefix) : len(t)-1]
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(absOut, p)
+		}
+		if _, err := os.Stat(p); err == nil {
+			if abs, err := filepath.Abs(p); err == nil {
+				p = abs
+			}
+			addHeader(p)
+		}
+	}
+	for _, p := range packages {
+		for _, f := range p.Files {
+			if f.AST == nil {
+				continue
+			}
+			for _, child := range f.AST.Children {
+				if child.Type != ahoy.NODE_IMPORT_STATEMENT || !strings.HasSuffix(child.Value, ".h") {
+					continue
+				}
+				h := absFromFile(f.Path, child.Value)
+				if _, err := os.Stat(h); err == nil {
+					addHeader(h)
+				}
+			}
+		}
+	}
+	sort.Slice(m.Headers, func(i, j int) bool { return m.Headers[i].Path < m.Headers[j].Path })
+
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0644)
 }

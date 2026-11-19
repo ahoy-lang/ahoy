@@ -1,0 +1,23 @@
+program go_spawn_retry
+
+? Supervised retry: parloop_retry re-runs chunks whose function reported
+? failure (false), up to the attempt count, and yields true when every chunk
+? eventually succeeded. A single worker (jobs(1)) keeps the static counter
+? deterministic.
+
+@ flaky |start:int, end:int| bool:
+	static calls: int = 0
+	calls = calls + 1
+	return calls >= 2
+$
+
+@ main ||:
+	expected: []
+
+	p: jobs(1)
+	ok: p.parloop_retry(0, 10, &flaky, 3)
+	print(ok)
+	expected.push("1")
+
+	print(expected)
+$

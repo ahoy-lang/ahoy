@@ -1,0 +1,38 @@
+program go_spawn_nested
+
+? A spawned task can spawn its own tasks. The inner group is joined when
+? outer() returns, and that join happens inside the worker that runs it.
+? This exercises nested groups, worker-side joins and helping.
+
+@ fill |a:array[int], base:int| void:
+	loop i:0 to 10 do
+		a[i] = base + i
+	$
+$
+
+@ outer |a:array[int], b:array[int]| void:
+	ahoy fill(a, 100)
+	ahoy fill(b, 1000)
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	b: array[int] = []
+	loop i:0 to 10 do
+		a.push(0)
+		b.push(0)
+	$
+
+	ahoy outer(a, b)
+	ahoy_wait()
+
+	sa: a.total()
+	sb: b.total()
+	print(sa)
+	print(sb)
+	expected.push("1045")
+	expected.push("10045")
+	print(expected)
+$

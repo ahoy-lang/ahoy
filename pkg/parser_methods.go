@@ -36,13 +36,13 @@ func (p *Parser) parseMethodDeclaration() *ASTNode {
 		Line:   methodName.Line,
 		Column: methodName.Column,
 	}
-	recvParam := &ASTNode{
+	recvParam := p.newNode(ASTNode{
 		Type:     NODE_IDENTIFIER,
 		Value:    recvName.Value,
 		DataType: recvType,
 		Line:     recvName.Line,
 		Column:   recvName.Column,
-	}
+	})
 	return p.parseFunctionWithDoubleColon(mangled, recvParam,
 		&MethodInfo{Receiver: recvNorm, Name: methodName.Value})
 }

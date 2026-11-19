@@ -68,11 +68,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			p.expect(TOKEN_ASSIGN)
 			value := p.parseExpression()
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_ASSIGNMENT,
 				Children: []*ASTNode{target, value},
 				Line:     target.Line,
-			}
+			})
 		}
 	}
 
@@ -102,11 +102,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			value := p.parseExpression()
 
 			// Convert to assignment node
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_ASSIGNMENT,
 				Children: []*ASTNode{target, value},
 				Line:     target.Line,
-			}
+			})
 		}
 	}
 
@@ -156,11 +156,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			}
 
 			// Convert to assignment node
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_ASSIGNMENT,
 				Children: []*ASTNode{target, value},
 				Line:     target.Line,
-			}
+			})
 		}
 	}
 
@@ -225,18 +225,18 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					// Create a copy of target for the right side of the binary op
 					targetCopy := p.copyASTNode(target)
 
-					binaryOp := &ASTNode{
+					binaryOp := p.newNode(ASTNode{
 						Type:     NODE_BINARY_OP,
 						Value:    op,
 						Children: []*ASTNode{targetCopy, value},
 						Line:     target.Line,
-					}
+					})
 
-					return &ASTNode{
+					return p.newNode(ASTNode{
 						Type:     NODE_ASSIGNMENT,
 						Children: []*ASTNode{target, binaryOp},
 						Line:     target.Line,
-					}
+					})
 				} else {
 					if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_EQUALS {
 						p.advance()
@@ -245,11 +245,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					}
 					value := p.parseExpression()
 
-					return &ASTNode{
+					return p.newNode(ASTNode{
 						Type:     NODE_ASSIGNMENT,
 						Children: []*ASTNode{target, value},
 						Line:     target.Line,
-					}
+					})
 				}
 			}
 		}
@@ -276,18 +276,18 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				// Create a copy of target for the right side of the binary op
 				targetCopy := p.copyASTNode(target)
 
-				binaryOp := &ASTNode{
+				binaryOp := p.newNode(ASTNode{
 					Type:     NODE_BINARY_OP,
 					Value:    op,
 					Children: []*ASTNode{targetCopy, value},
 					Line:     target.Line,
-				}
+				})
 
-				return &ASTNode{
+				return p.newNode(ASTNode{
 					Type:     NODE_ASSIGNMENT,
 					Children: []*ASTNode{target, binaryOp},
 					Line:     target.Line,
-				}
+				})
 			} else {
 				isColon := p.current().Type == TOKEN_ASSIGN
 				if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_EQUALS {
@@ -302,11 +302,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					p.checkDictKeyAssign(dictNameTok.Value, target.Children[0], isColon, target.Line)
 				}
 
-				return &ASTNode{
+				return p.newNode(ASTNode{
 					Type:     NODE_ASSIGNMENT,
 					Children: []*ASTNode{target, value},
 					Line:     target.Line,
-				}
+				})
 			}
 		}
 		p.pos = savedPos // restore position
@@ -368,23 +368,23 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				// Create a copy of target for the right side of the binary op
 				targetCopy := p.copyASTNode(target)
 
-				binaryOp := &ASTNode{
+				binaryOp := p.newNode(ASTNode{
 					Type:     NODE_BINARY_OP,
 					Value:    op,
 					Children: []*ASTNode{targetCopy, value},
 					Line:     target.Line,
-				}
+				})
 
 				// Validate property assignment in lint mode
 				if p.LintMode && (target.Type == NODE_MEMBER_ACCESS || target.Type == NODE_STATIC_MEMBER_ACCESS) {
 					p.validatePropertyAssignment(target, binaryOp, target.Line)
 				}
 
-				return &ASTNode{
+				return p.newNode(ASTNode{
 					Type:     NODE_ASSIGNMENT,
 					Children: []*ASTNode{target, binaryOp},
 					Line:     target.Line,
-				}
+				})
 			} else {
 				if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_EQUALS {
 					p.advance()
@@ -398,11 +398,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					p.validatePropertyAssignment(target, value, target.Line)
 				}
 
-				return &ASTNode{
+				return p.newNode(ASTNode{
 					Type:     NODE_ASSIGNMENT,
 					Children: []*ASTNode{target, value},
 					Line:     target.Line,
-				}
+				})
 			}
 		}
 	}
@@ -431,11 +431,11 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			p.expect(TOKEN_ASSIGN)
 			value := p.parseExpression()
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_ASSIGNMENT,
 				Children: []*ASTNode{target, value},
 				Line:     target.Line,
-			}
+			})
 		}
 	}
 
@@ -451,19 +451,19 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 		op := p.getCompoundAssignOp(opToken.Type)
 
 		// Create identifier node for the right side of binary op
-		identNode := &ASTNode{
+		identNode := p.newNode(ASTNode{
 			Type:  NODE_IDENTIFIER,
 			Value: name.Value,
 			Line:  line,
-		}
+		})
 
 		// Create binary operation: identifier + value
-		binaryOp := &ASTNode{
+		binaryOp := p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op,
 			Children: []*ASTNode{identNode, value},
 			Line:     line,
-		}
+		})
 
 		// Compound assignment is a reassignment - check variable exists in lint mode
 		if p.LintMode {
@@ -490,12 +490,12 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 		}
 
 		// Create assignment: identifier: (identifier + value)
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_ASSIGNMENT,
 			Value:    name.Value,           // Variable name goes in Value field
 			Children: []*ASTNode{binaryOp}, // Binary op is the value being assigned
 			Line:     line,
-		}
+		})
 	}
 
 	// NEW SYNTAX: Check for `identifier = value` (reassignment) or `identifier := value` (tuple smart assign)
@@ -548,13 +548,13 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				}
 			}
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_CONSTANT_DECLARATION,
 				Value:    name.Value,
 				DataType: "", // No explicit type for = or :=
 				Line:     line,
 				Children: []*ASTNode{value},
-			}
+			})
 		}
 
 		// Check which operator we're consuming
@@ -603,12 +603,12 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					}
 
 					// Return reassignment node
-					return &ASTNode{
+					return p.newNode(ASTNode{
 						Type:     NODE_ASSIGNMENT,
 						Value:    name.Value,
 						Children: []*ASTNode{value},
 						Line:     line,
-					}
+					})
 				}
 			}
 
@@ -618,12 +618,12 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			}
 			value := p.parseExpression()
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_ASSIGNMENT,
 				Value:    name.Value,
 				Children: []*ASTNode{value},
 				Line:     line,
-			}
+			})
 		}
 
 		// Skip newlines before parsing value
@@ -631,7 +631,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			p.advance()
 		}
 
-		value := p.parseExpression()
+		value := p.parseDeclarationValue()
 
 		// Record the declaration in every mode; see nameIsKnownVariable.
 		p.recordKnownVar(name.Value)
@@ -649,14 +649,14 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				p.recordErrorAtLine("`static` needs a declaration (`static x: Type = value`); this is not one", line)
 			}
 		}
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_VARIABLE_DECLARATION,
 			Value:    name.Value,
 			DataType: "", // Empty means type is inferred
 			Line:     line,
 			IsStatic: isStatic,
 			Children: []*ASTNode{value},
-		}
+		})
 	}
 
 	if p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].Type == TOKEN_ASSIGN {
@@ -732,13 +732,13 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				}
 			}
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_CONSTANT_DECLARATION,
 				Value:    name.Value,
 				DataType: explicitType,
 				Line:     line,
 				Children: []*ASTNode{value},
-			}
+			})
 		}
 
 		p.expect(TOKEN_ASSIGN)
@@ -919,13 +919,13 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			// Check for empty <>
 			if p.current().Type == TOKEN_RANGLE {
 				p.advance()
-				value = &ASTNode{
+				value = p.newNode(ASTNode{
 					Type:     NODE_OBJECT_LITERAL,
 					DataType: "object",
 					Value:    explicitType, // Set the type name
 					Children: []*ASTNode{},
 					Line:     line,
-				}
+				})
 			} else if (p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_STRING) &&
 				p.peek(1).Type == TOKEN_ASSIGN {
 				// Parse object literal with properties
@@ -938,15 +938,15 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					}
 				}
 			} else {
-				// Parse as regular expression (fallback)
-				value = p.parseExpression()
+				// Parse as regular expression (fallback), or a result spawn.
+				value = p.parseDeclarationValue()
 			}
 		} else {
 			// Skip newlines before parsing value for multiline literals
 			for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
 				p.advance()
 			}
-			value = p.parseExpression()
+			value = p.parseDeclarationValue()
 		}
 
 		// Type checking in lint mode
@@ -1139,14 +1139,14 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			p.recordErrorAtLine("`static` needs a declaration (`static x: Type = value`); this is not one", line)
 		}
 
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     nodeType,
 			Value:    name.Value,
 			DataType: explicitType,
 			IsStatic: isStatic && nodeType == NODE_VARIABLE_DECLARATION,
 			Children: []*ASTNode{value},
 			Line:     line,
-		}
+		})
 	}
 
 	return p.parseExpression()
@@ -1173,7 +1173,7 @@ func (p *Parser) parseArgBitwiseOr() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseArgBitwiseXor()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1184,7 +1184,7 @@ func (p *Parser) parseArgBitwiseXor() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseArgBitwiseAnd()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1195,7 +1195,7 @@ func (p *Parser) parseArgBitwiseAnd() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseShiftExpression()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1214,14 +1214,14 @@ func (p *Parser) parseCallArgument() *ASTNode {
 		value := p.parseCallArgumentExpression()
 
 		// Create a special node to represent named argument
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:  NODE_BINARY_OP,
 			Value: "named_arg",
 			Children: []*ASTNode{
 				{Type: NODE_IDENTIFIER, Value: paramName},
 				value,
 			},
-		}
+		})
 	}
 
 	// Calls nest with parens now: print(len(items)). No speculation is
@@ -1315,12 +1315,12 @@ func (p *Parser) tryParseNestedCall(name Token) (result *ASTNode) {
 	p.advance() // consume the identifier
 	p.advance() // consume the opening pipe
 
-	call := &ASTNode{
+	call := p.newNode(ASTNode{
 		Type:   NODE_CALL,
 		Value:  name.Value,
 		Line:   name.Line,
 		Column: name.Column,
-	}
+	})
 
 	// An opening pipe is followed by an argument, or by the nested call's own
 	// closing pipe. When the token after it cannot start an expression, the
@@ -1375,7 +1375,7 @@ func (p *Parser) tryParseNestedCall(name Token) (result *ASTNode) {
 }
 
 func (p *Parser) parseBlock() *ASTNode {
-	block := &ASTNode{Type: NODE_BLOCK}
+	block := p.newNode(ASTNode{Type: NODE_BLOCK})
 
 	for p.current().Type != TOKEN_DEDENT && p.current().Type != TOKEN_EOF {
 		if p.current().Type == TOKEN_NEWLINE {
@@ -1397,7 +1397,7 @@ func (p *Parser) parseBlock() *ASTNode {
 
 // parseBlockUntilEnd parses statements until encountering '$' keyword
 func (p *Parser) parseBlockUntilEnd(constructName string, startLine int) *ASTNode {
-	block := &ASTNode{Type: NODE_BLOCK}
+	block := p.newNode(ASTNode{Type: NODE_BLOCK})
 
 	// Remember the depth when entering - if it decreases, a nested $#N closed us
 	entryDepth := p.blockDepth
@@ -1474,7 +1474,7 @@ func (p *Parser) parseBlockUntilEnd(constructName string, startLine int) *ASTNod
 			if j < len(p.tokens) {
 				switch p.tokens[j].Type {
 				case TOKEN_IF, TOKEN_LOOP, TOKEN_WHILE, TOKEN_SWITCH, TOKEN_FUNC,
-					TOKEN_STRUCT, TOKEN_ENUM, TOKEN_ALIAS, TOKEN_UNION, TOKEN_WHEN:
+					TOKEN_STRUCT, TOKEN_ENUM, TOKEN_ALIAS, TOKEN_WHEN:
 					opensBlock = true
 				case TOKEN_NEWLINE, TOKEN_END, TOKEN_EOF, TOKEN_DEDENT:
 					silent = true
@@ -1611,11 +1611,11 @@ func (p *Parser) parseTernaryExpression() *ASTNode {
 			return condition
 		}
 
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_TERNARY,
 			Children: []*ASTNode{condition, trueBranch, falseBranch},
 			Line:     condition.Line,
-		}
+		})
 	}
 
 	return condition
@@ -1633,11 +1633,11 @@ func (p *Parser) parseExpressionContinuation(leftNode *ASTNode) *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseAdditiveExpression()
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	// Removed comparison words error clearly, then parse as the symbol so
@@ -1650,11 +1650,11 @@ func (p *Parser) parseExpressionContinuation(leftNode *ASTNode) *ASTNode {
 			p.recordError(fmt.Sprintf("`%s` was removed; write `%s` instead", p.current().Value, sym))
 			p.advance()
 			right := p.parseAdditiveExpression()
-			left = &ASTNode{
+			left = p.newNode(ASTNode{
 				Type:     NODE_BINARY_OP,
 				Value:    sym,
 				Children: []*ASTNode{left, right},
-			}
+			})
 		}
 	}
 
@@ -1668,11 +1668,11 @@ func (p *Parser) parseOrExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseAndExpression()
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	return left
@@ -1685,11 +1685,11 @@ func (p *Parser) parseAndExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseBitwiseOrExpression()
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	return left
@@ -1705,7 +1705,7 @@ func (p *Parser) parseBitwiseOrExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseBitwiseXorExpression()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1716,7 +1716,7 @@ func (p *Parser) parseBitwiseXorExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseBitwiseAndExpression()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1727,7 +1727,7 @@ func (p *Parser) parseBitwiseAndExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseEqualityExpression()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1784,29 +1784,29 @@ func (p *Parser) parseEqualityExpression() *ASTNode {
 			if isNegated {
 				listValue = "is not"
 			}
-			left = &ASTNode{
+			left = p.newNode(ASTNode{
 				Type:     NODE_IS_LIST,
 				Value:    listValue,
 				Children: append([]*ASTNode{left}, values...),
 				Line:     left.Line,
 				Column:   left.Column,
-			}
+			})
 			continue
 		}
 
-		comparison := &ASTNode{
+		comparison := p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 
 		// If "is not", wrap in NOT node
 		if isNegated {
-			left = &ASTNode{
+			left = p.newNode(ASTNode{
 				Type:     NODE_UNARY_OP,
 				Value:    "not",
 				Children: []*ASTNode{comparison},
-			}
+			})
 		} else {
 			left = comparison
 		}
@@ -1848,12 +1848,12 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 				key := p.parseCallArgument()
 				p.expect(TOKEN_RANGLE)
 
-				left = &ASTNode{
+				left = p.newNode(ASTNode{
 					Type:     NODE_DICT_ACCESS,
 					Value:    left.Value,
 					Children: []*ASTNode{key},
 					Line:     left.Line,
-				}
+				})
 
 				// Continue to check for more operations
 				continue
@@ -1871,11 +1871,11 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseShiftExpression()
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	// Removed comparison words error clearly, then parse as the symbol so
@@ -1888,11 +1888,11 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 			p.recordError(fmt.Sprintf("`%s` was removed; write `%s` instead", p.current().Value, sym))
 			p.advance()
 			right := p.parseShiftExpression()
-			left = &ASTNode{
+			left = p.newNode(ASTNode{
 				Type:     NODE_BINARY_OP,
 				Value:    sym,
 				Children: []*ASTNode{left, right},
-			}
+			})
 		}
 	}
 
@@ -1907,7 +1907,7 @@ func (p *Parser) parseShiftExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseAdditiveExpression()
-		left = &ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}}
+		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
 }
@@ -1954,11 +1954,11 @@ func (p *Parser) parseAdditiveExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parseMultiplicativeExpression()
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	// Removed word operators error clearly, then parse as the symbol so
@@ -1971,11 +1971,11 @@ func (p *Parser) parseAdditiveExpression() *ASTNode {
 			p.recordError(fmt.Sprintf("`%s` was removed; write `%s` instead", p.current().Value, sym))
 			p.advance()
 			right := p.parseMultiplicativeExpression()
-			left = &ASTNode{
+			left = p.newNode(ASTNode{
 				Type:     NODE_BINARY_OP,
 				Value:    sym,
 				Children: []*ASTNode{left, right},
-			}
+			})
 		}
 	}
 
@@ -1990,11 +1990,11 @@ func (p *Parser) parseMultiplicativeExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parsePowerExpression()
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	// Removed word operators error clearly, then parse as the symbol so
@@ -2007,11 +2007,11 @@ func (p *Parser) parseMultiplicativeExpression() *ASTNode {
 			p.recordError(fmt.Sprintf("`%s` was removed; write `%s` instead", p.current().Value, sym))
 			p.advance()
 			right := p.parsePowerExpression()
-			left = &ASTNode{
+			left = p.newNode(ASTNode{
 				Type:     NODE_BINARY_OP,
 				Value:    sym,
 				Children: []*ASTNode{left, right},
-			}
+			})
 		}
 	}
 
@@ -2026,11 +2026,11 @@ func (p *Parser) parsePowerExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		right := p.parsePowerExpression() // Right-associative recursion
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    "pow", // Normalize to "pow" for code generation
 			Children: []*ASTNode{left, right},
-		}
+		})
 		_ = op // Suppress unused warning
 	}
 
@@ -2043,11 +2043,11 @@ func (p *Parser) parsePowerExpression() *ASTNode {
 		p.recordError("`pow` was removed; write `**` instead")
 		p.advance()
 		right := p.parsePowerExpression() // Right-associative recursion
-		left = &ASTNode{
+		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    "pow",
 			Children: []*ASTNode{left, right},
-		}
+		})
 	}
 
 	return left
@@ -2068,11 +2068,11 @@ func (p *Parser) parseUnaryExpression() *ASTNode {
 		}
 		expr := p.parseUnaryExpression()
 		p.inFunctionReference = savedFuncRef
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_UNARY_OP,
 			Value:    op.Value,
 			Children: []*ASTNode{expr},
-		}
+		})
 	}
 	// `%name` is unique-name scene access (bell): a bare `%` stays the
 	// modulo operator, which the binary layer owns. `%` glued to an
@@ -2084,12 +2084,12 @@ func (p *Parser) parseUnaryExpression() *ASTNode {
 		p.advance()
 		name := p.current()
 		p.advance()
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:   NODE_UNIQUE_ACCESS,
 			Value:  name.Value,
 			Line:   pct.Line,
 			Column: pct.Column,
-		}
+		})
 	}
 
 	return p.parsePrimaryExpression()

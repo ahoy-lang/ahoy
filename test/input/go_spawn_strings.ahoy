@@ -1,0 +1,37 @@
+program go_spawn_strings
+
+? Four tasks build f-strings in a loop. This exercises per-task arena
+? temporaries and the per-task rewind; the result must stay exact.
+
+@ work |out:array[int], n:int| void:
+	total: int = 0
+	loop i:0 to n do
+		s: f"value {i}"
+		total = total + len(s)
+	$
+	out[0] = total
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	b: array[int] = []
+	c: array[int] = []
+	d: array[int] = []
+	a.push(0)
+	b.push(0)
+	c.push(0)
+	d.push(0)
+
+	ahoy work(a, 100)
+	ahoy work(b, 100)
+	ahoy work(c, 100)
+	ahoy work(d, 100)
+	ahoy_wait()
+
+	total: a[0] + b[0] + c[0] + d[0]
+	print(total)
+	expected.push("3160")
+	print(expected)
+$

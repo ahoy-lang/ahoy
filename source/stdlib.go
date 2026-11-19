@@ -1,6 +1,11 @@
 package main
 
-import "strings"
+import (
+	"sort"
+	"strings"
+
+	"ahoy"
+)
 
 // StdlibFunc represents a stdlib function definition
 type StdlibFunc struct {
@@ -30,10 +35,10 @@ var ArrayMethods = map[string]StdlibFunc{
 		Params: "arr:array", Doc: "Removes and returns the last element",
 		Code: "intptr_t ahoy_array_pop(AhoyArray* arr) {\n    if (arr->length == 0) return 0;\n    return arr->data[--arr->length];\n}\n",
 	},
-	"sum": {
-		Name: "ahoy_array_sum", Category: "array", MethodName: "sum", ReturnType: "int",
+	"total": {
+		Name: "ahoy_array_total", Category: "array", MethodName: "total", ReturnType: "int",
 		Params: "arr:array", Doc: "Returns the sum of all numeric elements",
-		Code: "int ahoy_array_sum(AhoyArray* arr) {\n    int total = 0;\n    for (int i = 0; i < arr->length; i++) {\n        total += (int)arr->data[i];\n    }\n    return total;\n}\n",
+		Code: "int ahoy_array_total(AhoyArray* arr) {\n    int total = 0;\n    for (int i = 0; i < arr->length; i++) {\n        total += (int)arr->data[i];\n    }\n    return total;\n}\n",
 	},
 	"has": {
 		Name: "ahoy_array_has", Category: "array", MethodName: "has", ReturnType: "bool",
@@ -267,67 +272,70 @@ var StringMethods = map[string]StdlibFunc{
 
 // BuiltinFuncs contains built-in function definitions
 var BuiltinFuncs = map[string]StdlibFunc{
-	"print":      {Name: "print", Category: "builtin", MethodName: "print", ReturnType: "void", Params: "value:any", Doc: "Prints a value to stdout"},
-	"log":        {Name: "log", Category: "builtin", MethodName: "log", ReturnType: "void", Params: "value:any", Doc: "Logs a value with debug formatting"},
-	"panic":      {Name: "panic", Category: "builtin", MethodName: "panic", ReturnType: "void", Params: "message:string", Doc: "Terminates with error message"},
-	"assert":     {Name: "assert", Category: "builtin", MethodName: "assert", ReturnType: "void", Params: "condition:bool, message:string", Doc: "Asserts condition is true"},
-	"free":       {Name: "free", Category: "builtin", MethodName: "free", ReturnType: "void", Params: "ptr:any", Doc: "Frees heap-allocated memory"},
-	"read_json":  {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, string", Params: "filename:string", Doc: "Reads and parses a JSON file"},
-	"write_json": {Name: "write_json", Category: "builtin", MethodName: "write_json", ReturnType: "string", Params: "filename:string, data:json", Doc: "Writes JSON to file"},
-	"len":        {Name: "len", Category: "builtin", MethodName: "len", ReturnType: "int", Params: "value:any", Doc: "Returns length of arrays/strings/dicts"},
-	"typeof":     {Name: "typeof", Category: "builtin", MethodName: "typeof", ReturnType: "string", Params: "value:any", Doc: "Returns type as string"},
-	"str":        {Name: "str", Category: "builtin", MethodName: "str", ReturnType: "string", Params: "value:any", Doc: "Converts to string"},
-	"int":        {Name: "int", Category: "builtin", MethodName: "int", ReturnType: "int", Params: "value:any", Doc: "Converts to integer"},
-	"float":      {Name: "float", Category: "builtin", MethodName: "float", ReturnType: "float", Params: "value:any", Doc: "Converts to float"},
-	"f32":        {Name: "f32", Category: "builtin", MethodName: "f32", ReturnType: "f32", Params: "value:any", Doc: "Narrows to 4-byte float"},
-	"i8":         {Name: "i8", Category: "builtin", MethodName: "i8", ReturnType: "i8", Params: "value:any", Doc: "Casts to a signed 8-bit integer"},
-	"u8":         {Name: "u8", Category: "builtin", MethodName: "u8", ReturnType: "u8", Params: "value:any", Doc: "Casts to an unsigned 8-bit integer"},
-	"i16":        {Name: "i16", Category: "builtin", MethodName: "i16", ReturnType: "i16", Params: "value:any", Doc: "Casts to a signed 16-bit integer"},
-	"u16":        {Name: "u16", Category: "builtin", MethodName: "u16", ReturnType: "u16", Params: "value:any", Doc: "Casts to an unsigned 16-bit integer"},
-	"i32":        {Name: "i32", Category: "builtin", MethodName: "i32", ReturnType: "i32", Params: "value:any", Doc: "Casts to a signed 32-bit integer"},
-	"u32":        {Name: "u32", Category: "builtin", MethodName: "u32", ReturnType: "u32", Params: "value:any", Doc: "Casts to an unsigned 32-bit integer"},
-	"i64":        {Name: "i64", Category: "builtin", MethodName: "i64", ReturnType: "i64", Params: "value:any", Doc: "Casts to a signed 64-bit integer"},
-	"u64":        {Name: "u64", Category: "builtin", MethodName: "u64", ReturnType: "u64", Params: "value:any", Doc: "Casts to an unsigned 64-bit integer"},
-	"buffer":     {Name: "buffer", Category: "builtin", MethodName: "buffer", ReturnType: "buffer[f32]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[f32] of length n"},
-	"buffer_int": {Name: "buffer_int", Category: "builtin", MethodName: "buffer_int", ReturnType: "buffer[int]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[int] of length n"},
-	"from_code": {Name: "from_code", Category: "builtin", MethodName: "from_code", ReturnType: "string", Params: "code:int", Doc: "Encodes a Unicode codepoint as UTF-8 (1-3 bytes; out-of-range yields '?')"},
-	"grow":       {Name: "grow", Category: "builtin", MethodName: "grow", ReturnType: "buffer", Params: "buf:buffer, n:int", Doc: "Returns a new buffer of length n with the first elements copied over"},
-	"to_bytes":   {Name: "to_bytes", Category: "builtin", MethodName: "to_bytes", ReturnType: "array", Params: "buf:buffer", Doc: "Serializes a buffer[f32] to an array[int] image: LE u32 count followed by LE float32 bytes"},
-	"from_bytes": {Name: "from_bytes", Category: "builtin", MethodName: "from_bytes", ReturnType: "buffer[f32]", Params: "bytes:array", Doc: "Rebuilds a buffer[f32] from an image, verifying framing exactly; corrupt images yield an empty buffer"},
-	"from_bytes_int": {Name: "from_bytes_int", Category: "builtin", MethodName: "from_bytes_int", ReturnType: "buffer[int]", Params: "bytes:array", Doc: "Rebuilds a buffer[int] from an image, verifying framing and lane exactly; corrupt images yield an empty buffer"},
-	"from_bytes_ok": {Name: "from_bytes_ok", Category: "builtin", MethodName: "from_bytes_ok", ReturnType: "bool", Params: "bytes:array", Doc: "Verifies a to_bytes image (length, count, tags, ranges) without rebuilding it"},
-	"input":      {Name: "input", Category: "builtin", MethodName: "input", ReturnType: "string", Params: "prompt:string", Doc: "Reads input from stdin"},
-	"sleep":      {Name: "sleep", Category: "builtin", MethodName: "sleep", ReturnType: "void", Params: "milliseconds:int", Doc: "Pauses execution"},
-	"exit":       {Name: "exit", Category: "builtin", MethodName: "exit", ReturnType: "void", Params: "code:int", Doc: "Exits with code"},
-	"rand":       {Name: "rand", Category: "builtin", MethodName: "rand", ReturnType: "int", Params: "", Doc: "Returns random integer"},
-	"rand_range": {Name: "rand_range", Category: "builtin", MethodName: "rand_range", ReturnType: "int", Params: "min:int, max:int", Doc: "Returns random in range"},
+	"print":           {Name: "print", Category: "builtin", MethodName: "print", ReturnType: "void", Params: "value:any", Doc: "Prints a value to stdout"},
+	"log":             {Name: "log", Category: "builtin", MethodName: "log", ReturnType: "void", Params: "value:any", Doc: "Logs a value with debug formatting"},
+	"panic":           {Name: "panic", Category: "builtin", MethodName: "panic", ReturnType: "void", Params: "message:string", Doc: "Terminates with error message"},
+	"assert":          {Name: "assert", Category: "builtin", MethodName: "assert", ReturnType: "void", Params: "condition:bool, message:string", Doc: "Asserts condition is true"},
+	"free":            {Name: "free", Category: "builtin", MethodName: "free", ReturnType: "void", Params: "ptr:any", Doc: "Frees heap-allocated memory"},
+	"ahoy_wait":       {Name: "ahoy_wait", Category: "builtin", MethodName: "ahoy_wait", ReturnType: "void", Params: "ms:int", Doc: "Joins every task spawned by the current function (implicit at function end). With ms, waits at most that long, then cancels the group and aborts listing the outstanding tasks"},
+	"ahoy_task_count": {Name: "ahoy_task_count", Category: "builtin", MethodName: "ahoy_task_count", ReturnType: "int", Params: "", Doc: "Number of tasks still outstanding in the current implicit group"},
+	"ahoy_tasks":      {Name: "ahoy_tasks", Category: "builtin", MethodName: "ahoy_tasks", ReturnType: "string", Params: "", Doc: "Human-readable snapshot of the current task group (queued/running tasks and their spawn sites)"},
+	"read_json":       {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, string", Params: "filename:string", Doc: "Reads and parses a JSON file"},
+	"write_json":      {Name: "write_json", Category: "builtin", MethodName: "write_json", ReturnType: "string", Params: "filename:string, data:json", Doc: "Writes JSON to file"},
+	"len":             {Name: "len", Category: "builtin", MethodName: "len", ReturnType: "int", Params: "value:any", Doc: "Returns length of arrays/strings/dicts"},
+	"typeof":          {Name: "typeof", Category: "builtin", MethodName: "typeof", ReturnType: "string", Params: "value:any", Doc: "Returns type as string"},
+	"str":             {Name: "str", Category: "builtin", MethodName: "str", ReturnType: "string", Params: "value:any", Doc: "Converts to string"},
+	"int":             {Name: "int", Category: "builtin", MethodName: "int", ReturnType: "int", Params: "value:any", Doc: "Converts to integer"},
+	"float":           {Name: "float", Category: "builtin", MethodName: "float", ReturnType: "float", Params: "value:any", Doc: "Converts to float"},
+	"f32":             {Name: "f32", Category: "builtin", MethodName: "f32", ReturnType: "f32", Params: "value:any", Doc: "Narrows to 4-byte float"},
+	"i8":              {Name: "i8", Category: "builtin", MethodName: "i8", ReturnType: "i8", Params: "value:any", Doc: "Casts to a signed 8-bit integer"},
+	"u8":              {Name: "u8", Category: "builtin", MethodName: "u8", ReturnType: "u8", Params: "value:any", Doc: "Casts to an unsigned 8-bit integer"},
+	"i16":             {Name: "i16", Category: "builtin", MethodName: "i16", ReturnType: "i16", Params: "value:any", Doc: "Casts to a signed 16-bit integer"},
+	"u16":             {Name: "u16", Category: "builtin", MethodName: "u16", ReturnType: "u16", Params: "value:any", Doc: "Casts to an unsigned 16-bit integer"},
+	"i32":             {Name: "i32", Category: "builtin", MethodName: "i32", ReturnType: "i32", Params: "value:any", Doc: "Casts to a signed 32-bit integer"},
+	"u32":             {Name: "u32", Category: "builtin", MethodName: "u32", ReturnType: "u32", Params: "value:any", Doc: "Casts to an unsigned 32-bit integer"},
+	"i64":             {Name: "i64", Category: "builtin", MethodName: "i64", ReturnType: "i64", Params: "value:any", Doc: "Casts to a signed 64-bit integer"},
+	"u64":             {Name: "u64", Category: "builtin", MethodName: "u64", ReturnType: "u64", Params: "value:any", Doc: "Casts to an unsigned 64-bit integer"},
+	"buffer":          {Name: "buffer", Category: "builtin", MethodName: "buffer", ReturnType: "buffer[f32]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[f32] of length n"},
+	"buffer_int":      {Name: "buffer_int", Category: "builtin", MethodName: "buffer_int", ReturnType: "buffer[int]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[int] of length n"},
+	"from_code":       {Name: "from_code", Category: "builtin", MethodName: "from_code", ReturnType: "string", Params: "code:int", Doc: "Encodes a Unicode codepoint as UTF-8 (1-3 bytes; out-of-range yields '?')"},
+	"grow":            {Name: "grow", Category: "builtin", MethodName: "grow", ReturnType: "buffer", Params: "buf:buffer, n:int", Doc: "Returns a new buffer of length n with the first elements copied over"},
+	"to_bytes":        {Name: "to_bytes", Category: "builtin", MethodName: "to_bytes", ReturnType: "array", Params: "buf:buffer", Doc: "Serializes a buffer[f32] to an array[int] image: LE u32 count followed by LE float32 bytes"},
+	"from_bytes":      {Name: "from_bytes", Category: "builtin", MethodName: "from_bytes", ReturnType: "buffer[f32]", Params: "bytes:array", Doc: "Rebuilds a buffer[f32] from an image, verifying framing exactly; corrupt images yield an empty buffer"},
+	"from_bytes_int":  {Name: "from_bytes_int", Category: "builtin", MethodName: "from_bytes_int", ReturnType: "buffer[int]", Params: "bytes:array", Doc: "Rebuilds a buffer[int] from an image, verifying framing and lane exactly; corrupt images yield an empty buffer"},
+	"from_bytes_ok":   {Name: "from_bytes_ok", Category: "builtin", MethodName: "from_bytes_ok", ReturnType: "bool", Params: "bytes:array", Doc: "Verifies a to_bytes image (length, count, tags, ranges) without rebuilding it"},
+	"input":           {Name: "input", Category: "builtin", MethodName: "input", ReturnType: "string", Params: "prompt:string", Doc: "Reads input from stdin"},
+	"sleep":           {Name: "sleep", Category: "builtin", MethodName: "sleep", ReturnType: "void", Params: "milliseconds:int", Doc: "Pauses execution"},
+	"exit":            {Name: "exit", Category: "builtin", MethodName: "exit", ReturnType: "void", Params: "code:int", Doc: "Exits with code"},
+	"rand":            {Name: "rand", Category: "builtin", MethodName: "rand", ReturnType: "int", Params: "", Doc: "Returns random integer"},
+	"rand_range":      {Name: "rand_range", Category: "builtin", MethodName: "rand_range", ReturnType: "int", Params: "min:int, max:int", Doc: "Returns random in range"},
 	// The math builtins.
-	"abs":          {Name: "abs", Category: "builtin", MethodName: "abs", ReturnType: "float", Params: "x:float", Doc: "The absolute value"},
-	"min":          {Name: "min", Category: "builtin", MethodName: "min", ReturnType: "float", Params: "a:float, b:float", Doc: "The smaller of two numbers"},
-	"max":          {Name: "max", Category: "builtin", MethodName: "max", ReturnType: "float", Params: "a:float, b:float", Doc: "The larger of two numbers"},
-	"clamp":        {Name: "clamp", Category: "builtin", MethodName: "clamp", ReturnType: "float", Params: "x:float, lo:float, hi:float", Doc: "Keeps a number between a low and a high bound"},
-	"lerp":         {Name: "lerp", Category: "builtin", MethodName: "lerp", ReturnType: "float", Params: "a:float, b:float, t:float", Doc: "Interpolates between two numbers (t from 0 to 1)"},
-	"sign":         {Name: "sign", Category: "builtin", MethodName: "sign", ReturnType: "int", Params: "x:float", Doc: "-1, 0 or 1, the sign of a number"},
-	"floor":        {Name: "floor", Category: "builtin", MethodName: "floor", ReturnType: "float", Params: "x:float", Doc: "The largest whole number not above x"},
-	"ceil":         {Name: "ceil", Category: "builtin", MethodName: "ceil", ReturnType: "float", Params: "x:float", Doc: "The smallest whole number not below x"},
-	"round":        {Name: "round", Category: "builtin", MethodName: "round", ReturnType: "float", Params: "x:float", Doc: "The nearest whole number"},
-	"sqrt":         {Name: "sqrt", Category: "builtin", MethodName: "sqrt", ReturnType: "float", Params: "x:float", Doc: "The square root"},
-	"pow":          {Name: "pow", Category: "builtin", MethodName: "pow", ReturnType: "float", Params: "x:float, y:float", Doc: "x raised to the power y"},
-	"hypot":        {Name: "hypot", Category: "builtin", MethodName: "hypot", ReturnType: "float", Params: "x:float, y:float", Doc: "The length of the hypotenuse of a right triangle"},
-	"mod":          {Name: "mod", Category: "builtin", MethodName: "mod", ReturnType: "float", Params: "x:float, y:float", Doc: "The remainder of x divided by y"},
-	"sin":          {Name: "sin", Category: "builtin", MethodName: "sin", ReturnType: "float", Params: "x:float", Doc: "The sine of x (radians)"},
-	"cos":          {Name: "cos", Category: "builtin", MethodName: "cos", ReturnType: "float", Params: "x:float", Doc: "The cosine of x (radians)"},
-	"tan":          {Name: "tan", Category: "builtin", MethodName: "tan", ReturnType: "float", Params: "x:float", Doc: "The tangent of x (radians)"},
-	"asin":         {Name: "asin", Category: "builtin", MethodName: "asin", ReturnType: "float", Params: "x:float", Doc: "The arcsine of x, in radians (clamped to [-1, 1])"},
-	"acos":         {Name: "acos", Category: "builtin", MethodName: "acos", ReturnType: "float", Params: "x:float", Doc: "The arccosine of x, in radians (clamped to [-1, 1])"},
-	"atan":         {Name: "atan", Category: "builtin", MethodName: "atan", ReturnType: "float", Params: "x:float", Doc: "The arctangent of x, in radians"},
-	"atan2":        {Name: "atan2", Category: "builtin", MethodName: "atan2", ReturnType: "float", Params: "y:float, x:float", Doc: "The angle of (x, y), in radians (-pi to pi)"},
-	"fmod":         {Name: "fmod", Category: "builtin", MethodName: "fmod", ReturnType: "float", Params: "x:float, y:float", Doc: "The floating-point remainder of x divided by y"},
-	"ln":           {Name: "ln", Category: "builtin", MethodName: "ln", ReturnType: "float", Params: "x:float", Doc: "The natural logarithm of x (0 when x is not positive)"},
-	"exp":          {Name: "exp", Category: "builtin", MethodName: "exp", ReturnType: "float", Params: "x:float", Doc: "e raised to the power x"},
-	"time_now":     {Name: "time_now", Category: "builtin", MethodName: "time_now", ReturnType: "float", Params: "", Doc: "Seconds since the program started (CPU time, monotonic)"},
+	"abs":      {Name: "abs", Category: "builtin", MethodName: "abs", ReturnType: "float", Params: "x:float", Doc: "The absolute value"},
+	"min":      {Name: "min", Category: "builtin", MethodName: "min", ReturnType: "float", Params: "a:float, b:float", Doc: "The smaller of two numbers"},
+	"max":      {Name: "max", Category: "builtin", MethodName: "max", ReturnType: "float", Params: "a:float, b:float", Doc: "The larger of two numbers"},
+	"clamp":    {Name: "clamp", Category: "builtin", MethodName: "clamp", ReturnType: "float", Params: "x:float, lo:float, hi:float", Doc: "Keeps a number between a low and a high bound"},
+	"lerp":     {Name: "lerp", Category: "builtin", MethodName: "lerp", ReturnType: "float", Params: "a:float, b:float, t:float", Doc: "Interpolates between two numbers (t from 0 to 1)"},
+	"sign":     {Name: "sign", Category: "builtin", MethodName: "sign", ReturnType: "int", Params: "x:float", Doc: "-1, 0 or 1, the sign of a number"},
+	"floor":    {Name: "floor", Category: "builtin", MethodName: "floor", ReturnType: "float", Params: "x:float", Doc: "The largest whole number not above x"},
+	"ceil":     {Name: "ceil", Category: "builtin", MethodName: "ceil", ReturnType: "float", Params: "x:float", Doc: "The smallest whole number not below x"},
+	"round":    {Name: "round", Category: "builtin", MethodName: "round", ReturnType: "float", Params: "x:float", Doc: "The nearest whole number"},
+	"sqrt":     {Name: "sqrt", Category: "builtin", MethodName: "sqrt", ReturnType: "float", Params: "x:float", Doc: "The square root"},
+	"pow":      {Name: "pow", Category: "builtin", MethodName: "pow", ReturnType: "float", Params: "x:float, y:float", Doc: "x raised to the power y"},
+	"hypot":    {Name: "hypot", Category: "builtin", MethodName: "hypot", ReturnType: "float", Params: "x:float, y:float", Doc: "The length of the hypotenuse of a right triangle"},
+	"mod":      {Name: "mod", Category: "builtin", MethodName: "mod", ReturnType: "float", Params: "x:float, y:float", Doc: "The remainder of x divided by y"},
+	"sin":      {Name: "sin", Category: "builtin", MethodName: "sin", ReturnType: "float", Params: "x:float", Doc: "The sine of x (radians)"},
+	"cos":      {Name: "cos", Category: "builtin", MethodName: "cos", ReturnType: "float", Params: "x:float", Doc: "The cosine of x (radians)"},
+	"tan":      {Name: "tan", Category: "builtin", MethodName: "tan", ReturnType: "float", Params: "x:float", Doc: "The tangent of x (radians)"},
+	"asin":     {Name: "asin", Category: "builtin", MethodName: "asin", ReturnType: "float", Params: "x:float", Doc: "The arcsine of x, in radians (clamped to [-1, 1])"},
+	"acos":     {Name: "acos", Category: "builtin", MethodName: "acos", ReturnType: "float", Params: "x:float", Doc: "The arccosine of x, in radians (clamped to [-1, 1])"},
+	"atan":     {Name: "atan", Category: "builtin", MethodName: "atan", ReturnType: "float", Params: "x:float", Doc: "The arctangent of x, in radians"},
+	"atan2":    {Name: "atan2", Category: "builtin", MethodName: "atan2", ReturnType: "float", Params: "y:float, x:float", Doc: "The angle of (x, y), in radians (-pi to pi)"},
+	"fmod":     {Name: "fmod", Category: "builtin", MethodName: "fmod", ReturnType: "float", Params: "x:float, y:float", Doc: "The floating-point remainder of x divided by y"},
+	"ln":       {Name: "ln", Category: "builtin", MethodName: "ln", ReturnType: "float", Params: "x:float", Doc: "The natural logarithm of x (0 when x is not positive)"},
+	"exp":      {Name: "exp", Category: "builtin", MethodName: "exp", ReturnType: "float", Params: "x:float", Doc: "e raised to the power x"},
+	"time_now": {Name: "time_now", Category: "builtin", MethodName: "time_now", ReturnType: "float", Params: "", Doc: "Seconds since the program started (CPU time, monotonic)"},
 	// The geometry builtins.
-	"rect_contains": {Name: "rect_contains", Category: "builtin", MethodName: "rect_contains", ReturnType: "bool", Params: "x:float, y:float, rx:float, ry:float, rw:float, rh:float", Doc: "Is the point inside the rectangle"},
+	"rect_contains":   {Name: "rect_contains", Category: "builtin", MethodName: "rect_contains", ReturnType: "bool", Params: "x:float, y:float, rx:float, ry:float, rw:float, rh:float", Doc: "Is the point inside the rectangle"},
 	"rect_intersects": {Name: "rect_intersects", Category: "builtin", MethodName: "rect_intersects", ReturnType: "bool", Params: "ax:float, ay:float, aw:float, ah:float, bx:float, by:float, bw:float, bh:float", Doc: "Do two rectangles overlap"},
 	// Paths: pure string shaping, no syscalls. Both separators are
 	// understood, so the same code works on Linux and Windows.
@@ -415,15 +423,15 @@ func GenerateStdlibAhoyFile() string {
 	output := "? Ahoy Standard Library Reference\n"
 	output += "? This file documents all built-in functions and methods\n"
 	output += "? Generated automatically from stdlib definitions\n\n"
-	
+
 	// Group by category
 	categories := map[string][]StdlibFunc{
-		"array":  {},
-		"dict":   {},
-		"string": {},
+		"array":   {},
+		"dict":    {},
+		"string":  {},
 		"builtin": {},
 	}
-	
+
 	for _, f := range ArrayMethods {
 		categories["array"] = append(categories["array"], f)
 	}
@@ -436,12 +444,12 @@ func GenerateStdlibAhoyFile() string {
 	for _, f := range BuiltinFuncs {
 		categories["builtin"] = append(categories["builtin"], f)
 	}
-	
+
 	// Generate API list
 	output += "? ========================================\n"
 	output += "? API REFERENCE\n"
 	output += "? ========================================\n\n"
-	
+
 	// Signature lines are `? `-prefixed doc comments (not code) so this file
 	// stays valid Ahoy: editors and `ahoy -lint` parse it cleanly, and the
 	// LSP loader strips the marker before reading the signature.
@@ -463,24 +471,73 @@ func GenerateStdlibAhoyFile() string {
 	}
 	output += "\n"
 
+	// Built-ins are grouped the way tools present them: the common ones stay
+	// bare, the rest live under a compile-time namespace (math.*, file.*, ...).
+	// Keep the "Built-in Functions" header because the LSP loader uses it to
+	// set its category; the sub-headers below are documentation only.
 	output += "? Built-in Functions\n"
-	for _, f := range categories["builtin"] {
-		output += "? " + f.Name + "|" + f.Params + "| ? -> " + f.ReturnType + "\n"
+	canonicalToGrouped := map[string]string{} // canonical -> "namespace.alias"
+	for _, ns := range ahoy.StdlibNamespaces() {
+		aliases := make([]string, 0, len(ahoy.StdlibNamespaceMembers(ns)))
+		for alias := range ahoy.StdlibNamespaceMembers(ns) {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases) // deterministic when two aliases share a canonical name
+		for _, alias := range aliases {
+			canonical := ahoy.StdlibNamespaceMembers(ns)[alias]
+			if _, exists := canonicalToGrouped[canonical]; !exists {
+				canonicalToGrouped[canonical] = ns + "." + alias
+			}
+		}
 	}
-	output += "\n"
-	
+
+	grouped := map[string][]StdlibFunc{}
+	var core []StdlibFunc
+	for _, f := range categories["builtin"] {
+		groupedName, ok := canonicalToGrouped[f.Name]
+		if !ok {
+			core = append(core, f)
+			continue
+		}
+		ns := strings.SplitN(groupedName, ".", 2)[0]
+		grouped[ns] = append(grouped[ns], f)
+	}
+
+	writeGroup := func(title string, prefix string, funcs []StdlibFunc) {
+		if len(funcs) == 0 {
+			return
+		}
+		sort.Slice(funcs, func(i, j int) bool { return funcs[i].Name < funcs[j].Name })
+		output += "? " + title + "\n"
+		for _, f := range funcs {
+			spelling := f.Name
+			if prefix != "" {
+				spelling = prefix + "." + canonicalToGrouped[f.Name][len(prefix)+1:]
+			}
+			output += "? " + spelling + "|" + f.Params + "| ? -> " + f.ReturnType + "\n"
+		}
+		output += "\n"
+	}
+
+	writeGroup("Core (no namespace)", "", core)
+	writeGroup("Math (math.*)", "math", grouped["math"])
+	writeGroup("Time (time.*)", "time", grouped["time"])
+	writeGroup("Files and paths (file.*)", "file", grouped["file"])
+	writeGroup("Operating system (os.*)", "os", grouped["os"])
+	writeGroup("Random (rand.*)", "rand", grouped["rand"])
+
 	// Generate detailed documentation with C implementations
 	output += "? ========================================\n"
 	output += "? IMPLEMENTATIONS\n"
 	output += "? ========================================\n\n"
-	
+
 	for categoryName, funcs := range categories {
 		if len(funcs) == 0 {
 			continue
 		}
 		output += "? " + categoryName + " methods\n"
 		output += "? ----------------------------------------\n\n"
-		
+
 		for _, f := range funcs {
 			output += "? " + f.MethodName + " - " + f.Doc + "\n"
 			output += "? Parameters: " + f.Params + "\n"
@@ -494,6 +551,6 @@ func GenerateStdlibAhoyFile() string {
 			output += "? `\n\n"
 		}
 	}
-	
+
 	return output
 }

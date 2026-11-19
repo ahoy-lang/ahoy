@@ -137,6 +137,53 @@ warning: Switch case '3' overlaps earlier case '1' to '5'; only the first matchi
 This also catches if-chain conversions that relied on multi-fire (two
 branches appending for one value): split those into separate switches.
 
+## Enum switches are checked for exhaustiveness
+
+When the subject is an enum, a switch without a `_:` case must handle every
+member. Coverage is by discriminant value (so `.UP` and `Direction.UP` are the
+same case, and two members sharing an explicit value need only one case). A
+missing member is a warning, not an error:
+
+```ahoy
+enum Direction:
+	UP
+	DOWN
+	LEFT
+	RIGHT
+$
+
+@ dx :: |d:Direction| int:
+	switch d:
+		on .UP: return 0
+		on .LEFT: return -1
+		on .RIGHT: return 1
+		? warning: switch over enum Direction is not exhaustive: missing DOWN
+	$
+$
+```
+
+The enum does not have to be written on the subject. Dispatch helpers are
+often typed `int` and switch on `Kind.X` labels; those are checked too. The
+enum is inferred from the labels, unless labels from two different enums
+appear (in which case there is no single set of members to check).
+
+`_:` is the escape hatch — it is both the catch-all and the explicit statement
+that you only handle some members, so no directive or attribute is needed:
+
+```ahoy
+@ dx :: |d:Direction| int:
+	switch d:
+		on .UP: return 0
+		_: return 1      ? opt out: handle the rest here
+	$
+$
+```
+
+Switches using a range (`on 1 to 5:`) are not checked: a range can cover
+members without naming them, so a "missing" report would be misleading. A
+switch expression already requires a `_:` default, so the escape hatch is
+always present there.
+
 ## Dedented lines still belong to the block
 
 Indentation is cosmetic: only `$` closes a block. A statement dedented

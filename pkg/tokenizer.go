@@ -37,7 +37,7 @@ const (
 	TOKEN_WHILE // while (plain while-true loop; same AST as bare loop-while)
 	TOKEN_UNTIL // until (run-until loop; desugars to while-not)
 	TOKEN_FUNC
- 	TOKEN_FN // fn|function type, e.g. fn|int(->int)
+	TOKEN_FN // fn|function type, e.g. fn|int(->int)
 	TOKEN_RETURN
 	TOKEN_IMPORT
 	TOKEN_PROGRAM       // program (package declaration)
@@ -86,13 +86,13 @@ const (
 	TOKEN_ARRAY_TYPE
 	TOKEN_TRUE
 	TOKEN_FALSE
-	TOKEN_NULL            // null (nil pointer / empty reference literal)
+	TOKEN_NULL // null (nil pointer / empty reference literal)
 	TOKEN_ENUM
+	TOKEN_SUM // sum (variant) type declaration
 	TOKEN_STRUCT
 	TOKEN_TYPE
 	TOKEN_ALIAS    // alias (type alias)
 	TOKEN_DISTINCT // distinct (newtype: same layout, checked strictly)
-	TOKEN_UNION    // union (union types)
 	TOKEN_DO
 	TOKEN_HALT            // halt (break from loop)
 	TOKEN_NEXT            // next (continue to next iteration)
@@ -185,7 +185,6 @@ var keywords = map[string]TokenType{
 	"type":     TOKEN_TYPE,
 	"alias":    TOKEN_ALIAS,
 	"distinct": TOKEN_DISTINCT,
-	"union":    TOKEN_UNION,
 	"do":       TOKEN_DO,
 	"halt":     TOKEN_HALT,
 	"next":     TOKEN_NEXT,
@@ -204,8 +203,12 @@ var keywords = map[string]TokenType{
 // Tokenize converts source code into tokens
 func Tokenize(input string) []Token {
 	lines := strings.Split(input, "\n")
-	// Pre-allocate tokens slice (~20 tokens per line is a reasonable estimate)
-	tokens := make([]Token, 0, len(lines)*20)
+	// Pre-allocate the token slice. Bell's engine+demos measure ~7.5 tokens
+	// per non-empty line; 20/line over-allocated by ~2.7x (34MB vs 12MB for
+	// 34.6k lines) and the resulting GC scanning showed up as a large share
+	// of Tokenize's profile. Eight keeps the common case exact and lets the
+	// append path grow the rare dense lines.
+	tokens := make([]Token, 0, len(lines)*8)
 	indentStack := []int{0}
 
 	for lineNum, line := range lines {

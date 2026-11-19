@@ -29,7 +29,7 @@ print(last)
 expected.push("8")
 
 values: [2, 4, 6, 8]
-total: values.sum()
+total: values.total()
 print(total) ? should print: 20
 expected.push("20")
 

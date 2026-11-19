@@ -26,10 +26,10 @@ func newParser(tokens []Token, sourceFilePath string, lintMode bool) *Parser {
 		declaredVars:        make(map[string]int),
 		functionScopeStack:  make([]map[string]string, 0),
 		structs:             make(map[string]*StructDefinition),
+		sums:                make(map[string]bool),
 		enums:               make(map[string]*EnumDefinition),
 		typeAliases:         make(map[string]string),
 		distinctTypes:       make(map[string]string),
-		unionTypes:          make(map[string][]string),
 		objectLiterals:      make(map[string]map[string]bool),
 		dictKeys:            make(map[string]map[string]bool),
 		globalDictKeys:      make(map[string]bool),
@@ -94,11 +94,36 @@ func ParseLintWithPathInProgram(tokens []Token, sourceFilePath string, programNa
 	return parseLint(tokens, sourceFilePath, programNames, programMethods)
 }
 
+// ParseLintWithPathInProgramTypes is ParseLintWithPathInProgram plus the
+// program-wide struct and enum tables. A checker is built per file, so without
+// the sibling files' type tables a method declared away from its struct (or a
+// function-valued struct field called from another file) looks undefined even
+// though code generation merges the whole package. nil means "only this file".
+func ParseLintWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
+	return parseLintTypes(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+}
+
 // parseLint builds a validation parser, parses, runs the semantic checks, and
 // stamps the source file onto the resulting diagnostics.
 func parseLint(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry) (*ASTNode, []ParseError) {
+	return parseLintTypes(tokens, sourceFilePath, programNames, programMethods, nil, nil)
+}
+
+func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
 	parser := newParser(tokens, sourceFilePath, true)
 	ast := parser.parseProgram()
+	// Seed the sibling files' type tables. Local declarations win so a file's
+	// own diagnostics still point at the right definition.
+	for name, def := range programStructs {
+		if _, exists := parser.structs[name]; !exists {
+			parser.structs[name] = def
+		}
+	}
+	for name, def := range programEnums {
+		if _, exists := parser.enums[name]; !exists {
+			parser.enums[name] = def
+		}
+	}
 	parser.checkSemantics(ast, programNames, programMethods)
 	stampErrorFiles(parser.Errors, sourceFilePath)
 	stampNodeFiles(ast, sourceFilePath)

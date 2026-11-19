@@ -32,7 +32,7 @@ func GetStdlibPath() (string, error) {
 
 		ahoyDir := filepath.Join(cacheDir, "ahoy")
 		stdlibPath = filepath.Join(ahoyDir, "ahoy_stdlib.c")
-		
+
 		// No longer generate .c file - only .ahoy file is used
 	})
 
@@ -150,7 +150,7 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 	if method.Category == "builtin" {
 		funcName = method.MethodName
 	}
-	
+
 	sb.WriteString("/*\n")
 	sb.WriteString(" * @ ")
 	sb.WriteString(funcName)
@@ -162,7 +162,7 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 	sb.WriteString(" * ? ")
 	sb.WriteString(method.Doc)
 	sb.WriteString("\n")
-	
+
 	// Write return statement marker based on return type
 	switch method.ReturnType {
 	case "void":
@@ -201,6 +201,13 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 	sb.WriteString("\n")
 }
 
+// stdlibCacheVersion is bumped when the generated stdlib reference changes.
+// The compiler runs on every debug build, so writing and hashing the 41KB
+// reference each time was pure repeated cost. A sidecar version file lets a
+// steady-state build skip the generation entirely; bump this when stdlib.go's
+// definitions change so the LSP's copy is refreshed.
+const stdlibCacheVersion = "2"
+
 // EnsureStdlibExists ensures the stdlib file exists in cache
 // This should be called during compiler initialization
 func EnsureStdlibExists() error {
@@ -208,7 +215,7 @@ func EnsureStdlibExists() error {
 	if err != nil {
 		return err
 	}
-	
+
 	// Also generate the .ahoy file for LSP
 	cacheDir, err := os.UserCacheDir()
 	if err != nil {
@@ -218,27 +225,40 @@ func EnsureStdlibExists() error {
 		}
 		cacheDir = filepath.Join(homeDir, ".cache")
 	}
-	
+
 	ahoyDir := filepath.Join(cacheDir, "ahoy")
 	ahoyFilePath := filepath.Join(ahoyDir, "ahoy_stdlib.ahoy")
-	
+	versionPath := filepath.Join(ahoyDir, "ahoy_stdlib.version")
+
+	// Steady state: the file and its version marker are present. Avoid
+	// generating 41KB of text and hashing it on every compile.
+	if v, err := os.ReadFile(versionPath); err == nil && strings.TrimSpace(string(v)) == stdlibCacheVersion {
+		if fi, err := os.Stat(ahoyFilePath); err == nil && fi.Size() > 0 {
+			return nil
+		}
+	}
+
 	// Generate .ahoy content
 	ahoyContent := GenerateStdlibAhoyFile()
 	newChecksum := md5.Sum([]byte(ahoyContent))
-	
+
 	// Check if file exists with same content
 	if existingContent, err := os.ReadFile(ahoyFilePath); err == nil {
 		existingChecksum := md5.Sum(existingContent)
 		if existingChecksum == newChecksum {
+			_ = os.WriteFile(versionPath, []byte(stdlibCacheVersion+"\n"), 0644)
 			return nil // Already up to date
 		}
 	}
-	
+
 	// Write the .ahoy file
 	if err := os.WriteFile(ahoyFilePath, []byte(ahoyContent), 0644); err != nil {
 		return fmt.Errorf("failed to write stdlib .ahoy file: %w", err)
 	}
-	
+	if err := os.WriteFile(versionPath, []byte(stdlibCacheVersion+"\n"), 0644); err != nil {
+		return fmt.Errorf("failed to write stdlib version marker: %w", err)
+	}
+
 	return nil
 }
 

@@ -2,7 +2,6 @@ package ahoy
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -36,6 +35,7 @@ const (
 	NODE_UNARY_OP
 	NODE_UNIQUE_ACCESS // %name: unique-name scene node lookup (bell engine)
 	NODE_CALL
+	NODE_SPAWN // ahoy f(args): run f on a worker, implicit wait group
 	NODE_IDENTIFIER
 	NODE_NUMBER
 	NODE_STRING
@@ -52,12 +52,12 @@ const (
 	NODE_BLOCK
 	NODE_TYPE
 	NODE_ENUM_DECLARATION
+	NODE_SUM_DECLARATION // `sum Name:` variant type; children are the generated decls
 	NODE_CONSTANT_DECLARATION
 	NODE_TUPLE_ASSIGNMENT
 	NODE_STRUCT_DECLARATION
 	NODE_ALIAS_DECLARATION
 	NODE_DISTINCT_DECLARATION
-	NODE_UNION_DECLARATION
 	NODE_METHOD_CALL
 	NODE_MEMBER_ACCESS
 	NODE_STATIC_MEMBER_ACCESS // StructType.#static_field access
@@ -92,6 +92,9 @@ type ASTNode struct {
 	IsMutable    bool        // For enum members marked as mutable
 	IsStatic     bool        // For struct fields prefixed with # (static/shared)
 	IsConst      bool        // For struct fields in SCREAMING_SNAKE_CASE (immutable)
+	// Condition is the parsed expression of a `when COND then` statement.
+	// Value keeps the legacy single-flag spelling for -D/platform checks.
+	Condition *ASTNode
 }
 
 // ParseError, its File/Severity fields and stampErrorFiles live in
@@ -212,6 +215,8 @@ type CHeaderInfo struct {
 type Parser struct {
 	tokens              []Token
 	pos                 int
+	astChunks           []*astChunk // chunked storage for parser AST nodes
+	astChunk            *astChunk
 	inFunctionCall      int // Depth counter for nested function calls
 	inArrayLiteral      bool
 	inObjectLiteral     bool
@@ -225,13 +230,13 @@ type Parser struct {
 	declaredVars        map[string]int                // Track variable declarations (name -> line number) for error reporting
 	functionScopeStack  []map[string]string           // Stack of function scopes for conditional blocks
 	structs             map[string]*StructDefinition  // Track struct definitions
+	sums                map[string]bool               // Sum type payload structs (name -> true)
 	enums               map[string]*EnumDefinition    // Track enum definitions
 	typeAliases         map[string]string             // Track type aliases
 	distinctTypes       map[string]string             // Distinct newtypes: name -> base type
-	unionTypes          map[string][]string           // Track union types
 	objectLiterals      map[string]map[string]bool    // Track object literal properties by variable name
-	dictKeys          map[string]map[string]bool    // Track known dict keys by variable name (var -> key -> true)
-	globalDictKeys    map[string]bool               // Union of all string keys seen in any dict literal
+	dictKeys            map[string]map[string]bool    // Track known dict keys by variable name (var -> key -> true)
+	globalDictKeys      map[string]bool               // Union of all string keys seen in any dict literal
 	currentFunctionRet  string                        // Track current function return type
 	currentFunctionName string                        // Track current function being defined (for recursion detection)
 	functionScope       map[string]string             // Track function-local variables
@@ -250,32 +255,29 @@ type Parser struct {
 	// specific opener. Net effect: one error naming the innermost
 	// unclosed block, not a cascade ending at the function line.
 	unclosedBlockErrors int
-	constructIndent     int                           // Indent of the block's own construct (an if/elif/when)
-	loopVarScopes       []map[string]string           // Stack of loop variable scopes
-	functionDepth       int                           // Track nesting depth of function definitions
-	hasProgramDecl      bool                          // Track if program declaration exists
-	inFunctionBody      bool                          // Track if we're inside a function body
-	sourceFilePath      string                        // Source file path for resolving relative imports
-	zeroArgFunctions    map[string]bool               // O(1) lookup for zero-argument functions (snake_case name -> true)
+	constructIndent     int                 // Indent of the block's own construct (an if/elif/when)
+	loopVarScopes       []map[string]string // Stack of loop variable scopes
+	functionDepth       int                 // Track nesting depth of function definitions
+	hasProgramDecl      bool                // Track if program declaration exists
+	inFunctionBody      bool                // Track if we're inside a function body
+	sourceFilePath      string              // Source file path for resolving relative imports
+	zeroArgFunctions    map[string]bool     // O(1) lookup for zero-argument functions (snake_case name -> true)
 	// inFunctionReference is set while parsing the operand of `&`: the
 	// operand is a function value, so a zero-argument function must not be
 	// auto-called into a call node there.
 	inFunctionReference bool
 
-	// knownVars records declared variable names in BOTH modes. declaredVars and
-	// functionScope are only maintained while linting, but code generation also
-	// needs to tell a variable reference from a zero-argument call while it
-	// builds the AST - see nameIsKnownVariable.
-	knownVars map[string]bool
+	// knownVarScopes records declared variable names in BOTH modes. declaredVars
+	// and functionScope are only maintained while linting, but code generation
+	// also needs to tell a variable reference from a zero-argument call while it
+	// builds the AST - see nameIsKnownVariable. Frames are pushed per function
+	// (pushKnownVarFrame): a name recorded inside a body disappears when the
+	// frame pops, without copying the whole enclosing map for every function.
+	knownVarScopes []map[string]bool
 	// scopeAliased is true while LintMode branch scopes alias the enclosing
 	// maps instead of copying them (see ensureOwnScope). Branches that
 	// declare nothing then cost no copies at all.
 	scopeAliased bool
-	// sourceLines caches the raw source file (split by newline) for
-	// indentation measurements backing the dedent-swallowed-statement
-	// warning. sourceLinesReady marks the load attempt (lint parses only).
-	sourceLines      []string
-	sourceLinesReady bool
 	// lastFuncClose tracks the most recent function-level `$` so a later
 	// Superfluous `$` can point back at the extra `$` that closed the
 	// function early (the bell/editor/main.ahoy cascade: one surplus `$`
@@ -283,6 +285,31 @@ type Parser struct {
 	lastFuncName      string
 	lastFuncStartLine int
 	lastFuncCloseLine int
+}
+
+// astChunk is one fixed-size block of AST nodes. Nodes are allocated from a
+// chunk by newNode; AST consumers keep interior pointers, which Go's GC
+// correctly treats as references to the chunk.
+type astChunk struct {
+	nodes []ASTNode
+	used  int
+}
+
+const astChunkSize = 1024
+
+// newNode copies n into the current AST chunk and returns a stable pointer.
+// The parser creates hundreds of thousands of nodes on a large program; one
+// heap object per node was a large share of parse allocations and GC work.
+func (p *Parser) newNode(n ASTNode) *ASTNode {
+	if p.astChunk == nil || p.astChunk.used == len(p.astChunk.nodes) {
+		c := &astChunk{nodes: make([]ASTNode, astChunkSize)}
+		p.astChunks = append(p.astChunks, c)
+		p.astChunk = c
+	}
+	node := &p.astChunk.nodes[p.astChunk.used]
+	p.astChunk.used++
+	*node = n
+	return node
 }
 
 // The public parse entry points (Parse, ParseWithPath, ParseLint, ...)
@@ -490,37 +517,39 @@ func (p *Parser) checkDictKeyAssign(varName string, keyNode *ASTNode, isColon bo
 }
 
 // sourceLineIndent returns the indentation width (spaces, tabs count as 2 to
-// match the tokenizer) of a 1-based source line, or -1 when the source is
-// unavailable (non-lint parses, stdin, unreadable files). It backs the
-// dedent-swallowed-statement warning: token columns are relative to the
-// trimmed line, so only the raw source reveals real indentation.
+// match the tokenizer) of a 1-based source line, or -1 when the line has no
+// tokens (non-lint parses, blank lines). The tokenizer already records the
+// real line indentation on every token, so this reads the token stream instead
+// of re-reading and splitting the source file for each lint pass.
 func (p *Parser) sourceLineIndent(line int) int {
 	if !p.LintMode || line <= 0 {
 		return -1
 	}
-	if !p.sourceLinesReady {
-		p.sourceLinesReady = true
-		if p.sourceFilePath != "" {
-			if data, err := os.ReadFile(p.sourceFilePath); err == nil {
-				p.sourceLines = strings.Split(string(data), "\n")
-			}
+	lo, hi := 0, len(p.tokens)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.tokens[mid].Line < line {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
-	if line > len(p.sourceLines) {
+	if lo >= len(p.tokens) || p.tokens[lo].Line != line {
 		return -1
 	}
-	text := p.sourceLines[line-1]
-	width := 0
-	for _, ch := range text {
-		if ch == ' ' {
-			width++
-		} else if ch == '\t' {
-			width += 2
-		} else {
-			break
+	// Structural tokens (INDENT/DEDENT) carry no Indent; the line's content
+	// tokens all carry the same value. Take the maximum so a leading DEDENT
+	// cannot report column zero for an indented line.
+	indent := -1
+	for i := lo; i < len(p.tokens) && p.tokens[i].Line == line; i++ {
+		if p.tokens[i].Indent > indent {
+			indent = p.tokens[i].Indent
 		}
 	}
-	return width
+	if indent < 0 {
+		return -1
+	}
+	return indent
 }
 
 // trackBlockIndent records a $-block statement's indentation and warns when
@@ -733,6 +762,14 @@ func (p *Parser) inferType(node *ASTNode) string {
 			return "float"
 		}
 		return "unknown"
+	case NODE_SPAWN:
+		// A spawn used as a declaration value (`r: ahoy f(...)`) has the
+		// callee's single return type. Multi-return/void are rejected by the
+		// checker; "unknown" keeps the declaration permissive until then.
+		if sig, ok := p.functions[node.Value]; ok && len(sig.ReturnTypes) == 1 {
+			return sig.ReturnTypes[0]
+		}
+		return "unknown"
 	case NODE_CALL:
 		// Handle function calls - infer return type from function signature
 		funcName := node.Value
@@ -878,17 +915,6 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 	// not even its own base type. That is the whole point of distinct.
 	if _, actualIsDistinct := p.distinctTypes[actualType]; actualIsDistinct {
 		return actualType == expectedType
-	}
-
-	// Check if expectedType is a union type
-	if unionTypes, isUnion := p.unionTypes[expectedType]; isUnion {
-		// Check if actualType matches any of the union's types
-		for _, unionType := range unionTypes {
-			if p.checkTypeCompatibility(unionType, actualType) {
-				return true
-			}
-		}
-		return false
 	}
 
 	// Check if expectedType is a type alias - resolve it
@@ -1172,11 +1198,11 @@ func tokenTypeName(t TokenType) string {
 		TOKEN_AHOY: "'ahoy'", TOKEN_PRINT: "'print'", TOKEN_LOG: "'log'", TOKEN_PANIC: "'panic'", TOKEN_PLUS: "'+'",
 		TOKEN_MINUS: "'-'", TOKEN_MULTIPLY: "'*'", TOKEN_DIVIDE: "'/'",
 		TOKEN_MODULO: "'%'",
-		TOKEN_BAND: "'band'", TOKEN_BOR: "'bor'", TOKEN_BXOR: "'bxor'",
+		TOKEN_BAND:   "'band'", TOKEN_BOR: "'bor'", TOKEN_BXOR: "'bxor'",
 		TOKEN_BNOT: "'bnot'", TOKEN_SHL: "'shl'", TOKEN_SHR: "'shr'",
 		TOKEN_LESS: "'<'", TOKEN_GREATER: "'>'", TOKEN_LESS_EQUAL: "'<='",
 		TOKEN_GREATER_EQUAL: "'>='",
-		TOKEN_PIPE: "'|'", TOKEN_LPAREN: "'('", TOKEN_RPAREN: "')'",
+		TOKEN_PIPE:          "'|'", TOKEN_LPAREN: "'('", TOKEN_RPAREN: "')'",
 		TOKEN_LBRACE: "'{'", TOKEN_RBRACE: "'}'",
 		TOKEN_LBRACKET: "'['", TOKEN_RBRACKET: "']'", TOKEN_LANGLE: "'<'",
 		TOKEN_RANGLE: "'>'", TOKEN_COMMA: "','", TOKEN_DOT: "'.'",
@@ -1252,7 +1278,7 @@ func (p *Parser) copyASTNode(node *ASTNode) *ASTNode {
 		defaultValue = p.copyASTNode(node.DefaultValue)
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:         node.Type,
 		Value:        node.Value,
 		Children:     children,
@@ -1263,7 +1289,7 @@ func (p *Parser) copyASTNode(node *ASTNode) *ASTNode {
 		IsMutable:    node.IsMutable,
 		IsStatic:     node.IsStatic,
 		IsConst:      node.IsConst,
-	}
+	})
 }
 
 // Skip optional newlines and indents
@@ -1297,7 +1323,7 @@ func (p *Parser) expect(tokenType TokenType) Token {
 }
 
 func (p *Parser) parseProgram() *ASTNode {
-	program := &ASTNode{Type: NODE_PROGRAM}
+	program := p.newNode(ASTNode{Type: NODE_PROGRAM})
 
 	// First pass: collect all C header imports and parse them concurrently
 	p.parseCHeadersParallel()

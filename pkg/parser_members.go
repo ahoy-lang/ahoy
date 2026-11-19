@@ -17,13 +17,13 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			member := p.expect(TOKEN_IDENTIFIER)
 
 			// This is a static member access
-			object = &ASTNode{
+			object = p.newNode(ASTNode{
 				Type:     NODE_STATIC_MEMBER_ACCESS,
 				Value:    member.Value,
 				Line:     member.Line,
 				Children: []*ASTNode{object},
 				IsStatic: true,
-			}
+			})
 			continue
 		}
 
@@ -54,12 +54,12 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 		// Check if this is the special .type property first (before method call check)
 		if member.Value == "type" {
 			// This is a .type property access, not a method call
-			object = &ASTNode{
+			object = p.newNode(ASTNode{
 				Type:     NODE_TYPE_PROPERTY,
 				Value:    "type",
 				Line:     member.Line,
 				Children: []*ASTNode{object},
-			}
+			})
 			continue // Don't process as method call
 		}
 
@@ -74,7 +74,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			p.inFunctionCall++
 
 			// Parse arguments (allow newlines for multiline calls)
-			args := &ASTNode{Type: NODE_BLOCK}
+			args := p.newNode(ASTNode{Type: NODE_BLOCK})
 			for p.current().Type == TOKEN_NEWLINE {
 				p.advance()
 			}
@@ -113,7 +113,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			// Decrement depth
 			p.inFunctionCall--
 
-			object = &ASTNode{
+			object = p.newNode(ASTNode{
 				Type:     NODE_METHOD_CALL,
 				Value:    member.Value,
 				Line:     member.Line,
@@ -121,28 +121,28 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 				// Record the receiver type now: parse-time scopes are
 				// accurate, while check/generate-time maps have been reset.
 				RecvType: p.methodReceiverType(object),
-			}
+			})
 		} else {
 			// Check if this is the special .type property
 			if member.Value == "type" {
-				object = &ASTNode{
+				object = p.newNode(ASTNode{
 					Type:     NODE_TYPE_PROPERTY,
 					Value:    "type",
 					Line:     member.Line,
 					Children: []*ASTNode{object},
-				}
+				})
 			} else {
 				// Simple member access - validate in lint mode
 				if p.LintMode {
 					p.validateMemberAccess(object, member.Value, member.Line)
 				}
 
-				object = &ASTNode{
+				object = p.newNode(ASTNode{
 					Type:     NODE_MEMBER_ACCESS,
 					Value:    member.Value,
 					Line:     member.Line,
 					Children: []*ASTNode{object},
-				}
+				})
 			}
 		}
 
@@ -157,12 +157,12 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			}
 			index := p.parseExpression()
 			p.expect(TOKEN_RBRACKET)
-			object = &ASTNode{
+			object = p.newNode(ASTNode{
 				Type:     NODE_ARRAY_ACCESS,
 				Value:    "",
 				Children: []*ASTNode{object, index},
 				Line:     object.Line,
-			}
+			})
 		}
 	}
 
@@ -202,13 +202,13 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			// Check for empty instantiation
 			if p.current().Type == TOKEN_RBRACE {
 				p.advance() // consume }
-				obj := &ASTNode{
+				obj := p.newNode(ASTNode{
 					Type:     NODE_OBJECT_LITERAL,
 					DataType: "object",
 					Value:    fullTypeName, // Set the full type name
 					Children: []*ASTNode{},
 					Line:     object.Line,
-				}
+				})
 				return obj
 			}
 
@@ -386,10 +386,10 @@ func (p *Parser) validateMemberAccess(object *ASTNode, memberName string, line i
 func (p *Parser) parseArrayLiteralBracket() *ASTNode {
 	p.expect(TOKEN_LBRACKET)
 
-	array := &ASTNode{
+	array := p.newNode(ASTNode{
 		Type:     NODE_ARRAY_LITERAL,
 		DataType: "array",
-	}
+	})
 
 	p.inArrayLiteral = true
 
@@ -605,12 +605,12 @@ func (p *Parser) parseLambda() *ASTNode {
 					paramType = p.parseComplexReturnType()
 				}
 			}
-			params = append(params, &ASTNode{
+			params = append(params, p.newNode(ASTNode{
 				Type:     NODE_IDENTIFIER,
 				Value:    param.Value,
 				DataType: paramType,
 				Line:     param.Line,
-			})
+			}))
 
 			if p.current().Type == TOKEN_COMMA {
 				p.advance()
@@ -623,11 +623,11 @@ func (p *Parser) parseLambda() *ASTNode {
 	} else {
 		// Single parameter (no parentheses)
 		param := p.expect(TOKEN_IDENTIFIER)
-		params = append(params, &ASTNode{
+		params = append(params, p.newNode(ASTNode{
 			Type:  NODE_IDENTIFIER,
 			Value: param.Value,
 			Line:  param.Line,
-		})
+		}))
 	}
 
 	// Expect colon
@@ -637,11 +637,11 @@ func (p *Parser) parseLambda() *ASTNode {
 	expr := p.parseLambdaBody()
 
 	// Create lambda node with parameters as children followed by body
-	lambda := &ASTNode{
+	lambda := p.newNode(ASTNode{
 		Type:  NODE_LAMBDA,
 		Value: fmt.Sprintf("%d", len(params)), // Store param count in Value
 		Line:  startLine,
-	}
+	})
 
 	// Add parameters and body as children
 	lambda.Children = append(lambda.Children, params...)
@@ -681,8 +681,10 @@ func (p *Parser) lookupVariableType(varName string) string {
 // call from a variable reference inside an argument list, where both have the
 // same token shape.
 func (p *Parser) nameIsKnownVariable(name string) bool {
-	if p.knownVars[name] {
-		return true
+	for i := len(p.knownVarScopes) - 1; i >= 0; i-- {
+		if p.knownVarScopes[i][name] {
+			return true
+		}
 	}
 	for i := len(p.loopVarScopes) - 1; i >= 0; i-- {
 		if _, ok := p.loopVarScopes[i][name]; ok {
@@ -713,27 +715,22 @@ func (p *Parser) recordKnownVar(name string) {
 	if name == "" || name == "_" {
 		return
 	}
-	if p.knownVars == nil {
-		p.knownVars = make(map[string]bool)
+	if len(p.knownVarScopes) == 0 {
+		p.knownVarScopes = append(p.knownVarScopes, make(map[string]bool))
 	}
-	p.knownVars[name] = true
+	p.knownVarScopes[len(p.knownVarScopes)-1][name] = true
 }
 
 // pushKnownVarFrame opens a function-local name frame and returns its pop
-// function (use as `defer p.pushKnownVarFrame()()`). The new frame starts
-// as a copy, so the body sees globals and enclosing names, while names
-// recorded inside it vanish on pop. Bare-identifier shadowing of zero-arg
-// C functions is therefore per-function: a local named clock hides the C
-// clock() only inside its own function, and a later function calling
-// clock() bare still reaches C.
+// function (use as `defer p.pushKnownVarFrame()()`). Lookups walk the frames
+// from the top, so the body sees globals and enclosing names while names
+// recorded inside it vanish on pop. A frame is empty, so entering a function
+// no longer copies every enclosing name.
 func (p *Parser) pushKnownVarFrame() func() {
-	saved := p.knownVars
-	fresh := make(map[string]bool, len(saved))
-	for k := range saved {
-		fresh[k] = true
+	p.knownVarScopes = append(p.knownVarScopes, make(map[string]bool))
+	return func() {
+		p.knownVarScopes = p.knownVarScopes[:len(p.knownVarScopes)-1]
 	}
-	p.knownVars = fresh
-	return func() { p.knownVars = saved }
 }
 
 // recordKnownParams records a function's parameter names as variables so

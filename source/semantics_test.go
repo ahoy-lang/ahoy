@@ -1301,3 +1301,75 @@ func TestWordOperatorsWereRemoved(t *testing.T) {
 		wantError(t, msgs, c.want)
 	}
 }
+
+// TestLintMethodsAcrossFiles covers a multi-file package where a method (and a
+// function-valued field call) is declared away from the struct that owns it.
+// The checker runs per file, so the whole-program pass has to seed every file
+// with the sibling files' struct tables. This is the shape the bell engine
+// uses after core.ahoy was split into nodes/transform/scene_loop files.
+func TestLintMethodsAcrossFiles(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/types.ahoy", []byte(`program p
+
+struct Thing:
+	name: string
+	run: fn|int| -> int
+$
+
+@ thing_new |n:string| Thing:
+	return Thing{name: n, run: &thing_none}
+$
+
+@ thing_none |x:int| int:
+	return x
+$
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/methods.ahoy", []byte(`program p
+
+@ (t Thing) rename |n:string| Thing:
+	t.name = n
+	return t
+$
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/use.ahoy", []byte(`program p
+
+@ use_thing || int:
+	t: Thing = thing_new("a")
+	t = t.rename("b")
+	return t.run(1)
+$
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pm := NewPackageManager(dir)
+	pm.ValidateOnLoad = false
+	pkg, err := pm.LoadPackageFromFile(dir + "/types.ahoy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asts []*ahoy.ASTNode
+	for i := range pkg.Files {
+		if pkg.Files[i].AST != nil {
+			asts = append(asts, pkg.Files[i].AST)
+		}
+	}
+	names := []string{}
+	for _, ast := range asts {
+		names = append(names, ahoy.DeclaredNames(ast)...)
+	}
+	methods := ahoy.CollectMethods(asts...)
+	structs := ahoy.CollectStructs(asts...)
+	enums := ahoy.CollectEnums(asts...)
+	var msgs []string
+	for _, file := range pkg.Files {
+		_, errs := ahoy.ParseLintWithPathInProgramTypes(file.lintTokens(), file.Path, names, methods, structs, enums)
+		msgs = append(msgs, fatalMessages(errs)...)
+	}
+	wantNoError(t, msgs, "Unknown type 'Thing'")
+	wantNoError(t, msgs, "has no method")
+	wantNoError(t, msgs, "not defined")
+}

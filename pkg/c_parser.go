@@ -115,7 +115,8 @@ func parseCHeaderUncached(path string) (*CHeaderInfo, error) {
 	lines := strings.Split(string(content), "\n")
 
 	// Parse line by line
-	for i, line := range lines {		line = strings.TrimSpace(line)
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
 		lineNum := i + 1
 
 		// Parse RLAPI/RMAPI function declarations
@@ -920,6 +921,34 @@ func parseEnumValue(line string, values *map[string]int, valueLines *map[string]
 }
 
 // Helper functions for case conversion
+
+// cHeaderStructDefCache shares the parser's StructDefinition view of a C
+// header across every file that imports it. Header parsing is already cached
+// per process, but the per-file conversion of CStruct.Fields into
+// StructField slices was repeated for every Ahoy file.
+var cHeaderStructDefCache sync.Map // *CHeaderInfo -> map[string]*StructDefinition
+
+func cHeaderStructDefs(info *CHeaderInfo) map[string]*StructDefinition {
+	if info == nil {
+		return nil
+	}
+	if cached, ok := cHeaderStructDefCache.Load(info); ok {
+		return cached.(map[string]*StructDefinition)
+	}
+	defs := make(map[string]*StructDefinition, len(info.Structs)*2)
+	for name, str := range info.Structs {
+		fields := make([]StructField, 0, len(str.Fields))
+		for _, f := range str.Fields {
+			fields = append(fields, StructField{Name: f.Name, Type: f.Type})
+		}
+		def := &StructDefinition{Name: name, Fields: fields}
+		defs[name] = def
+		defs[ToLowerFirst(name)] = def
+	}
+	actual, _ := cHeaderStructDefCache.LoadOrStore(info, defs)
+	return actual.(map[string]*StructDefinition)
+}
+
 func ToLowerFirst(s string) string {
 	if s == "" {
 		return s

@@ -38,7 +38,7 @@ func IsCastTypeName(name string) bool {
 // when this is not a slice, so the plain-index path proceeds untouched.
 func (p *Parser) tryParseStringSlice(target *ASTNode, line int) (*ASTNode, bool) {
 	intLit := func(v string) *ASTNode {
-		return &ASTNode{Type: NODE_NUMBER, Value: v, DataType: "int", Line: line}
+		return p.newNode(ASTNode{Type: NODE_NUMBER, Value: v, DataType: "int", Line: line})
 	}
 	saved := p.pos
 	var lo, hi *ASTNode
@@ -64,12 +64,12 @@ func (p *Parser) tryParseStringSlice(target *ASTNode, line int) (*ASTNode, bool)
 		return nil, false
 	}
 	p.advance() // consume ]
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_STRING_SLICE,
 		Value:    "",
 		Children: []*ASTNode{target, lo, hi},
 		Line:     line,
-	}, true
+	}), true
 }
 
 func (p *Parser) parsePrimaryExpression() *ASTNode {
@@ -83,11 +83,11 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_NUMBER:
 		token := p.current()
 		p.advance()
-		node := &ASTNode{
+		node := p.newNode(ASTNode{
 			Type:  NODE_NUMBER,
 			Value: token.Value,
 			Line:  token.Line,
-		}
+		})
 		// Determine if it's int or float. Prefixed integers (0x hex from
 		// 0x/0b literals, leading-0 octal from 0o) are always int;
 		// Atoi only understands decimal.
@@ -107,12 +107,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_STRING:
 		token := p.current()
 		p.advance()
-		node := &ASTNode{
+		node := p.newNode(ASTNode{
 			Type:     NODE_STRING,
 			Value:    token.Value,
 			DataType: "string",
 			Line:     token.Line,
-		}
+		})
 		// Check for method call on string literal
 		if p.current().Type == TOKEN_DOT {
 			return p.parseMemberAccessChain(node)
@@ -122,12 +122,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_RAW_STRING:
 		token := p.current()
 		p.advance()
-		node := &ASTNode{
+		node := p.newNode(ASTNode{
 			Type:     NODE_RAW_STRING,
 			Value:    token.Value,
 			DataType: "string",
 			Line:     token.Line,
-		}
+		})
 		// Check for method call on raw string literal
 		if p.current().Type == TOKEN_DOT {
 			return p.parseMemberAccessChain(node)
@@ -137,12 +137,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_F_STRING:
 		token := p.current()
 		p.advance()
-		node := &ASTNode{
+		node := p.newNode(ASTNode{
 			Type:     NODE_F_STRING,
 			Value:    token.Value,
 			DataType: "string",
 			Line:     token.Line,
-		}
+		})
 		// Pre-parse each {expr} group so codegen emits it through the
 		// normal expression path. Groups that fail keep Children unset and
 		// fall back to the legacy textual handling.
@@ -158,22 +158,22 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_CHAR:
 		token := p.current()
 		p.advance()
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_CHAR,
 			Value:    token.Value,
 			DataType: "char",
 			Line:     token.Line,
-		}
+		})
 
 	case TOKEN_TRUE, TOKEN_FALSE:
 		token := p.current()
 		p.advance()
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_BOOLEAN,
 			Value:    token.Value,
 			DataType: "bool",
 			Line:     token.Line,
-		}
+		})
 
 	case TOKEN_NULL:
 		// null is a nil reference: the zero value of every pointer field,
@@ -181,22 +181,22 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 		// never strcmp). Assignable to pointer-typed targets.
 		token := p.current()
 		p.advance()
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_NULL_LITERAL,
 			Value:    "null",
 			DataType: "null",
 			Line:     token.Line,
-		}
+		})
 
 	case TOKEN_QUESTION:
 		// Loop counter variable ?
 		token := p.current()
 		p.advance()
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:  NODE_IDENTIFIER,
 			Value: "__loop_counter",
 			Line:  token.Line,
-		}
+		})
 
 	case TOKEN_IDENTIFIER:
 		token := p.current()
@@ -209,7 +209,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 		// but still parses; see the TOKEN_LANGLE branch below.
 		if p.current().Type == TOKEN_LBRACKET {
 			p.advance()
-			identNode := &ASTNode{Type: NODE_IDENTIFIER, Value: token.Value, Line: token.Line}
+			identNode := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: token.Value, Line: token.Line})
 			var node *ASTNode
 			// String slice (s[lo:hi]) before plain index
 			if slice, ok := p.tryParseStringSlice(identNode, token.Line); ok {
@@ -238,23 +238,23 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				// array-typed `[]` with dict bases to the dict path too.
 
 				if isDict {
-					node = &ASTNode{
+					node = p.newNode(ASTNode{
 						Type:     NODE_DICT_ACCESS,
 						Value:    token.Value,
 						Children: []*ASTNode{index},
 						Line:     token.Line,
-					}
+					})
 				} else {
-					node = &ASTNode{
+					node = p.newNode(ASTNode{
 						Type:     NODE_ARRAY_ACCESS,
 						Value:    token.Value,
 						Children: []*ASTNode{index},
 						Line:     token.Line,
-					}
+					})
 
 					// Validate array bounds in lint mode
 					if p.LintMode {
-						identNode := &ASTNode{Type: NODE_IDENTIFIER, Value: token.Value}
+						identNode := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: token.Value})
 						p.validateArrayAccess(identNode, index, token.Line)
 					}
 				}
@@ -284,12 +284,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				p.expect(TOKEN_RBRACKET)
 				// Wrap the previous node as a chained array access
 				// Children[0] = previous array access, Children[1] = new index
-				node = &ASTNode{
+				node = p.newNode(ASTNode{
 					Type:     NODE_ARRAY_ACCESS,
 					Value:    "", // Empty value indicates chained access
 					Children: []*ASTNode{node, nextIndex},
 					Line:     token.Line,
-				}
+				})
 			}
 
 			// Check for member access after array access
@@ -311,13 +311,13 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// Check for empty object instantiation identifier{}
 			if p.current().Type == TOKEN_RBRACE {
 				p.advance() // consume }
-				obj := &ASTNode{
+				obj := p.newNode(ASTNode{
 					Type:     NODE_OBJECT_LITERAL,
 					DataType: "object",
 					Value:    token.Value, // Set the type name
 					Children: []*ASTNode{},
 					Line:     token.Line,
-				}
+				})
 				// Check for member access
 				if p.current().Type == TOKEN_DOT {
 					return p.parseMemberAccessChain(obj)
@@ -362,12 +362,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				}
 			}
 
-			node := &ASTNode{
+			node := p.newNode(ASTNode{
 				Type:     nodeType,
 				Value:    token.Value,
 				Children: []*ASTNode{accessor},
 				Line:     token.Line,
-			}
+			})
 
 			// Check for member access
 			if p.current().Type == TOKEN_DOT {
@@ -423,11 +423,11 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// If this looks like a comparison, don't parse as dict access
 			// Return the identifier and let the relational expression parser handle <
 			if isLikelyComparison {
-				node := &ASTNode{
+				node := p.newNode(ASTNode{
 					Type:  NODE_IDENTIFIER,
 					Value: token.Value,
 					Line:  token.Line,
-				}
+				})
 				// Check for member access
 				if p.current().Type == TOKEN_DOT {
 					return p.parseMemberAccessChain(node)
@@ -445,12 +445,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 
 			p.recordWarningAtLine(fmt.Sprintf("dict access with <> is deprecated, use %s[\"key\"] instead of %s<\"key\">", token.Value, token.Value), token.Line, token.Column)
 
-			node := &ASTNode{
+			node := p.newNode(ASTNode{
 				Type:     NODE_DICT_ACCESS,
 				Value:    token.Value,
 				Children: []*ASTNode{accessor},
 				Line:     token.Line,
-			}
+			})
 
 			// Check for member access
 			if p.current().Type == TOKEN_DOT {
@@ -478,12 +478,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				}
 			}
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_DICT_ACCESS,
 				Value:    token.Value,
 				Children: []*ASTNode{key},
 				Line:     token.Line,
-			}
+			})
 		}
 
 		// Identifier-spelled cast types (f32, i64, u32, ...): `f32(3.7)`,
@@ -494,12 +494,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			p.advance() // consume opening (
 			arg := p.parseExpression()
 			p.expect(TOKEN_RPAREN)
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_CALL,
 				Value:    token.Value,
 				Children: []*ASTNode{arg},
 				Line:     token.Line,
-			}
+			})
 		}
 
 		// Function calls use parens: name(args), name(). Definitions keep
@@ -514,12 +514,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// Validate no recursion
 			p.validateFunctionCall(token.Value, token.Line, token.Column)
 
-			call := &ASTNode{
+			call := p.newNode(ASTNode{
 				Type:   NODE_CALL,
 				Value:  token.Value,
 				Line:   token.Line,
 				Column: token.Column,
-			}
+			})
 
 			// Increment depth so bare zero-arg names inside args stay variables
 			p.inFunctionCall++
@@ -576,12 +576,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 					}
 					idx := p.parseExpression()
 					p.expect(TOKEN_RBRACKET)
-					node = &ASTNode{
+					node = p.newNode(ASTNode{
 						Type:     NODE_ARRAY_ACCESS,
 						Value:    "",
 						Children: []*ASTNode{node, idx},
 						Line:     token.Line,
-					}
+					})
 				}
 				if p.current().Type == TOKEN_DOT {
 					return p.parseMemberAccessChain(node)
@@ -593,11 +593,11 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 
 		// Check for member access (property or method)
 		if p.current().Type == TOKEN_DOT {
-			node := &ASTNode{
+			node := p.newNode(ASTNode{
 				Type:  NODE_IDENTIFIER,
 				Value: token.Value,
 				Line:  token.Line,
-			}
+			})
 			return p.parseMemberAccessChain(node)
 		}
 
@@ -609,12 +609,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 		// header follower registers (clock, system, ...) hijacks same-named
 		// locals, emitting clock() for a char* variable.
 		if p.inFunctionCall == 0 && !p.inFunctionReference && p.zeroArgFunctions[token.Value] && !p.nameIsKnownVariable(token.Value) {
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_CALL,
 				Value:    token.Value,
 				Line:     token.Line,
 				Children: []*ASTNode{},
-			}
+			})
 		}
 
 		// In lint mode, track identifier usage in main function for later validation
@@ -623,11 +623,11 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			p.constantUsages[token.Value] = append(p.constantUsages[token.Value], token.Line)
 		}
 
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:  NODE_IDENTIFIER,
 			Value: token.Value,
 			Line:  token.Line,
-		}
+		})
 
 	case TOKEN_LBRACE:
 		// Could be object literal or empty block - need context
@@ -668,13 +668,13 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// Check for empty object: vector2{}
 			if p.current().Type == TOKEN_RBRACE {
 				p.advance()
-				return &ASTNode{
+				return p.newNode(ASTNode{
 					Type:     NODE_OBJECT_LITERAL,
 					DataType: "object",
 					Value:    token.Value,
 					Children: []*ASTNode{},
 					Line:     token.Line,
-				}
+				})
 			}
 
 			// Check if this has named properties (for instantiation)
@@ -729,12 +729,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			}
 			p.expect(TOKEN_RANGLE)
 
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_CALL,
 				Value:    token.Value,
 				Children: args,
 				Line:     token.Line,
-			}
+			})
 		}
 
 		// Check if this is a cast (followed by parens): int(x), float(x), etc.
@@ -756,14 +756,14 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				p.advance()
 			}
 			if len(args) == 0 {
-				args = append(args, &ASTNode{Type: NODE_IDENTIFIER, Value: "error"})
+				args = append(args, p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: "error"}))
 			}
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_CALL,
 				Value:    token.Value,
 				Children: args,
 				Line:     token.Line,
-			}
+			})
 		}
 
 		if p.current().Type != TOKEN_LPAREN {
@@ -773,7 +773,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			if p.LintMode {
 				p.recordError(errMsg)
 				p.advance()
-				return &ASTNode{Type: NODE_IDENTIFIER, Value: "error"}
+				return p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: "error"})
 			} else {
 				panic(errMsg)
 			}
@@ -786,12 +786,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 
 		p.expect(TOKEN_RPAREN)
 
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_CALL,
 			Value:    token.Value, // "int", "float", "char", or "string"
 			Children: []*ASTNode{arg},
 			Line:     token.Line,
-		}
+		})
 
 	default:
 		current := p.current()
@@ -801,10 +801,10 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			p.recordError(errMsg)
 			// Return a dummy node to continue parsing
 			p.advance()
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:  NODE_IDENTIFIER,
 				Value: "error",
-			}
+			})
 		} else {
 			panic(errMsg)
 		}
@@ -834,10 +834,10 @@ func (p *Parser) parseArrayLiteral() *ASTNode {
 		return p.parseObjectLiteral()
 	}
 
-	array := &ASTNode{
+	array := p.newNode(ASTNode{
 		Type:     NODE_ARRAY_LITERAL,
 		DataType: "array",
-	}
+	})
 
 	p.inArrayLiteral = true
 
@@ -905,12 +905,12 @@ func (p *Parser) parseObjectLiteralRaw() *ASTNode {
 		p.advance()
 	}
 
-	object := &ASTNode{
+	object := p.newNode(ASTNode{
 		Type:     NODE_OBJECT_LITERAL,
 		DataType: "object",
 		Children: []*ASTNode{},
 		Line:     line,
-	}
+	})
 
 	p.inObjectLiteral = true
 
@@ -954,12 +954,12 @@ func (p *Parser) parseObjectLiteralRaw() *ASTNode {
 		propValue := p.parseCallArgument()
 
 		// Create property node
-		prop := &ASTNode{
+		prop := p.newNode(ASTNode{
 			Type:     NODE_OBJECT_PROPERTY,
 			Value:    propName,
 			Children: []*ASTNode{propValue},
 			Line:     propValue.Line,
-		}
+		})
 		object.Children = append(object.Children, prop)
 
 		// Check for comma or end (comma is optional, newlines are allowed)
@@ -1015,10 +1015,10 @@ func (p *Parser) parseDictLiteral() *ASTNode {
 		panic(fmt.Sprintf("Expected '<' or '{' for dict literal at line %d", p.current().Line))
 	}
 
-	dict := &ASTNode{
+	dict := p.newNode(ASTNode{
 		Type:     NODE_DICT_LITERAL,
 		DataType: "dict",
-	}
+	})
 
 	p.inDictLiteral = true
 

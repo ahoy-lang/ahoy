@@ -1,0 +1,38 @@
+program go_spawn_result_array
+
+? Task results can be owned arrays. The consumer receives the returned
+? array through the late-read hand-off, and the result is auto-freed at
+? scope exit after both tasks join.
+
+@ spin |ms:int| void:
+	start: clock_ms()
+	deadline: start + float(ms)
+	loop while clock_ms() < deadline do
+	$
+$
+@ make |n:int| array[int]:
+	spin(500)
+	a: array[int] = []
+	loop i:0 to n do
+		a.push(i)
+	$
+	return a
+$
+
+@ sum_to |a:array[int], out:array[int]| void:
+	out[0] = a.total()
+$
+
+@ main ||:
+	expected: []
+
+	out: array[int] = []
+	out.push(0)
+
+	r: ahoy make(100)
+	ahoy sum_to(r, out)
+	print(out[0])
+
+	expected.push("4950")
+	print(expected)
+$

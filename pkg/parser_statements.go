@@ -11,6 +11,24 @@ import (
 // Statement parsing: blocks, control flow, loops and imports.
 
 func (p *Parser) parseStatement() *ASTNode {
+	// `sum` is a contextual keyword: only `sum Name:` starts a variant type.
+	// A bare `sum(...)` call or a method named `sum` keeps working.
+	if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "sum" &&
+		p.peek(1).Type == TOKEN_IDENTIFIER && p.peek(2).Type == TOKEN_ASSIGN {
+		return p.parseSumDeclaration()
+	}
+	// The old TypeScript-style `union Name: A, B` declaration is gone.
+	// Point at the replacement instead of reporting `union` as an undefined
+	// variable and then a cascade of type-keyword errors.
+	if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "union" &&
+		p.peek(1).Type == TOKEN_IDENTIFIER && p.peek(2).Type == TOKEN_ASSIGN {
+		errMsg := "`union` type declarations were removed; declare a sum type instead: sum Name: VARIANT|field: type| ... $"
+		if p.LintMode {
+			p.recordErrorAtLine(errMsg, p.current().Line)
+		} else {
+			panic(errMsg)
+		}
+	}
 	switch p.current().Type {
 	case TOKEN_PROGRAM:
 		return p.parseProgramDeclaration()
@@ -26,8 +44,6 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseAliasDeclaration()
 	case TOKEN_DISTINCT:
 		return p.parseDistinctDeclaration()
-	case TOKEN_UNION:
-		return p.parseUnionDeclaration()
 	case TOKEN_FUNC:
 		return p.parseFunction()
 	case TOKEN_IF:
@@ -53,10 +69,10 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseReturnStatement()
 	case TOKEN_HALT:
 		p.advance()
-		return &ASTNode{Type: NODE_HALT, Line: p.current().Line}
+		return p.newNode(ASTNode{Type: NODE_HALT, Line: p.current().Line})
 	case TOKEN_NEXT:
 		p.advance()
-		return &ASTNode{Type: NODE_NEXT, Line: p.current().Line}
+		return p.newNode(ASTNode{Type: NODE_NEXT, Line: p.current().Line})
 	case TOKEN_GOTO:
 		// goto was removed: unstructured jumps bypass scope cleanup, so
 		// they leak heap locals (out) or run uninitialized ones (in).
@@ -202,14 +218,14 @@ func (p *Parser) parseFunction() *ASTNode {
 	// pushKnownVarFrame.
 	defer p.pushKnownVarFrame()()
 
-	fn := &ASTNode{
+	fn := p.newNode(ASTNode{
 		Type:  NODE_FUNCTION,
 		Value: name.Value,
 		Line:  name.Line,
-	}
+	})
 
 	// Check for pipe-based syntax |params( or space-separated params
-	params := &ASTNode{Type: NODE_BLOCK}
+	params := p.newNode(ASTNode{Type: NODE_BLOCK})
 
 	if p.current().Type == TOKEN_PIPE {
 		// Old syntax: func name )param1 type1, param2 type2( then
@@ -241,11 +257,11 @@ func (p *Parser) parseFunction() *ASTNode {
 				p.advance()
 			}
 
-			param := &ASTNode{
+			param := p.newNode(ASTNode{
 				Type:     NODE_IDENTIFIER,
 				Value:    paramName.Value,
 				DataType: paramType,
-			}
+			})
 			params.Children = append(params.Children, param)
 
 			// Skip any newlines before comma or closing pipe
@@ -279,11 +295,11 @@ func (p *Parser) parseFunction() *ASTNode {
 				p.advance()
 			}
 
-			param := &ASTNode{
+			param := p.newNode(ASTNode{
 				Type:     NODE_IDENTIFIER,
 				Value:    paramName.Value,
 				DataType: paramType,
-			}
+			})
 			params.Children = append(params.Children, param)
 		}
 	}
@@ -355,7 +371,7 @@ func (p *Parser) parseFunction() *ASTNode {
 		}
 	} else {
 		// Inline function body
-		body = &ASTNode{Type: NODE_BLOCK}
+		body = p.newNode(ASTNode{Type: NODE_BLOCK})
 		stmt := p.parseStatement()
 		if stmt != nil {
 			body.Children = append(body.Children, stmt)
@@ -430,7 +446,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 			p.recordError(errMsg)
 			// Recover with a dummy condition and parse the real
 			// arms, so one error is reported instead of a cascade.
-			condition = &ASTNode{Type: NODE_BOOLEAN, Value: "false", Line: p.current().Line}
+			condition = p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "false", Line: p.current().Line})
 			p.skipToThen(ifIndent)
 			declBroken = true
 		} else {
@@ -451,7 +467,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 				p.advance() // consume not
 			}
 			// Create dummy condition to continue parsing
-			condition = &ASTNode{Type: NODE_BOOLEAN, Value: "false"}
+			condition = p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "false"})
 		} else {
 			condition = p.parseExpression()
 		}
@@ -466,7 +482,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 		p.advance()
 	} else if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "pass" && p.peek(1).Type == TOKEN_ELSE {
 		p.advance() // consume pass
-		condition = &ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}, Line: startLine}
+		condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}, Line: startLine})
 		passThrough = true
 	} else {
 		current := p.current()
@@ -531,10 +547,10 @@ func (p *Parser) parseIfStatement() *ASTNode {
 
 	} // end if !passThrough (then-arm)
 
-	ifStmt := &ASTNode{
+	ifStmt := p.newNode(ASTNode{
 		Type:     NODE_IF_STATEMENT,
 		Children: []*ASTNode{condition},
-	}
+	})
 
 	// The pass-through form has no then-arm: the `else` below is the
 	// whole statement, already inverted above. Mark it as a guard so
@@ -802,9 +818,9 @@ func (p *Parser) parseGuardStatement() *ASTNode {
 		if p.LintMode {
 			// Recover with a dummy condition and parse the real
 			// body, so one error is reported instead of a cascade.
-			condition = &ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{
+			condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{
 				{Type: NODE_BOOLEAN, Value: "false", Line: startLine},
-			}, Line: startLine}
+			}, Line: startLine})
 			p.skipToGuardElse(guardIndent)
 			declBroken = true
 		}
@@ -822,11 +838,11 @@ func (p *Parser) parseGuardStatement() *ASTNode {
 				p.advance() // consume not
 			}
 			// Create dummy condition to continue parsing
-			condition = &ASTNode{Type: NODE_BOOLEAN, Value: "false"}
+			condition = p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "false"})
 		} else {
 			condition = p.parseExpression()
 		}
-		condition = &ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}, Line: startLine}
+		condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}, Line: startLine})
 
 		// No `then`: `guard` and `then` mix the two spellings.
 		if p.current().Type == TOKEN_THEN {
@@ -871,10 +887,10 @@ func (p *Parser) parseGuardStatement() *ASTNode {
 			tokenTypeName(current.Type), current.Line, current.Column)
 		if p.LintMode {
 			p.recordError(errMsg)
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_IF_STATEMENT,
-				Children: []*ASTNode{condition, &ASTNode{Type: NODE_BLOCK}},
-			}
+				Children: []*ASTNode{condition, p.newNode(ASTNode{Type: NODE_BLOCK})},
+			})
 		}
 		panic(errMsg)
 	}
@@ -912,11 +928,11 @@ func (p *Parser) parseGuardStatement() *ASTNode {
 		p.scopeAliased = savedAliased
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_IF_STATEMENT,
 		Value:    "guard",
 		Children: []*ASTNode{condition, elseBody},
-	}
+	})
 }
 
 // skipToThen advances to the plain-`if`'s own `then` (same level), so a
@@ -1019,10 +1035,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 		p.advance()
 	}
 
-	switchStmt := &ASTNode{
+	switchStmt := p.newNode(ASTNode{
 		Type:     NODE_SWITCH_STATEMENT,
 		Children: []*ASTNode{expr}, // First child is the switch expression
-	}
+	})
 
 	// All switch cases alias the enclosing maps (no copies here); each case
 	// below re-arms the alias on entry and restores the saved triple on
@@ -1086,9 +1102,6 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 
 		if !isDefaultCase {
 			for {
-				// Save position to detect stuck loop
-				oldPos := p.pos
-
 				// Parse single case value
 				var caseValue *ASTNode
 				// Allow a leading '-' on a case value (e.g. `on -1:`) so
@@ -1105,24 +1118,24 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					if neg {
 						val = "-" + val
 					}
-					caseValue = &ASTNode{
+					caseValue = p.newNode(ASTNode{
 						Type:  NODE_NUMBER,
 						Value: val,
-					}
+					})
 				} else if p.current().Type == TOKEN_CHAR {
 					tok := p.current()
 					p.advance()
-					caseValue = &ASTNode{
+					caseValue = p.newNode(ASTNode{
 						Type:  NODE_CHAR,
 						Value: tok.Value,
-					}
+					})
 				} else if p.current().Type == TOKEN_STRING {
 					tok := p.current()
 					p.advance()
-					caseValue = &ASTNode{
+					caseValue = p.newNode(ASTNode{
 						Type:  NODE_STRING,
 						Value: tok.Value,
-					}
+					})
 				} else if p.current().Type == TOKEN_DOT {
 					// New syntax: .MEMBER (dot-prefixed enum member)
 					p.advance() // consume .
@@ -1131,10 +1144,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 						p.advance()
 						// Create a special node to indicate this is a dot-prefixed enum member
 						// The codegen will need to infer the enum type from context
-						caseValue = &ASTNode{
+						caseValue = p.newNode(ASTNode{
 							Type:  NODE_IDENTIFIER,
 							Value: "." + member.Value, // Store with dot prefix to indicate it's enum member
-						}
+						})
 					} else {
 						// Malformed - skip
 						break
@@ -1151,7 +1164,7 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 							p.advance()
 							// Create member access node
 							// Structure: Value = member name, Children[0] = object (enum name)
-							caseValue = &ASTNode{
+							caseValue = p.newNode(ASTNode{
 								Type:  NODE_MEMBER_ACCESS,
 								Value: member.Value, // member name
 								Children: []*ASTNode{
@@ -1160,13 +1173,13 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 										Value: tok.Value, // enum name
 									},
 								},
-							}
+							})
 						} else {
 							// Malformed - just use the enum name
-							caseValue = &ASTNode{
+							caseValue = p.newNode(ASTNode{
 								Type:  NODE_IDENTIFIER,
 								Value: tok.Value,
-							}
+							})
 						}
 					} else {
 						// Just an identifier without prefix. Bare user-enum
@@ -1176,10 +1189,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 						// bare case values — only flag names that actually
 						// resolve to an enum member. Anything else is left
 						// for the checker (undeclared names error there).
-						caseValue = &ASTNode{
+						caseValue = p.newNode(ASTNode{
 							Type:  NODE_IDENTIFIER,
 							Value: tok.Value,
-						}
+						})
 
 						// In lint mode, report error for bare enum members
 						if p.LintMode {
@@ -1205,46 +1218,46 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					if p.current().Type == TOKEN_NUMBER {
 						tok := p.current()
 						p.advance()
-						endValue = &ASTNode{
+						endValue = p.newNode(ASTNode{
 							Type:  NODE_NUMBER,
 							Value: tok.Value,
-						}
+						})
 					} else if p.current().Type == TOKEN_CHAR {
 						tok := p.current()
 						p.advance()
-						endValue = &ASTNode{
+						endValue = p.newNode(ASTNode{
 							Type:  NODE_CHAR,
 							Value: tok.Value,
-						}
+						})
 					} else if p.current().Type == TOKEN_STRING {
 						// Single-quoted values tokenize as strings (the tokenizer
 						// no longer produces CHAR), and range starts already
 						// accept them - so must range ends (`on 'a' to 'z':`).
 						tok := p.current()
 						p.advance()
-						endValue = &ASTNode{
+						endValue = p.newNode(ASTNode{
 							Type:  NODE_STRING,
 							Value: tok.Value,
-						}
+						})
 					} else {
 						errMsg := fmt.Sprintf("Expected end value for range at line %d", p.current().Line)
 						if p.LintMode {
 							p.recordError(errMsg)
 							// Create a dummy node to continue parsing
-							endValue = &ASTNode{
+							endValue = p.newNode(ASTNode{
 								Type:  NODE_NUMBER,
 								Value: "0",
-							}
+							})
 						} else {
 							panic(errMsg)
 						}
 					}
 
 					// Create range node
-					rangeNode := &ASTNode{
+					rangeNode := p.newNode(ASTNode{
 						Type:     NODE_SWITCH_CASE_RANGE,
 						Children: []*ASTNode{caseValue, endValue},
-					}
+					})
 					caseValues = []*ASTNode{rangeNode}
 					break
 				} else if p.current().Type == TOKEN_COMMA {
@@ -1255,20 +1268,15 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					// Single value or end of value list
 					break
 				}
-
-				// Safety check: if position hasn't advanced, break to avoid infinite loop
-				if p.pos == oldPos {
-					break
-				}
 			}
 		} else {
 			// Default case with '_'
 			tok := p.current()
 			p.advance()
-			caseValues = append(caseValues, &ASTNode{
+			caseValues = append(caseValues, p.newNode(ASTNode{
 				Type:  NODE_IDENTIFIER,
 				Value: tok.Value,
-			})
+			}))
 		}
 
 		caseLine := p.current().Line // Track line number for error reporting
@@ -1299,7 +1307,7 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 		if p.current().Type == TOKEN_ON || (p.current().Type == TOKEN_IDENTIFIER && (p.current().Value == "_" || p.current().Value == "case")) ||
 			p.current().Type == TOKEN_END || p.current().Type == TOKEN_DEDENT {
 			// Empty case body
-			caseBody = &ASTNode{Type: NODE_BLOCK}
+			caseBody = p.newNode(ASTNode{Type: NODE_BLOCK})
 		} else {
 			// Parse statements/expressions until we hit next case or end
 			statements := []*ASTNode{}
@@ -1341,6 +1349,8 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					stmt = p.parseReturnStatement()
 				case TOKEN_IF:
 					stmt = p.parseIfStatement()
+				case TOKEN_ASSERT:
+					stmt = p.parseAssertStatement()
 				case TOKEN_GUARD:
 					stmt = p.parseGuardStatement()
 				case TOKEN_SWITCH:
@@ -1353,10 +1363,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					// when a switch boundary intervenes — plain `break`
 					// would only exit the switch); next continues it.
 					p.advance()
-					stmt = &ASTNode{Type: NODE_HALT, Line: stmtLine}
+					stmt = p.newNode(ASTNode{Type: NODE_HALT, Line: stmtLine})
 				case TOKEN_NEXT:
 					p.advance()
-					stmt = &ASTNode{Type: NODE_NEXT, Line: stmtLine}
+					stmt = p.newNode(ASTNode{Type: NODE_NEXT, Line: stmtLine})
 				case TOKEN_IDENTIFIER:
 					// `pass if` was the transitional spelling; point at
 					// `guard`. Anything else starting with an identifier
@@ -1406,15 +1416,15 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 
 			// If multiple statements, wrap in block; otherwise return single statement
 			if len(statements) > 1 {
-				caseBody = &ASTNode{
+				caseBody = p.newNode(ASTNode{
 					Type:     NODE_BLOCK,
 					Children: statements,
 					Line:     caseLine,
-				}
+				})
 			} else if len(statements) == 1 {
 				caseBody = statements[0]
 			} else {
-				caseBody = &ASTNode{Type: NODE_BLOCK}
+				caseBody = p.newNode(ASTNode{Type: NODE_BLOCK})
 			}
 		}
 
@@ -1428,22 +1438,22 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 		// Create case node with line number for error reporting
 		var caseNode *ASTNode
 		if len(caseValues) == 1 {
-			caseNode = &ASTNode{
+			caseNode = p.newNode(ASTNode{
 				Type:     NODE_SWITCH_CASE,
 				Children: []*ASTNode{caseValues[0], caseBody},
 				Line:     caseLine,
-			}
+			})
 		} else {
 			// Multiple case values
-			listNode := &ASTNode{
+			listNode := p.newNode(ASTNode{
 				Type:     NODE_SWITCH_CASE_LIST,
 				Children: caseValues,
-			}
-			caseNode = &ASTNode{
+			})
+			caseNode = p.newNode(ASTNode{
 				Type:     NODE_SWITCH_CASE,
 				Children: []*ASTNode{listNode, caseBody},
 				Line:     caseLine,
-			}
+			})
 		}
 
 		switchStmt.Children = append(switchStmt.Children, caseNode)
@@ -1554,10 +1564,10 @@ func (p *Parser) parseSwitchCaseExpression() *ASTNode {
 	// Check if there's a comma (tuple expression)
 	if p.current().Type == TOKEN_COMMA {
 		// This is a tuple expression
-		tupleNode := &ASTNode{
+		tupleNode := p.newNode(ASTNode{
 			Type:     NODE_BLOCK, // Use BLOCK to hold multiple expressions
 			Children: []*ASTNode{firstExpr},
-		}
+		})
 
 		for p.current().Type == TOKEN_COMMA {
 			p.advance() // consume comma
@@ -1581,7 +1591,7 @@ func (p *Parser) parseSwitchCaseExpression() *ASTNode {
 
 // parseSwitchCaseBlock parses a multi-line switch case body
 func (p *Parser) parseSwitchCaseBlock(startLine int) *ASTNode {
-	block := &ASTNode{Type: NODE_BLOCK, Line: startLine}
+	block := p.newNode(ASTNode{Type: NODE_BLOCK, Line: startLine})
 
 	maxIterations := 10000
 	iterations := 0
@@ -1735,7 +1745,7 @@ func (p *Parser) parseLoop() *ASTNode {
 			panic(fmt.Sprintf("bare `loop:` was removed; write `loop while true do` (or `loop do`) for an infinite loop (line %d)", p.current().Line))
 		}
 		p.recordError("bare `loop:` was removed; write `loop while true do` (or `loop do`) for an infinite loop")
-		return &ASTNode{Type: NODE_FOR_COUNT_LOOP, Value: "0", Children: []*ASTNode{}}
+		return p.newNode(ASTNode{Type: NODE_FOR_COUNT_LOOP, Value: "0", Children: []*ASTNode{}})
 	}
 	if p.current().Type == TOKEN_ASSIGN && loopVar != nil {
 		// New syntax: loop i:start ...
@@ -1754,19 +1764,19 @@ func (p *Parser) parseLoop() *ASTNode {
 			p.skipWhitespace()
 			p.blockDepth++
 			body := p.parseBlockUntilEnd("loop", startLine)
-			loopVarNode := &ASTNode{
+			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
-			}
-			zeroNode := &ASTNode{Type: NODE_NUMBER, Value: "0"}
-			return &ASTNode{
+			})
+			zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
+			return p.newNode(ASTNode{
 				Type:     NODE_FOR_COUNT_LOOP,
 				Value:    loopVar.Value,
 				Children: []*ASTNode{loopVarNode, zeroNode, body},
 				Line:     startLine,
-			}
+			})
 		}
 		startExpr := p.parseExpression()
 
@@ -1807,24 +1817,24 @@ func (p *Parser) parseLoop() *ASTNode {
 				p.loopVarScopes = p.loopVarScopes[:len(p.loopVarScopes)-1]
 			}
 
-			loopVarNode := &ASTNode{
+			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
-			}
-			return &ASTNode{
+			})
+			return p.newNode(ASTNode{
 				Type:     NODE_FOR_RANGE_LOOP,
 				Children: []*ASTNode{loopVarNode, startExpr, endExpr, body},
 				Line:     startLine,
-			}
+			})
 		} else if p.current().Type == TOKEN_TILL {
 			// `till` was removed: condition loops are `loop until COND do` or `loop while COND do`.
 			if !p.LintMode {
 				panic(fmt.Sprintf("`till` was removed; write `loop until COND do` or `loop while COND do` instead (line %d)", p.current().Line))
 			}
 			p.recordError("`till` was removed; write `loop until COND do` or `loop while COND do` instead")
-			return &ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}}
+			return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
 		} else if p.current().Type == TOKEN_WHILE || p.current().Type == TOKEN_UNTIL {
 			// loop i:start while condition / loop i:start until condition
 			// (until runs till the condition holds: desugared to while-not).
@@ -1832,7 +1842,7 @@ func (p *Parser) parseLoop() *ASTNode {
 			p.advance() // consume 'while' / 'until'
 			condition := p.parseExpression()
 			if isUntil {
-				condition = &ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}}
+				condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}})
 			}
 
 			// Only accept 'do'
@@ -1867,17 +1877,17 @@ func (p *Parser) parseLoop() *ASTNode {
 				p.loopVarScopes = p.loopVarScopes[:len(p.loopVarScopes)-1]
 			}
 
-			loopVarNode := &ASTNode{
+			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
-			}
-			return &ASTNode{
+			})
+			return p.newNode(ASTNode{
 				Type:     NODE_WHILE_LOOP,
 				Children: []*ASTNode{loopVarNode, startExpr, condition, body},
 				Line:     startLine,
-			}
+			})
 		} else if p.current().Type == TOKEN_DO {
 			// loop i:start do - infinite loop with an explicit counter start
 			p.advance() // consume 'do'
@@ -1890,18 +1900,18 @@ func (p *Parser) parseLoop() *ASTNode {
 			p.blockDepth++
 			body := p.parseBlockUntilEnd("loop", startLine)
 
-			loopVarNode := &ASTNode{
+			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
-			}
-			return &ASTNode{
+			})
+			return p.newNode(ASTNode{
 				Type:     NODE_FOR_COUNT_LOOP,
 				Value:    loopVar.Value,
 				Children: []*ASTNode{loopVarNode, startExpr, body},
 				Line:     startLine,
-			}
+			})
 		} else if p.current().Type == TOKEN_ASSIGN {
 			// `loop i:start:` was removed: a counter loop that never ends
 			// says `loop i:START do` with an explicit start.
@@ -1921,18 +1931,18 @@ func (p *Parser) parseLoop() *ASTNode {
 			p.blockDepth++ // Opening a block (inline or multiline)
 			body := p.parseBlockUntilEnd("loop", startLine)
 
-			loopVarNode := &ASTNode{Type: NODE_IDENTIFIER, Value: loopVar.Value}
-			return &ASTNode{
+			loopVarNode := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: loopVar.Value})
+			return p.newNode(ASTNode{
 				Type:     NODE_FOR_COUNT_LOOP,
 				Value:    loopVar.Value,
 				Children: []*ASTNode{loopVarNode, startExpr, body},
-			}
+			})
 		} else {
 			if !p.LintMode {
 				panic(fmt.Sprintf("Expected 'to' or 'while' after loop variable initialization at line %d", p.current().Line))
 			}
 			p.recordError("Expected 'to' or 'while' after loop variable initialization")
-			return &ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}}
+			return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
 		}
 	} else if p.current().Type == TOKEN_TO && loopVar != nil {
 		// `loop i to` without a start was removed: say `loop i:0 to`
@@ -1966,12 +1976,12 @@ func (p *Parser) parseLoop() *ASTNode {
 		p.blockDepth++
 		body := p.parseBlockUntilEnd("loop", startLine)
 
-		loopVarNode := &ASTNode{Type: NODE_IDENTIFIER, Value: loopVar.Value}
-		zeroNode := &ASTNode{Type: NODE_NUMBER, Value: "0"}
-		return &ASTNode{
+		loopVarNode := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: loopVar.Value})
+		zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
+		return p.newNode(ASTNode{
 			Type:     NODE_FOR_RANGE_LOOP,
 			Children: []*ASTNode{loopVarNode, zeroNode, endExpr, body},
-		}
+		})
 	} else if p.current().Type == TOKEN_TO && loopVar == nil {
 		// loop to end (no variable, starts at 0)
 		p.advance() // consume 'to'
@@ -1999,19 +2009,19 @@ func (p *Parser) parseLoop() *ASTNode {
 		body := p.parseBlockUntilEnd("loop", startLine)
 
 		// Create anonymous loop variable "_loop_i"
-		loopVarNode := &ASTNode{Type: NODE_IDENTIFIER, Value: "_loop_counter"}
-		zeroNode := &ASTNode{Type: NODE_NUMBER, Value: "0"}
-		return &ASTNode{
+		loopVarNode := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: "_loop_counter"})
+		zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
+		return p.newNode(ASTNode{
 			Type:     NODE_FOR_RANGE_LOOP,
 			Children: []*ASTNode{loopVarNode, zeroNode, endExpr, body},
-		}
+		})
 	} else if p.current().Type == TOKEN_TILL {
 		// `till` was removed: condition loops are `loop until COND do` or `loop while COND do`.
 		if !p.LintMode {
 			panic(fmt.Sprintf("`till` was removed; write `loop until COND do` or `loop while COND do` instead (line %d)", p.current().Line))
 		}
 		p.recordError("`till` was removed; write `loop until COND do` or `loop while COND do` instead")
-		return &ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}}
+		return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
 	} else if p.current().Type == TOKEN_WHILE || p.current().Type == TOKEN_UNTIL {
 		// loop [i] while condition / loop [i] until condition
 		// (until runs till the condition holds: desugared to while-not).
@@ -2026,7 +2036,7 @@ func (p *Parser) parseLoop() *ASTNode {
 		p.advance() // consume 'while' / 'until'
 		condition := p.parseExpression()
 		if isUntil {
-			condition = &ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}}
+			condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}})
 		}
 
 		// Only accept 'do'
@@ -2052,24 +2062,24 @@ func (p *Parser) parseLoop() *ASTNode {
 
 		if loopVar != nil {
 			// loop i while/until condition - i is initialized to 0 locally
-			loopVarNode := &ASTNode{
+			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
-			}
-			zeroNode := &ASTNode{Type: NODE_NUMBER, Value: "0"}
-			return &ASTNode{
+			})
+			zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
+			return p.newNode(ASTNode{
 				Type:     NODE_WHILE_LOOP,
 				Children: []*ASTNode{loopVarNode, zeroNode, condition, body},
 				Line:     startLine,
-			}
+			})
 		} else {
 			// loop while/until condition - no local var, check outer scope in linting
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_WHILE_LOOP,
 				Children: []*ASTNode{condition, body},
-			}
+			})
 		}
 	} else if p.current().Type == TOKEN_IN {
 		// loop element in array OR loop key,value in dict
@@ -2078,7 +2088,7 @@ func (p *Parser) parseLoop() *ASTNode {
 				panic(fmt.Sprintf("Expected loop variable before 'in' at line %d", p.current().Line))
 			}
 			p.recordError("Expected loop variable before 'in'")
-			return &ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}}
+			return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
 		}
 
 		p.advance() // consume 'in'
@@ -2128,17 +2138,17 @@ func (p *Parser) parseLoop() *ASTNode {
 			p.loopVarScopes = p.loopVarScopes[:len(p.loopVarScopes)-1]
 		}
 
-		elementNode := &ASTNode{
+		elementNode := p.newNode(ASTNode{
 			Type:   NODE_IDENTIFIER,
 			Value:  loopVar.Value,
 			Line:   loopVar.Line,
 			Column: loopVar.Column,
-		}
-		return &ASTNode{
+		})
+		return p.newNode(ASTNode{
 			Type:     NODE_FOR_IN_ARRAY_LOOP,
 			Children: []*ASTNode{elementNode, collectionExpr, body},
 			Line:     startLine,
-		}
+		})
 	} else if loopVar != nil && p.current().Type == TOKEN_COMMA {
 		// loop key,value in dict
 		p.advance() // consume ','
@@ -2167,23 +2177,23 @@ func (p *Parser) parseLoop() *ASTNode {
 		p.blockDepth++
 		body := p.parseBlockUntilEnd("loop", startLine)
 
-		keyNode := &ASTNode{
+		keyNode := p.newNode(ASTNode{
 			Type:   NODE_IDENTIFIER,
 			Value:  loopVar.Value,
 			Line:   loopVar.Line,
 			Column: loopVar.Column,
-		}
-		valueNode := &ASTNode{
+		})
+		valueNode := p.newNode(ASTNode{
 			Type:   NODE_IDENTIFIER,
 			Value:  secondIdent.Value,
 			Line:   secondIdent.Line,
 			Column: secondIdent.Column,
-		}
-		return &ASTNode{
+		})
+		return p.newNode(ASTNode{
 			Type:     NODE_FOR_IN_DICT_LOOP,
 			Children: []*ASTNode{keyNode, valueNode, dictExpr, body},
 			Line:     startLine,
-		}
+		})
 	} else if p.current().Type == TOKEN_DO {
 		// loop [i] do - infinite loop, optionally with counter
 		// (`loop i do` without a start was removed: say `loop i:0 do`.)
@@ -2205,26 +2215,26 @@ func (p *Parser) parseLoop() *ASTNode {
 
 		if loopVar != nil {
 			// loop i do - i starts at 0, increments each iteration
-			loopVarNode := &ASTNode{
+			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
-			}
-			zeroNode := &ASTNode{Type: NODE_NUMBER, Value: "0"}
-			return &ASTNode{
+			})
+			zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
+			return p.newNode(ASTNode{
 				Type:     NODE_FOR_COUNT_LOOP,
 				Value:    loopVar.Value,
 				Children: []*ASTNode{loopVarNode, zeroNode, body},
 				Line:     startLine,
-			}
+			})
 		} else {
 			// loop do - infinite loop without counter
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:     NODE_FOR_COUNT_LOOP,
 				Value:    "0",
 				Children: []*ASTNode{body},
-			}
+			})
 		}
 	} else {
 		// Unexpected token
@@ -2240,8 +2250,29 @@ func (p *Parser) parseLoop() *ASTNode {
 				p.current().Line))
 		}
 		p.recordError("Expected 'to', 'while', 'in', 'do', or ':' after loop")
-		return &ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}}
+		return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
 	}
+}
+
+// whenFlagName returns the -D flag spelled by a legacy `when NAME` /
+// `when not NAME` condition, or "" when the condition is a real expression.
+// Keeping this separate from the condition AST lets codegen preserve #ifdef
+// for flags (needed by cross-compilation) and fold expressions separately.
+func whenFlagName(expr *ASTNode) string {
+	if expr == nil {
+		return ""
+	}
+	switch expr.Type {
+	case NODE_IDENTIFIER:
+		return expr.Value
+	case NODE_UNARY_OP:
+		if expr.Value == "not" && len(expr.Children) == 1 {
+			if inner := whenFlagName(expr.Children[0]); inner != "" {
+				return "!" + inner
+			}
+		}
+	}
+	return ""
 }
 
 func (p *Parser) parseWhenStatement() *ASTNode {
@@ -2255,11 +2286,19 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 		negated = true
 		p.advance()
 	}
-	condition := p.expect(TOKEN_IDENTIFIER) // Compile-time condition like DEBUG, RELEASE
-	condValue := condition.Value
+	// A condition may be a single -D flag (`when DEBUG then`) or any
+	// constant expression (`when field_count(Node) > 50 then`). The legacy
+	// flag form is recognised from the parsed shape below so codegen can
+	// keep emitting #ifdef, which is required for cross-compilation.
+	condExpr := p.parseExpression()
 	if negated {
-		condValue = "!" + condValue
+		condExpr = p.newNode(ASTNode{
+			Type:     NODE_UNARY_OP,
+			Value:    "not",
+			Children: []*ASTNode{condExpr},
+		})
 	}
+	condValue := whenFlagName(condExpr)
 	if p.current().Type == TOKEN_THEN || p.current().Type == TOKEN_DO {
 		p.advance()
 	} else {
@@ -2285,11 +2324,12 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 	body := p.parseBlockUntilEnd("when", startLine)
 	p.constructIndent = savedConstructIndent
 
-	whenStmt := &ASTNode{
-		Type:     NODE_WHEN_STATEMENT,
-		Value:    condValue,
-		Children: []*ASTNode{body},
-	}
+	whenStmt := p.newNode(ASTNode{
+		Type:      NODE_WHEN_STATEMENT,
+		Value:     condValue,
+		Condition: condExpr,
+		Children:  []*ASTNode{body},
+	})
 
 	// Optional else (`else`, `else:` or `else then`, closed by `$` like every
 	// other block): compiles to `#else`. Same skip dance as if/elseif so the
@@ -2315,9 +2355,126 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 	return whenStmt
 }
 
+// ahoyIsPrintCall distinguishes the original print shorthand from the
+// concurrency keyword. Both spellings are kept, because `ahoy(...)` and
+// `ahoy ("text")` are all over existing Ahoy code:
+//
+//	ahoy("hi")          print (literal inside the paren)
+//	ahoy ("hi")         print
+//	ahoy (message)      print
+//	ahoy (obj.field)    print
+//	ahoy f(1)           spawn f(1) on a worker
+//	ahoy(f(1))          spawn (the paren wraps the call)
+//	ahoy (f(1))         spawn, parenthesised call
+//	ahoy obj.method()   spawn (method calls are rejected later with a clear
+//	                    diagnostic; keeping them out of the print path avoids
+//	                    a confusing "expected value" print error)
+func (p *Parser) ahoyIsPrintCall() bool {
+	lp := p.peek(1)
+	if lp.Type != TOKEN_LPAREN {
+		return false
+	}
+	inside := p.peek(2)
+	switch inside.Type {
+	case TOKEN_IDENTIFIER:
+		after := p.peek(3)
+		if after.Type == TOKEN_LPAREN {
+			return false // ahoy (f(...)) -> spawn
+		}
+		if after.Type == TOKEN_DOT {
+			// Field access prints; a method call (including a chained one,
+			// obj.a.method(...)) spawns.
+			for off := 3; ; off += 2 {
+				switch p.peek(off).Type {
+				case TOKEN_LPAREN:
+					return false
+				case TOKEN_DOT:
+					continue
+				default:
+					return true
+				}
+			}
+		}
+		return true
+	}
+	// Literals, parenthesised expressions, unary operators: the old print
+	// shorthand.
+	return true
+}
+
 func (p *Parser) parseAhoyStatement() *ASTNode {
+	if p.ahoyIsPrintCall() {
+		p.expect(TOKEN_AHOY)
+		return p.parsePrintLikeCall("print")
+	}
+	return p.parseAhoySpawnNode()
+}
+
+// parseAhoySpawnNode parses `ahoy f(args)` without the print ambiguity. It is
+// used both for spawn statements and for result declarations (`r: ahoy f()`).
+func (p *Parser) parseAhoySpawnNode() *ASTNode {
+	ahoyToken := p.current()
 	p.expect(TOKEN_AHOY)
-	return p.parsePrintLikeCall("print")
+
+	// `ahoy (f(...))` is accepted as a parenthesised spawn target.
+	outerParen := false
+	if p.current().Type == TOKEN_LPAREN {
+		outerParen = true
+		p.advance()
+	}
+
+	var call *ASTNode
+	switch {
+	case p.current().Type == TOKEN_IDENTIFIER && p.peek(1).Type == TOKEN_LPAREN:
+		call = p.parsePrimaryExpression()
+	case p.current().Type == TOKEN_IDENTIFIER && p.peek(1).Type == TOKEN_DOT:
+		call = p.parsePrimaryExpression()
+	default:
+		if p.LintMode {
+			p.recordError("'ahoy' starts a task and needs a call: ahoy f(args) (or use ahoy(...) to print)")
+		} else {
+			panic(fmt.Sprintf("'ahoy' starts a task and needs a call: ahoy f(args) at line %d", ahoyToken.Line))
+		}
+	}
+
+	if outerParen {
+		if p.current().Type == TOKEN_RPAREN {
+			p.advance()
+		} else if p.LintMode {
+			p.recordError("expected ')' to close parenthesised ahoy spawn")
+		}
+	}
+
+	if call == nil {
+		return p.newNode(ASTNode{Type: NODE_SPAWN, Line: ahoyToken.Line})
+	}
+	if call.Type != NODE_CALL && call.Type != NODE_METHOD_CALL {
+		if p.LintMode {
+			p.recordErrorAtLine("'ahoy' spawn target must be a function call: ahoy f(args)", ahoyToken.Line)
+		} else {
+			panic(fmt.Sprintf("'ahoy' spawn target must be a function call at line %d", ahoyToken.Line))
+		}
+	}
+
+	return p.newNode(ASTNode{
+		Type:     NODE_SPAWN,
+		Value:    call.Value,
+		Line:     ahoyToken.Line,
+		Column:   ahoyToken.Column,
+		Children: []*ASTNode{call},
+	})
+}
+
+// parseDeclarationValue allows a spawn as a declaration's value:
+//
+//	r: ahoy f(args)
+//
+// The result is written by the task and read after an implicit join.
+func (p *Parser) parseDeclarationValue() *ASTNode {
+	if p.current().Type == TOKEN_AHOY {
+		return p.parseAhoySpawnNode()
+	}
+	return p.parseExpression()
 }
 
 func (p *Parser) parsePrintStatement() *ASTNode {
@@ -2339,11 +2496,11 @@ func (p *Parser) parsePrintLikeCall(name string) *ASTNode {
 	line := p.current().Line
 	p.expect(TOKEN_LPAREN)
 
-	call := &ASTNode{
+	call := p.newNode(ASTNode{
 		Type:  NODE_CALL,
 		Value: name,
 		Line:  line,
-	}
+	})
 
 	p.inFunctionCall++
 
@@ -2379,13 +2536,11 @@ func (p *Parser) parsePrintLikeCall(name string) *ASTNode {
 	return call
 }
 
-
-
 func (p *Parser) parseReturnStatement() *ASTNode {
 	returnToken := p.expect(TOKEN_RETURN)
 	line := returnToken.Line
 
-	ret := &ASTNode{Type: NODE_RETURN_STATEMENT, Line: line}
+	ret := p.newNode(ASTNode{Type: NODE_RETURN_STATEMENT, Line: line})
 
 	// Parse return values (a `$` right after `return` is a bare return,
 	// the same as a newline there: one-line `if x then return $` bodies).
@@ -2484,11 +2639,11 @@ func (p *Parser) parseAssertStatement() *ASTNode {
 	// Parse the condition expression
 	condition := p.parseExpression()
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_ASSERT_STATEMENT,
 		Line:     assertToken.Line,
 		Children: []*ASTNode{condition},
-	}
+	})
 }
 
 func (p *Parser) parseLabelDeclaration() *ASTNode {
@@ -2504,7 +2659,7 @@ func (p *Parser) parseLabelDeclaration() *ASTNode {
 			Line:    line,
 			Column:  p.current().Column,
 		})
-		return &ASTNode{Type: NODE_LABEL_DECLARATION, Value: labelName, Line: line}
+		return p.newNode(ASTNode{Type: NODE_LABEL_DECLARATION, Value: labelName, Line: line})
 	}
 	p.advance()
 
@@ -2515,7 +2670,7 @@ func (p *Parser) parseLabelDeclaration() *ASTNode {
 
 	// Parse the block body
 	p.blockDepth++
-	block := &ASTNode{Type: NODE_BLOCK, Line: line}
+	block := p.newNode(ASTNode{Type: NODE_BLOCK, Line: line})
 	for p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
 		if p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_SEMICOLON ||
 			p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
@@ -2533,12 +2688,12 @@ func (p *Parser) parseLabelDeclaration() *ASTNode {
 		p.blockDepth--
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_LABEL_DECLARATION,
 		Value:    labelName,
 		Line:     line,
 		Children: []*ASTNode{block},
-	}
+	})
 }
 
 func (p *Parser) parseDeferStatement() *ASTNode {
@@ -2559,11 +2714,11 @@ func (p *Parser) parseDeferStatement() *ASTNode {
 		statement = p.parseExpression()
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_DEFER_STATEMENT,
 		Line:     deferToken.Line,
 		Children: []*ASTNode{statement},
-	}
+	})
 }
 
 // parseCHeadersParallel scans for C header imports and parses them concurrently
@@ -2578,7 +2733,7 @@ func (p *Parser) parseUnsafeStatement() *ASTNode {
 	// Used for one deliberate release; the block form holds several.
 	if p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_INDENT && p.current().Type != TOKEN_DEDENT && p.current().Type != TOKEN_EOF {
 		stmt := p.parseStatement()
-		body := &ASTNode{Type: NODE_BLOCK, Line: startLine, Children: []*ASTNode{}}
+		body := p.newNode(ASTNode{Type: NODE_BLOCK, Line: startLine, Children: []*ASTNode{}})
 		if stmt != nil {
 			body.Children = append(body.Children, stmt)
 		}
@@ -2586,11 +2741,11 @@ func (p *Parser) parseUnsafeStatement() *ASTNode {
 		for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_SEMICOLON {
 			p.advance()
 		}
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:     NODE_UNSAFE_BLOCK,
 			Line:     startLine,
 			Children: []*ASTNode{body},
-		}
+		})
 	}
 	for p.current().Type == TOKEN_NEWLINE {
 		p.advance()
@@ -2598,11 +2753,11 @@ func (p *Parser) parseUnsafeStatement() *ASTNode {
 	p.skipWhitespace()
 	p.blockDepth++
 	body := p.parseBlockUntilEnd("unsafe", startLine)
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_UNSAFE_BLOCK,
 		Line:     startLine,
 		Children: []*ASTNode{body},
-	}
+	})
 }
 
 func (p *Parser) parseCHeadersParallel() {
@@ -2724,7 +2879,7 @@ func (p *Parser) parseImportStatement() *ASTNode {
 	} else {
 		if p.LintMode {
 			p.recordError(fmt.Sprintf("Expected identifier or string path after import at line %d", p.current().Line))
-			return &ASTNode{Type: NODE_IMPORT_STATEMENT}
+			return p.newNode(ASTNode{Type: NODE_IMPORT_STATEMENT})
 		}
 		panic(fmt.Sprintf("Expected identifier or string path after import at line %d", p.current().Line))
 	}
@@ -2758,11 +2913,11 @@ func (p *Parser) parseImportStatement() *ASTNode {
 				errMsg := fmt.Sprintf("Import path does not exist: %s", path)
 				p.recordErrorAtLine(errMsg, importToken.Line)
 				// Continue parsing, but don't try to load the header
-				return &ASTNode{
+				return p.newNode(ASTNode{
 					Type:     NODE_IMPORT_STATEMENT,
 					Value:    path,
 					DataType: namespace,
-				}
+				})
 			}
 		}
 	}
@@ -2835,38 +2990,28 @@ func (p *Parser) parseImportStatement() *ASTNode {
 					}
 					p.variableTypes[name] = defType
 				}
+				defs := cHeaderStructDefs(headerInfo)
 				for name, str := range headerInfo.Structs {
 					p.cHeaderGlobal.Structs[name] = str
 
-					// Also add to p.structs for validation (lowercase first letter)
-					lowerName := ToLowerFirst(name)
-					fields := []StructField{}
-					for _, cField := range str.Fields {
-						fields = append(fields, StructField{
-							Name: cField.Name,
-							Type: cField.Type,
-						})
-					}
-					p.structs[lowerName] = &StructDefinition{
-						Name:   name,
-						Fields: fields,
-					}
-					// Also add with original name for case-insensitive matching
-					p.structs[name] = &StructDefinition{
-						Name:   name,
-						Fields: fields,
+					// Reuse the shared StructDefinition for this header. The
+					// definitions are immutable; every importing file gets the
+					// same pointers instead of rebuilding field slices.
+					if def := defs[name]; def != nil {
+						p.structs[name] = def
+						p.structs[ToLowerFirst(name)] = def
 					}
 				}
 			}
 		}
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_IMPORT_STATEMENT,
 		Value:    path,
 		DataType: namespace, // Use DataType field to store namespace
 		Line:     importToken.Line,
-	}
+	})
 }
 
 func (p *Parser) parseProgramDeclaration() *ASTNode {
@@ -2878,11 +3023,11 @@ func (p *Parser) parseProgramDeclaration() *ASTNode {
 
 	// Don't skip newlines here - let parseProgram handle them
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:  NODE_PROGRAM_DECLARATION,
 		Value: name.Value,
 		Line:  name.Line,
-	}
+	})
 }
 
 func (p *Parser) parseWalrusAssignment() *ASTNode {
@@ -2909,11 +3054,11 @@ func (p *Parser) parseWalrusAssignment() *ASTNode {
 			if p.current().Type == TOKEN_END {
 				p.advance()
 			}
-			return &ASTNode{
+			return p.newNode(ASTNode{
 				Type:  NODE_VARIABLE_DECLARATION,
 				Value: name.Value,
 				Line:  line,
-			}
+			})
 		} else {
 			panic(errMsg)
 		}
@@ -2942,11 +3087,11 @@ func (p *Parser) parseWalrusAssignment() *ASTNode {
 		}
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_VARIABLE_DECLARATION,
 		Value:    name.Value,
 		DataType: "", // Empty means inferred
 		Children: []*ASTNode{value},
 		Line:     line,
-	}
+	})
 }

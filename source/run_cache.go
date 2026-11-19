@@ -1,0 +1,514 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"ahoy"
+)
+
+// Fast cached debug runs.
+//
+// `ahoy-bin -f game.ahoy -cache -r` on unchanged inputs can skip the entire
+// frontend and C compile: cache the successfully built executable under a
+// fingerprint of every source/header and the codegen flags, then copy it into
+// the normal output path and run it. Debug, release, -sea and -show_leaks
+// single-target builds are supported; cross-target, profiling and hot reload
+// modes fall back to the ordinary pipeline.
+
+type fastRunFlags struct {
+	SourceFile  string
+	AbsPath     string
+	OutputName  string
+	Target      string
+	Inc         bool
+	Run         bool
+	EmitC       bool
+	HotReload   bool
+	ColdReload  bool
+	Sea         bool
+	Release     bool
+	ShowLeaks   bool
+	Fast        bool
+	NoSemantics bool
+	Strict      bool
+	Profile     bool
+}
+
+func (f fastRunFlags) eligible() bool {
+	return f.Inc && f.Run && !f.EmitC && !f.HotReload && !f.ColdReload &&
+		f.Target == "" && !f.Profile
+}
+
+type fastRunFileStamp struct {
+	Path    string `json:"path"`
+	ModTime int64  `json:"mtime"`
+	Size    int64  `json:"size"`
+}
+
+type fastRunDirStamp struct {
+	Path    string `json:"path"`
+	ModTime int64  `json:"mtime"`
+}
+
+type fastRunManifest struct {
+	SourceFile string             `json:"source_file"`
+	OutputName string             `json:"output_name"`
+	Files      []fastRunFileStamp `json:"files"`
+	Dirs       []fastRunDirStamp  `json:"dirs"`
+}
+
+func fastRunCacheKey(f fastRunFlags) string {
+	var b strings.Builder
+	b.WriteString("fastrun\x00")
+	b.WriteString(f.SourceFile)
+	b.WriteString("\x00out:")
+	b.WriteString(f.OutputName)
+	b.WriteString("\x00target:")
+	b.WriteString(f.Target)
+	b.WriteString("\x00defines:")
+	defs := append([]string(nil), buildDefines...)
+	sort.Strings(defs)
+	for _, d := range defs {
+		b.WriteString(d)
+		b.WriteByte('\x00')
+	}
+	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nosem=%t;strict=%t;release=%t;sea=%t",
+		singleTU, arenaRoutingLevel, arenaMarksEnabled, fstringLegacy,
+		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoSemantics, f.Strict, f.Release, f.Sea)
+	b.WriteString("\x00go:")
+	b.WriteString(runtime.Version())
+	b.WriteString("\x00codegen:")
+	b.WriteString(codegenCacheVersion)
+	appendCompilerIdentity(&b)
+	return computeChecksum(b.String())
+}
+
+func fastRunManifestPath(program, key string) string {
+	return filepath.Join(codegenCacheDir(program), "run-"+key+".json")
+}
+
+func fastRunExePath(program, key string) string {
+	return filepath.Join(codegenCacheDir(program), "run-"+key+".exe")
+}
+
+// runFastCachedBuild returns (exitCode, handled). When handled is false the
+// caller continues with the normal package/parse/codegen pipeline.
+func runFastCachedBuild(f fastRunFlags) (int, bool) {
+	if !f.eligible() {
+		return 0, false
+	}
+	programName := getQuickProgramName(f.AbsPath)
+	if programName == "" {
+		programName = filepath.Base(f.AbsPath)
+	}
+	program := codegenCacheProgramName(programName, f.AbsPath, "")
+	key := fastRunCacheKey(f)
+	manifestPath := fastRunManifestPath(program, key)
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return 0, false
+	}
+	var manifest fastRunManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return 0, false
+	}
+	if manifest.SourceFile != f.SourceFile || manifest.OutputName != f.OutputName {
+		return 0, false
+	}
+	if !fastRunStampsMatch(manifest.Files) || !fastRunDirsMatch(manifest.Dirs) {
+		return 0, false
+	}
+	cachedExe := fastRunExePath(program, key)
+	if info, err := os.Stat(cachedExe); err != nil || info.Mode()&0111 == 0 {
+		return 0, false
+	}
+
+	outputDir, baseName := fastRunOutput(f.SourceFile, f.OutputName)
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		return 0, false
+	}
+	executable := filepath.Join(outputDir, baseName)
+	if err := copyFastRunFile(cachedExe, executable); err != nil {
+		return 0, false
+	}
+
+	if !quietWarnings {
+		fmt.Println("✓ Reused cached build (inputs unchanged)")
+	}
+	fmt.Println("Running program:")
+	fmt.Println("==================")
+	cmd := raceAwareRunCommand(executable)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+	runErr := cmd.Run()
+	fmt.Println("==================")
+	if runErr != nil {
+		fmt.Printf("Program exited with error: %v\n", runErr)
+		return 1, true
+	}
+	return 0, true
+}
+
+// saveFastRunCache is called after a successful default debug compile+link,
+// before the program runs.
+func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package, executable string, linkArgs []string) {
+	if !f.eligible() || executable == "" {
+		return
+	}
+	programName := pkg.Name
+	if programName == "" {
+		programName = getQuickProgramName(f.AbsPath)
+	}
+	if programName == "" {
+		programName = filepath.Base(f.AbsPath)
+	}
+	program := codegenCacheProgramName(programName, f.AbsPath, "")
+	key := fastRunCacheKey(f)
+	files, dirs, ok := collectFastRunStamps(pkg, imports, linkArgs)
+	if !ok {
+		return
+	}
+	cachedExe := fastRunExePath(program, key)
+	if err := copyFastRunFile(executable, cachedExe); err != nil {
+		return
+	}
+	manifest := fastRunManifest{
+		SourceFile: f.SourceFile,
+		OutputName: f.OutputName,
+		Files:      files,
+		Dirs:       dirs,
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return
+	}
+	manifestPath := fastRunManifestPath(program, key)
+	tmp := manifestPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, manifestPath); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	pruneFastRunCache(program, "run-"+key)
+}
+
+func collectFastRunStamps(pkg *Package, imports map[string]*Package, linkArgs []string) ([]fastRunFileStamp, []fastRunDirStamp, bool) {
+	files := make(map[string]fastRunFileStamp)
+	dirs := make(map[string]fastRunDirStamp)
+
+	addFile := func(path string) bool {
+		if path == "" {
+			return true
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return false
+		}
+		info, err := os.Stat(abs)
+		if err != nil || info.IsDir() {
+			return false
+		}
+		files[abs] = fastRunFileStamp{Path: abs, ModTime: info.ModTime().UnixNano(), Size: info.Size()}
+		return true
+	}
+	addDir := func(path string) bool {
+		if path == "" {
+			return true
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return false
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		dirs[abs] = fastRunDirStamp{Path: abs, ModTime: info.ModTime().UnixNano()}
+		return true
+	}
+
+	// Static archives passed to the final link are part of the executable's
+	// inputs even though they are not Ahoy or header files. A rebuilt raylib
+	// or SDL archive must invalidate the cached binary.
+	for _, arg := range linkArgs {
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if info, err := os.Stat(arg); err == nil && !info.IsDir() {
+			if !addFile(arg) {
+				return nil, nil, false
+			}
+		}
+	}
+
+	includeDirs := make([]string, 0)
+	for _, arg := range linkArgs {
+		if strings.HasPrefix(arg, "-I") && len(arg) > 2 {
+			includeDirs = append(includeDirs, arg[2:])
+		}
+	}
+	visitedHeaders := make(map[string]bool)
+	headerCount := 0
+	var scanHeader func(path string, depth int) bool
+	scanHeader = func(path string, depth int) bool {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return false
+		}
+		if visitedHeaders[abs] {
+			return true
+		}
+		visitedHeaders[abs] = true
+		headerCount++
+		if headerCount > 512 {
+			return false
+		}
+		if !addFile(abs) || !addDir(filepath.Dir(abs)) {
+			return false
+		}
+		// System headers are effectively immutable per machine and can pull
+		// in a large dependency tree; stamp the direct file but do not recurse.
+		if strings.HasPrefix(abs, "/usr/include") || strings.HasPrefix(abs, "/usr/local/include") || strings.HasPrefix(abs, "/usr/lib") {
+			return true
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return false
+		}
+		for _, rawLine := range strings.Split(string(data), "\n") {
+			inc, angle, ok := parseFastRunInclude(rawLine)
+			if !ok {
+				continue
+			}
+			resolved, ok := resolveFastRunInclude(inc, filepath.Dir(abs), includeDirs, angle)
+			if !ok {
+				// A missing quoted include means the C compiler would not
+				// find it either; skip caching this build. Missing angle
+				// includes are usually conditional/system paths.
+				if !angle {
+					return false
+				}
+				continue
+			}
+			if depth < 16 && !scanHeader(resolved, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, p := range collectPackages(pkg, imports) {
+		for i := range p.Files {
+			file := &p.Files[i]
+			if !addFile(file.Path) || !addDir(filepath.Dir(file.Path)) {
+				return nil, nil, false
+			}
+			if file.AST == nil {
+				continue
+			}
+			for _, child := range file.AST.Children {
+				if child.Type != ahoy.NODE_IMPORT_STATEMENT || !strings.HasSuffix(child.Value, ".h") {
+					continue
+				}
+				header, ok := resolveFastRunHeader(file.Path, child.Value)
+				if !ok || !scanHeader(header, 0) {
+					return nil, nil, false
+				}
+			}
+		}
+	}
+
+	fileList := make([]fastRunFileStamp, 0, len(files))
+	for _, stamp := range files {
+		fileList = append(fileList, stamp)
+	}
+	sort.Slice(fileList, func(i, j int) bool { return fileList[i].Path < fileList[j].Path })
+	dirList := make([]fastRunDirStamp, 0, len(dirs))
+	for _, stamp := range dirs {
+		dirList = append(dirList, stamp)
+	}
+	sort.Slice(dirList, func(i, j int) bool { return dirList[i].Path < dirList[j].Path })
+	return fileList, dirList, true
+}
+
+func resolveFastRunHeader(fromFile, importVal string) (string, bool) {
+	candidates := []string{absFromFile(fromFile, importVal)}
+	if !filepath.IsAbs(importVal) && !strings.HasPrefix(importVal, "./") && !strings.HasPrefix(importVal, "../") {
+		candidates = append(candidates,
+			filepath.Join("/usr/include", importVal),
+			filepath.Join("/usr/local/include", importVal),
+			filepath.Join("/usr/include/x86_64-linux-gnu", importVal),
+		)
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			abs, err := filepath.Abs(candidate)
+			if err == nil {
+				return abs, true
+			}
+		}
+	}
+	return "", false
+}
+
+func parseFastRunInclude(line string) (path string, angle bool, ok bool) {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "#") {
+		return "", false, false
+	}
+	rest := strings.TrimSpace(line[1:])
+	if !strings.HasPrefix(rest, "include") {
+		return "", false, false
+	}
+	rest = strings.TrimSpace(rest[len("include"):])
+	if len(rest) < 3 {
+		return "", false, false
+	}
+	switch rest[0] {
+	case '"':
+		if end := strings.IndexByte(rest[1:], '"'); end >= 0 {
+			return rest[1 : 1+end], false, true
+		}
+	case '<':
+		if end := strings.IndexByte(rest[1:], '>'); end >= 0 {
+			return rest[1 : 1+end], true, true
+		}
+	}
+	return "", false, false
+}
+
+func resolveFastRunInclude(name, currentDir string, includeDirs []string, angle bool) (string, bool) {
+	var candidates []string
+	if !angle {
+		candidates = append(candidates, filepath.Join(currentDir, name))
+	}
+	for _, dir := range includeDirs {
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
+	if angle {
+		candidates = append(candidates,
+			filepath.Join("/usr/include", name),
+			filepath.Join("/usr/local/include", name),
+			filepath.Join("/usr/include/x86_64-linux-gnu", name),
+		)
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			abs, err := filepath.Abs(candidate)
+			if err == nil {
+				return abs, true
+			}
+		}
+	}
+	return "", false
+}
+
+func fastRunStampsMatch(files []fastRunFileStamp) bool {
+	for _, stamp := range files {
+		info, err := os.Stat(stamp.Path)
+		if err != nil || info.IsDir() || info.Size() != stamp.Size || info.ModTime().UnixNano() != stamp.ModTime {
+			return false
+		}
+	}
+	return true
+}
+
+func fastRunDirsMatch(dirs []fastRunDirStamp) bool {
+	for _, stamp := range dirs {
+		info, err := os.Stat(stamp.Path)
+		if err != nil || !info.IsDir() || info.ModTime().UnixNano() != stamp.ModTime {
+			return false
+		}
+	}
+	return true
+}
+
+func fastRunOutput(sourceFile, outputName string) (string, string) {
+	baseName := filepath.Base(sourceFile)
+	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
+	if outputName != "" {
+		baseName = filepath.Base(outputName)
+	}
+	outputDir := "output"
+	sourceDir := filepath.Dir(sourceFile)
+	if strings.Contains(sourceDir, "test/input") || strings.Contains(sourceDir, "test\\input") {
+		outputDir = filepath.Join(filepath.Dir(filepath.Dir(sourceDir)), "test", "output")
+	}
+	return outputDir, baseName
+}
+
+func copyFastRunFile(from, to string) error {
+	src, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if dir := filepath.Dir(to); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	dst, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(to, 0755)
+}
+
+// pruneFastRunCache keeps the current manifest/exe plus two previous runs per
+// program, so changing a flag a few times does not grow the cache unbounded.
+func pruneFastRunCache(program, keepPrefix string) {
+	base := codegenCacheDir(program)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	type runEntry struct {
+		name    string
+		modTime int64
+	}
+	var runs []runEntry
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "run-") {
+			continue
+		}
+		name := entry.Name()
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		runs = append(runs, runEntry{name: name, modTime: info.ModTime().UnixNano()})
+	}
+	if len(runs) <= 6 { // current manifest+exe plus two older pairs
+		return
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].modTime > runs[j].modTime })
+	kept := 0
+	for _, run := range runs {
+		if strings.HasPrefix(run.name, keepPrefix) {
+			continue
+		}
+		if kept < 4 {
+			kept++
+			continue
+		}
+		_ = os.Remove(filepath.Join(base, run.name))
+	}
+}

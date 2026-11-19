@@ -84,12 +84,12 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 		}
 	}
 
-	enum := &ASTNode{
+	enum := p.newNode(ASTNode{
 		Type:     NODE_ENUM_DECLARATION,
 		Value:    name.Value,
 		Line:     name.Line,
 		EnumType: enumType,
-	}
+	})
 
 	// Parse enum members based on type
 	for p.current().Type != TOKEN_END && p.current().Type != TOKEN_DEDENT && p.current().Type != TOKEN_EOF {
@@ -108,25 +108,25 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 		// Parse value expression first (if present)
 		// Value can be: number, string, bool, array, dict, color, vector2
 		if p.current().Type == TOKEN_NUMBER {
-			valueNode = &ASTNode{
+			valueNode = p.newNode(ASTNode{
 				Type:  NODE_NUMBER,
 				Value: p.current().Value,
 				Line:  p.current().Line,
-			}
+			})
 			p.advance()
 		} else if p.current().Type == TOKEN_STRING {
-			valueNode = &ASTNode{
+			valueNode = p.newNode(ASTNode{
 				Type:  NODE_STRING,
 				Value: p.current().Value,
 				Line:  p.current().Line,
-			}
+			})
 			p.advance()
 		} else if p.current().Type == TOKEN_TRUE || p.current().Type == TOKEN_FALSE {
-			valueNode = &ASTNode{
+			valueNode = p.newNode(ASTNode{
 				Type:  NODE_BOOLEAN,
 				Value: p.current().Value,
 				Line:  p.current().Line,
-			}
+			})
 			p.advance()
 		} else if p.current().Type == TOKEN_LBRACKET {
 			// Array literal
@@ -159,13 +159,13 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 			}
 		}
 
-		member := &ASTNode{
+		member := p.newNode(ASTNode{
 			Type:      NODE_IDENTIFIER,
 			Value:     memberName,
 			IsMutable: isMutable,
 			Line:      p.current().Line,
 			Children:  []*ASTNode{},
-		}
+		})
 		if valueNode != nil {
 			member.Children = append(member.Children, valueNode)
 		}
@@ -298,13 +298,13 @@ func (p *Parser) parseConstantDeclaration() *ASTNode {
 		}
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_CONSTANT_DECLARATION,
 		Value:    varName,
 		DataType: explicitType,
 		Line:     line,
 		Children: []*ASTNode{value},
-	}
+	})
 }
 
 // Parse function declaration with @ prefix: @ name :: |params( type: body
@@ -352,17 +352,17 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	// recorded while parsing this body must not shadow zero-arg C calls
 	// in functions parsed later.
 	defer p.pushKnownVarFrame()()
-	fn := &ASTNode{
+	fn := p.newNode(ASTNode{
 		Type:   NODE_FUNCTION,
 		Value:  name.Value,
 		Line:   name.Line,
 		Method: method,
-	}
+	})
 
 	p.expect(TOKEN_PIPE)
 
 	// Parameters
-	params := &ASTNode{Type: NODE_BLOCK}
+	params := p.newNode(ASTNode{Type: NODE_BLOCK})
 	hasDefaultParam := false                // Track if we've seen a default parameter
 	localParamNames := make(map[string]int) // Track params in THIS function only (name -> line)
 
@@ -442,14 +442,14 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			}
 		}
 
-		param := &ASTNode{
+		param := p.newNode(ASTNode{
 			Type:         NODE_IDENTIFIER,
 			Value:        paramName.Value,
 			DataType:     paramType,
 			DefaultValue: defaultValue,
 			Line:         paramName.Line,
 			Column:       paramName.Column,
-		}
+		})
 		params.Children = append(params.Children, param)
 
 		// In lint mode, check for duplicate parameter names within THIS function
@@ -749,7 +749,7 @@ func (p *Parser) checkEarlyFunctionClose(funcName string, startLine, closeLine i
 	}
 	switch next.Type {
 	case TOKEN_AT, TOKEN_STRUCT, TOKEN_ENUM, TOKEN_ALIAS, TOKEN_DISTINCT,
-		TOKEN_UNION, TOKEN_IMPORT, TOKEN_PROGRAM, TOKEN_END:
+		TOKEN_IMPORT, TOKEN_PROGRAM, TOKEN_END:
 		return
 	}
 	indent := p.sourceLineIndent(next.Line)
@@ -814,7 +814,7 @@ func (p *Parser) parseTupleMemberType() string {
 
 func (p *Parser) parseTupleAssignment() *ASTNode {
 	// Parse left side (identifiers with optional type annotations)
-	leftSide := &ASTNode{Type: NODE_BLOCK}
+	leftSide := p.newNode(ASTNode{Type: NODE_BLOCK})
 	line := p.current().Line
 
 	for {
@@ -822,11 +822,11 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 		name := p.expect(TOKEN_IDENTIFIER)
 
 		// Create identifier node
-		idNode := &ASTNode{
+		idNode := p.newNode(ASTNode{
 			Type:  NODE_IDENTIFIER,
 			Value: name.Value,
 			Line:  name.Line,
-		}
+		})
 
 		// Check for optional type annotation (identifier:type, ...)
 		// Only consume colon if followed by a type keyword AND a comma
@@ -1078,7 +1078,7 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 
 	// Parse right side (expressions)
 	// Use parsePrimaryExpression to avoid triggering assignment checks in parseExpression
-	rightSide := &ASTNode{Type: NODE_BLOCK}
+	rightSide := p.newNode(ASTNode{Type: NODE_BLOCK})
 
 	for {
 		oldPos := p.pos
@@ -1121,11 +1121,11 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 		p.validateTupleAssignment(leftSide, rightSide, line)
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_TUPLE_ASSIGNMENT,
 		Line:     line,
 		Children: []*ASTNode{leftSide, rightSide},
-	}
+	})
 }
 
 // Parse alias declaration: alias name: type
@@ -1186,12 +1186,12 @@ func (p *Parser) parseAliasDeclaration() *ASTNode {
 	}
 	p.typeAliases[name.Value] = aliasedType
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_ALIAS_DECLARATION,
 		Value:    name.Value,
 		DataType: aliasedType,
 		Line:     startLine,
-	}
+	})
 }
 
 // Parse distinct declaration: distinct Name: basetype $
@@ -1228,72 +1228,12 @@ func (p *Parser) parseDistinctDeclaration() *ASTNode {
 	}
 	p.distinctTypes[name.Value] = baseType
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:     NODE_DISTINCT_DECLARATION,
 		Value:    name.Value,
 		DataType: baseType,
 		Line:     startLine,
-	}
-}
-
-// Parse union declaration: union name: type1, type2, ... $
-func (p *Parser) parseUnionDeclaration() *ASTNode {
-	startLine := p.current().Line
-	p.expect(TOKEN_UNION)
-
-	name := p.expect(TOKEN_IDENTIFIER)
-	p.expect(TOKEN_ASSIGN) // :
-
-	// Parse the types in the union
-	types := []string{}
-	for {
-		if p.current().Type == TOKEN_INT_TYPE || p.current().Type == TOKEN_FLOAT_TYPE ||
-			p.current().Type == TOKEN_STRING_TYPE || p.current().Type == TOKEN_BOOL_TYPE ||
-			p.current().Type == TOKEN_CHAR_TYPE || p.current().Type == TOKEN_DICT_TYPE ||
-			p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_IDENTIFIER {
-			types = append(types, p.current().Value)
-			p.advance()
-
-			if p.current().Type == TOKEN_COMMA {
-				p.advance()
-			} else {
-				break
-			}
-		} else {
-			break
-		}
-	}
-
-	if len(types) < 2 {
-		errMsg := fmt.Sprintf("Union type '%s' must have at least 2 types at line %d", name.Value, startLine)
-		if p.LintMode {
-			p.recordError(errMsg)
-		} else {
-			panic(errMsg)
-		}
-	}
-
-	// Register the union in the type system
-	if p.unionTypes == nil {
-		p.unionTypes = make(map[string][]string)
-	}
-	p.unionTypes[name.Value] = types
-
-	unionNode := &ASTNode{
-		Type:  NODE_UNION_DECLARATION,
-		Value: name.Value,
-		Line:  startLine,
-	}
-
-	// Add type nodes as children
-	for _, typeName := range types {
-		unionNode.Children = append(unionNode.Children, &ASTNode{
-			Type:  NODE_TYPE,
-			Value: typeName,
-		})
-	}
-
-	return unionNode
+	})
 }
 
 // Parse struct declaration
@@ -1317,12 +1257,12 @@ func (p *Parser) parseJsonStructDeclaration() *ASTNode {
 		}
 		p.expect(TOKEN_ASSIGN)
 
-		struc := &ASTNode{
+		struc := p.newNode(ASTNode{
 			Type:     NODE_STRUCT_DECLARATION,
 			Value:    name.Value,
 			Line:     name.Line,
 			DataType: "json", // Mark this as a JSON struct
-		}
+		})
 
 		// Parse struct fields (same as regular struct)
 		p.skipNewlines()
@@ -1345,12 +1285,12 @@ func (p *Parser) parseJsonStructDeclaration() *ASTNode {
 			fieldType := p.current().Value
 			p.advance()
 
-			field := &ASTNode{
+			field := p.newNode(ASTNode{
 				Type:     NODE_IDENTIFIER,
 				Value:    fieldName.Value,
 				DataType: fieldType,
 				Line:     fieldName.Line,
-			}
+			})
 			struc.Children = append(struc.Children, field)
 
 			// Skip optional delimiters
@@ -1388,7 +1328,7 @@ func isReservedFieldKeyword(tt TokenType) bool {
 		TOKEN_WHEN, TOKEN_AHOY, TOKEN_PRINT, TOKEN_LOG, TOKEN_PANIC,
 		TOKEN_IS, TOKEN_NOT, TOKEN_OR, TOKEN_AND, TOKEN_THEN, TOKEN_ON,
 		TOKEN_TRUE, TOKEN_FALSE, TOKEN_NULL, TOKEN_ENUM, TOKEN_STRUCT, TOKEN_TYPE,
-		TOKEN_ALIAS, TOKEN_DISTINCT, TOKEN_UNION, TOKEN_DO, TOKEN_HALT,
+		TOKEN_ALIAS, TOKEN_DISTINCT, TOKEN_DO, TOKEN_HALT,
 		TOKEN_NEXT, TOKEN_GOTO, TOKEN_ASSERT, TOKEN_DEFER, TOKEN_INFER,
 		TOKEN_VOID, TOKEN_ANY_TYPE,
 		TOKEN_BAND, TOKEN_BOR, TOKEN_BXOR, TOKEN_BNOT, TOKEN_SHL, TOKEN_SHR:
@@ -1432,13 +1372,13 @@ func (p *Parser) parseReservedStructField() *ASTNode {
 		p.advance()
 	}
 
-	return &ASTNode{
+	return p.newNode(ASTNode{
 		Type:         NODE_IDENTIFIER,
 		Value:        fieldName,
 		DataType:     fieldType,
 		Line:         fieldLine,
 		DefaultValue: defaultValue,
-	}
+	})
 }
 
 // parsePointerSuffix consumes a `*` suffix on a struct field type and returns
@@ -1559,7 +1499,7 @@ func (p *Parser) parseStructFieldDefaultValue(fieldType string) *ASTNode {
 		p.advance() // &
 		fnName := p.current().Value
 		p.advance() // name
-		return &ASTNode{
+		return p.newNode(ASTNode{
 			Type:  NODE_UNARY_OP,
 			Value: "&",
 			Line:  ampLine,
@@ -1568,19 +1508,19 @@ func (p *Parser) parseStructFieldDefaultValue(fieldType string) *ASTNode {
 				Value: fnName,
 				Line:  ampLine,
 			}},
-		}
+		})
 	case p.current().Type == TOKEN_NUMBER:
-		n := &ASTNode{Type: NODE_NUMBER, Value: p.current().Value, Line: p.current().Line}
+		n := p.newNode(ASTNode{Type: NODE_NUMBER, Value: p.current().Value, Line: p.current().Line})
 		p.advance()
 		return n
 	case p.current().Type == TOKEN_TRUE || p.current().Type == TOKEN_FALSE:
-		n := &ASTNode{Type: NODE_BOOLEAN, Value: p.current().Value, Line: p.current().Line}
+		n := p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: p.current().Value, Line: p.current().Line})
 		p.advance()
 		return n
 	case p.current().Type == TOKEN_MINUS && p.peek(1).Type == TOKEN_NUMBER:
 		line := p.current().Line
 		p.advance() // consume minus
-		n := &ASTNode{Type: NODE_NUMBER, Value: "-" + p.current().Value, Line: line}
+		n := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "-" + p.current().Value, Line: line})
 		p.advance()
 		return n
 	case p.current().Type == TOKEN_IDENTIFIER && p.peek(1).Type == TOKEN_LBRACE:
@@ -1598,7 +1538,7 @@ func (p *Parser) parseStructFieldDefaultValue(fieldType string) *ASTNode {
 	case p.current().Type == TOKEN_LANGLE:
 		return p.parseDictLiteral()
 	case p.current().Type == TOKEN_STRING:
-		n := &ASTNode{Type: NODE_STRING, Value: p.current().Value, Line: p.current().Line}
+		n := p.newNode(ASTNode{Type: NODE_STRING, Value: p.current().Value, Line: p.current().Line})
 		p.advance()
 		return n
 	case p.current().Type == TOKEN_LBRACKET:
@@ -1655,11 +1595,11 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 		}
 	}
 
-	struc := &ASTNode{
+	struc := p.newNode(ASTNode{
 		Type:  NODE_STRUCT_DECLARATION,
 		Value: name.Value,
 		Line:  name.Line,
-	}
+	})
 
 	// Parse struct fields
 	// A comment line is emitted as a NEWLINE token, and the loop condition below
@@ -1703,11 +1643,11 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 			p.expect(TOKEN_ASSIGN)
 
 			// Create nested type node
-			nestedType := &ASTNode{
+			nestedType := p.newNode(ASTNode{
 				Type:  NODE_TYPE,
 				Value: typeName.Value,
 				Line:  typeName.Line,
-			}
+			})
 
 			p.skipNewlines()
 			if p.current().Type == TOKEN_INDENT {
@@ -1816,27 +1756,27 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 
 								// Parse default value
 								if p.current().Type == TOKEN_NUMBER {
-									defaultValue = &ASTNode{
+									defaultValue = p.newNode(ASTNode{
 										Type:  NODE_NUMBER,
 										Value: p.current().Value,
 										Line:  p.current().Line,
-									}
+									})
 									p.advance()
 								} else if p.current().Type == TOKEN_TRUE || p.current().Type == TOKEN_FALSE {
-									defaultValue = &ASTNode{
+									defaultValue = p.newNode(ASTNode{
 										Type:  NODE_BOOLEAN,
 										Value: p.current().Value,
 										Line:  p.current().Line,
-									}
+									})
 									p.advance()
 								} else if p.current().Type == TOKEN_MINUS && p.peek(1).Type == TOKEN_NUMBER {
 									line := p.current().Line
 									p.advance() // consume minus
-									defaultValue = &ASTNode{
+									defaultValue = p.newNode(ASTNode{
 										Type:  NODE_NUMBER,
 										Value: "-" + p.current().Value,
 										Line:  line,
-									}
+									})
 									p.advance()
 								} else if p.current().Type == TOKEN_IDENTIFIER && p.peek(1).Type == TOKEN_LBRACE {
 									typeName := p.current().Value
@@ -1851,11 +1791,11 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 								} else if p.current().Type == TOKEN_LANGLE {
 									defaultValue = p.parseDictLiteral()
 								} else if p.current().Type == TOKEN_STRING {
-									defaultValue = &ASTNode{
+									defaultValue = p.newNode(ASTNode{
 										Type:  NODE_STRING,
 										Value: p.current().Value,
 										Line:  p.current().Line,
-									}
+									})
 									p.advance()
 								} else if p.current().Type == TOKEN_LBRACKET {
 									defaultValue = p.parseArrayLiteralBracket()
@@ -1866,13 +1806,13 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 							fieldType = "int"
 						}
 
-						field := &ASTNode{
+						field := p.newNode(ASTNode{
 							Type:         NODE_IDENTIFIER,
 							Value:        fieldName.Value,
 							DataType:     fieldType,
 							Line:         fieldName.Line,
 							DefaultValue: defaultValue,
-						}
+						})
 						nestedType.Children = append(nestedType.Children, field)
 
 						// Skip optional delimiters (comma, semicolon, or newline)
@@ -1983,7 +1923,7 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 						p.advance() // &
 						fnName := p.current().Value
 						p.advance() // name
-						defaultValue = &ASTNode{
+						defaultValue = p.newNode(ASTNode{
 							Type:  NODE_UNARY_OP,
 							Value: "&",
 							Line:  ampLine,
@@ -1992,29 +1932,29 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 								Value: fnName,
 								Line:  ampLine,
 							}},
-						}
+						})
 					} else if p.current().Type == TOKEN_NUMBER {
-						defaultValue = &ASTNode{
+						defaultValue = p.newNode(ASTNode{
 							Type:  NODE_NUMBER,
 							Value: p.current().Value,
 							Line:  p.current().Line,
-						}
+						})
 						p.advance()
 					} else if p.current().Type == TOKEN_TRUE || p.current().Type == TOKEN_FALSE {
-						defaultValue = &ASTNode{
+						defaultValue = p.newNode(ASTNode{
 							Type:  NODE_BOOLEAN,
 							Value: p.current().Value,
 							Line:  p.current().Line,
-						}
+						})
 						p.advance()
 					} else if p.current().Type == TOKEN_MINUS && p.peek(1).Type == TOKEN_NUMBER {
 						line := p.current().Line
 						p.advance() // consume minus
-						defaultValue = &ASTNode{
+						defaultValue = p.newNode(ASTNode{
 							Type:  NODE_NUMBER,
 							Value: "-" + p.current().Value,
 							Line:  line,
-						}
+						})
 						p.advance()
 					} else if p.current().Type == TOKEN_IDENTIFIER && p.peek(1).Type == TOKEN_LBRACE {
 						typeName := p.current().Value
@@ -2029,11 +1969,11 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 					} else if p.current().Type == TOKEN_LANGLE {
 						defaultValue = p.parseDictLiteral()
 					} else if p.current().Type == TOKEN_STRING {
-						defaultValue = &ASTNode{
+						defaultValue = p.newNode(ASTNode{
 							Type:  NODE_STRING,
 							Value: p.current().Value,
 							Line:  p.current().Line,
-						}
+						})
 						p.advance()
 					} else if p.current().Type == TOKEN_LBRACKET {
 						defaultValue = p.parseArrayLiteralBracket()
@@ -2047,7 +1987,7 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 			// Check if field name is SCREAMING_SNAKE_CASE (const property)
 			isConst := isScreamingSnakeCase(fieldName.Value)
 
-			field := &ASTNode{
+			field := p.newNode(ASTNode{
 				Type:         NODE_IDENTIFIER,
 				Value:        fieldName.Value,
 				DataType:     fieldType,
@@ -2055,7 +1995,7 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 				DefaultValue: defaultValue,
 				IsStatic:     isStatic,
 				IsConst:      isConst,
-			}
+			})
 			struc.Children = append(struc.Children, field)
 		}
 

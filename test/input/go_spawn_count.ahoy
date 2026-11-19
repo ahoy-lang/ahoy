@@ -1,0 +1,32 @@
+program go_spawn_count
+
+? Introspection: ahoy_task_count() reports the outstanding tasks of the
+? current implicit group. The task cannot finish before the first read, and
+? ahoy_wait(ms) is a bounded join (it succeeds well before the deadline here).
+
+@ slow_square |n:int| int:
+	start: clock_ms()
+	deadline: start + 300.0
+	loop while clock_ms() < deadline do
+	$
+	return n * n
+$
+
+@ main ||:
+	expected: []
+
+	r: ahoy slow_square(9)
+	n: ahoy_task_count()
+	print(n)
+	expected.push("1")
+
+	ahoy_wait(5000)
+	m: ahoy_task_count()
+	print(m)
+	expected.push("0")
+
+	print(r)
+	expected.push("81")
+
+	print(expected)
+$

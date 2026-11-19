@@ -1,0 +1,27 @@
+program own_borrow
+
+? Phase 3: args borrow by default. Storing a borrowed param without .dupe()
+? is an error; `own` takes ownership. Borrowed scalars need no dupe.
+
+struct Box:
+	name: string
+$
+
+@ make_box |name:string| Box:
+	return Box{name: name.dupe()}
+$
+
+@ sum_vals |a:int, b:int| int:
+	return a + b
+$
+
+@ main ||:
+	expected: []
+	b: make_box("tool")
+	print(b.name)
+	expected.push("tool")
+	s: sum_vals(2, 3)
+	print(s)
+	expected.push("5")
+	print(expected)
+$

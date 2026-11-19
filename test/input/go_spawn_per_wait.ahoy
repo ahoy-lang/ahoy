@@ -1,0 +1,38 @@
+program go_spawn_per_wait
+
+? Parent result reads wait only for the tasks touching that value.
+? fast() finishes in ~1s, slow() in ~2s. Reading r must not wait for slow;
+? reading out afterwards must.
+
+@ slow |out:array[int]| void:
+	sleep(2)
+	out[0] = 1
+$
+
+@ fast || int:
+	sleep(1)
+	return 7
+$
+
+@ main ||:
+	expected: []
+
+	out: array[int] = []
+	out.push(0)
+
+	ahoy slow(out)
+	r: ahoy fast()
+	t0: clock_ms()
+	print(r)
+	t1: clock_ms()
+
+	ok: t1 - t0 < 1600
+	print(ok)
+	expected.push("7")
+	expected.push("1")
+
+	s: out[0]
+	print(s)
+	expected.push("1")
+	print(expected)
+$

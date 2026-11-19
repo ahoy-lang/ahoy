@@ -1,0 +1,48 @@
+program go_spawn_many
+
+? Eight independent tasks, eight owned output arrays. This stresses the
+? queue, ownership claims and the join path without any shared writes.
+
+@ fill |a:array[int], base:int| void:
+	loop i:0 to 16 do
+		a[i] = base + i
+	$
+$
+
+@ main ||:
+	expected: []
+
+	a0: array[int] = []
+	a1: array[int] = []
+	a2: array[int] = []
+	a3: array[int] = []
+	a4: array[int] = []
+	a5: array[int] = []
+	a6: array[int] = []
+	a7: array[int] = []
+	loop i:0 to 16 do
+		a0.push(0)
+		a1.push(0)
+		a2.push(0)
+		a3.push(0)
+		a4.push(0)
+		a5.push(0)
+		a6.push(0)
+		a7.push(0)
+	$
+
+	ahoy fill(a0, 0)
+	ahoy fill(a1, 100)
+	ahoy fill(a2, 200)
+	ahoy fill(a3, 300)
+	ahoy fill(a4, 400)
+	ahoy fill(a5, 500)
+	ahoy fill(a6, 600)
+	ahoy fill(a7, 700)
+	ahoy_wait()
+
+	total: a0.total() + a1.total() + a2.total() + a3.total() + a4.total() + a5.total() + a6.total() + a7.total()
+	print(total)
+	expected.push("45760")
+	print(expected)
+$

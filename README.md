@@ -8,7 +8,7 @@ A language designed for games.
 
 | Language | Memory | Safety | Debug compile | C interop | Performance | Types | Tooling | Ecosystem | Paradigm | Concurrency | Metaprogramming | Cross-platform | Stability | Misc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. No generics or sum types yet | 🟡 **3/5**<br>One LSP, Zed + tree-sitter works. No debugger or profiler, young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟡 **2.5/5**<br>`jobs(n)` pool only. Workers run parallel, but no channels/async/atomics. GL on main thread like most engines. Good for loading, not general | 🟡 **2/5**<br>`when -D` branches only. No macros, no comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
+| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, no generics | 🟡 **3/5**<br>One LSP, Zed + tree-sitter works. No debugger or profiler, young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks, `-race`. No channels yet. GL on main thread like most engines | 🟡 **2/5**<br>`when` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
 | C | 🟡 **3/5**<br>`malloc`/`free` by hand. Full control, your leaks | 🔴 **1/5** 💀<br>No checks. UAF and overflows are on you | 🟢 **5/5** 🚀🚀<br>`tcc` is instant. The baseline | 🟢 **5/5**<br>It is C | 🟢 **5/5** 🚀<br>No overhead. No guardrails either | 🟡 **3/5**<br>Static, weak. Lots of `void*` casts | 🟢 **4/5**<br>`gdb`, `valgrind`, `perf`. Old but complete | 🟢 **5/5**<br>`SDL3`/`raylib` are written in C | ⚪ Procedural<br>Functions + structs | 🟡 **2/5**<br>`pthreads` by hand. Works, all DIY | 🟡 **2.5/5**<br>`#define` / `#ifdef`. Crude, gets the job done | 🟢 **5/5**<br>PS5, Switch, Xbox, WASM. Everywhere | 🟢 **5/5**<br>Stable for decades | ⚪ Headers, `segfault`, no bounds checks |
 | C++ | 🟡 **3/5**<br>Manual + RAII/smart pointers. Better than C | 🔴 **2/5**<br>RAII helps, UB still bites | 🔴 **1.5/5** 🐢💀<br>Headers + templates. Slow iteration | 🟢 **4/5**<br>`extern "C"`. Fine apart from name mangling | 🟢 **5/5** 🚀<br>Zero-cost if it compiles | 🟢 **4/5**<br>Strong. Template errors are rough | 🟢 **4.5/5**<br>CLion, clangd, sanitizers | 🟢 **5/5**<br>Unreal, AAA, all the middleware | ⚪ Multi, OO-heavy<br>Classes, RAII, templates | 🟢 **4/5**<br>`std::thread`, `async`, atomics. Powerful, easy to misuse | 🟢 **4/5**<br>Templates + `constexpr`. Strong, painful errors | 🟢 **5/5**<br>Same reach as C plus console SDKs | 🟢 **5/5**<br>Stable, backwards compatible | ⚪ Header hell, `std::` soup |
 | Rust | 🟢 **4/5**<br>Borrow checker. Safe but you fight it | 🟢 **5/5**<br>No UAF in safe code | 🔴 **1/5** 🐢💀<br>Borrow check + LLVM. Slowest here | 🟡 **2.5/5**<br>`bindgen` + `unsafe`. Works, friction | 🟢 **5/5** 🚀<br>C-like once optimized | 🟢 **5/5 safety, 3.5 productivity**<br>Strict. Slow to write | 🟢 **5/5**<br>`cargo`, `rust-analyzer`, `clippy` | 🟡 **3.5/5**<br>`bevy`, `wgpu`. No AAA yet | ⚪ Multi, ownership<br>Traits, ADTs | 🟢 **5/5**<br>`Send`/`Sync`, `rayon`, `tokio`. Best safety story | 🟢 **4.5/5**<br>Declarative + proc macros, `const fn` | 🟢 **4/5**<br>WASM good. Consoles DIY | 🟢 **5/5**<br>Stable since 1.0, editions | ⚪ Borrow checker fights, `unwrap` spam |
@@ -77,9 +77,11 @@ A language designed for games.
 - **Objects/Structs**: C-style with `{}` syntax
 - **Dictionaries**: Hash maps with `<>` literals, `[]` access
 - **F-Strings**: String interpolation with `f"...{var}..."`
+- **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `when` accepts constant expressions
+- **Sum types**: `sum Name:` declares tagged variants with generated constructors and exhaustive `switch` checking (Rust/Swift-style enums with associated data)
 - **LSP Support**: Real-time linting and validation
 - **Single-Line Statements**: Use `;` to combine statements
-- **`ahoy` Keyword**: Shorthand for print statements
+- **`ahoy` Keyword**: Print shorthand (`ahoy("hi")`) and task spawn (`ahoy fn(args)`) with implicit wait groups
 - ** $ to close block scopes
 
 
@@ -460,6 +462,242 @@ $
 
 `-D` accepts several names (repeat the flag or comma-separate them).
 
+### Tasks (`ahoy`) and implicit wait groups
+
+Put `ahoy` in front of a function call to run it on a worker thread:
+
+```ahoy
+@ fill |out:array[int], base:int| void:
+    loop i:0 to 1000 do
+        out[i] = base + i
+    $
+$
+
+@ main ||:
+    a: array[int] = []
+    b: array[int] = []
+    loop i:0 to 1000 do
+        a.push(0)
+        b.push(0)
+    $
+
+    ahoy fill(a, 0)
+    ahoy fill(b, 1000)
+    ? both run now, in parallel
+
+    sa: a.total()              ? auto-join before the first read
+    sb: b.total()
+    print(sa + sb)
+$
+```
+
+Every function that contains an `ahoy` call gets an **implicit wait
+group**. The compiler joins it at every `return` and at the end of the
+function, so a task can never outlive the frame that spawned it. You can
+join early with `ahoy_wait()`; without it, the function-end join is used.
+A spawn inside a nested block or loop body also joins at the end of that
+block, before its locals are freed (this is what makes loop-local output
+arrays safe).
+
+`ahoy("text")`, `ahoy ("text")` and `ahoy (variable)` still print.
+`ahoy name(...)` and `ahoy(name(...))` spawn.
+
+#### Why this is race-free without mutexes
+
+The compiler proves or rejects shared-memory access, and orders the
+conflicts that remain with an internal readers/writer graph. You never write
+a channel, a select, or a lock:
+
+- a spawned task may **read** globals (Ahoy has no mutable module globals,
+  but static struct fields are tracked), never write them;
+- shared arguments are tracked as owned objects. If several spawns touch the
+  same object, the runtime orders them: a reader waits for the preceding
+  writer, and a writer waits for the preceding writer plus any readers since
+  it. Readers with no writer between them still run in parallel;
+- if the **parent** touches an owned object, the compiler waits before that
+  statement only for the tasks that touch that object; unrelated tasks keep
+  running. `ahoy_wait()` remains available for an explicit full join, but
+  ordinary result reads do not need it;
+- a spawn inside a loop may mutate an outer accumulator; the loop-body join
+  completes each iteration before the next starts;
+- a task cannot spawn a method call, a function value, a builtin/C function,
+  or `main`;
+- function-local `static` variables are shared storage and follow the global
+  rules;
+- a spawning function must receive distinct mutable arguments: `work(x, x)`
+  is rejected because its two parameter names would alias one array.
+
+The result is ordinary fork/join parallelism with no user-level locks, no
+runtime ownership checks, and no GIL/GC. Values are copied into the task
+environment when they are scalars or strings; arrays/dicts/pointers are
+shared and ordered by the hand-off graph.
+
+This is what "internal channels" means in practice:
+
+```ahoy
+@ produce |a:array[int]| void:
+    sleep(1)
+    a[0] = 42
+$
+
+@ consume |a:array[int], out:array[int]| void:
+    out[0] = a[0] + 1
+$
+
+@ main ||:
+    a: array[int] = []
+    out: array[int] = []
+    a.push(0)
+    out.push(0)
+
+    ahoy produce(a)
+    ahoy consume(a, out)   ? queued behind produce, no channel syntax
+    print(out[0])          ? auto-join before the read; prints 43
+$
+```
+
+Likewise, two writers are serialized in spawn order and a chain of tasks
+works without any explicit synchronization:
+
+```ahoy
+ahoy first(a)        ? writes a
+ahoy second(a)       ? runs after first
+ahoy third(a, out)   ? runs after second, then auto-join on print
+print(out[0])
+```
+
+#### Task results
+
+`r: ahoy f(args)` stores f's single return value in `r`. The task still
+runs on a worker; the first parent read waits only for the tasks touching
+that result, not for unrelated work:
+
+```ahoy
+@ square |n:int| int:
+    return n * n
+$
+
+@ add_one |v:int, out:array[int]| void:
+    out[0] = v + 1
+$
+
+@ main ||:
+    out: array[int] = []
+    out.push(0)
+
+    r: ahoy square(7)    ? result is a future
+    ahoy add_one(r, out) ? the consumer waits for square, then reads r
+    print(out[0])        ? 50; no ahoy_wait needed
+$
+```
+
+Results can be scalars, strings, arrays, dicts or structs. Owned
+strings/arrays/dicts are freed at scope exit like ordinary locals. Only a
+single return value is supported for a result spawn; `void` and
+multi-return tasks should use an owned output buffer.
+
+Independent objects still run in parallel. For data-parallel loops over
+one array, use `parloop` (each chunk owns a disjoint range). For independent
+jobs with staged results, use `jobs(n)` / `pool.submit`.
+
+#### Failure, bounded waits and introspection
+
+A fatal error inside a task (a `panic`, an out-of-bounds index, a buffer
+overflow) aborts the process, as it does outside a task, but the report names
+the task and both sites:
+
+```text
+PANIC: task exploded
+
+FATAL: task 'boom' failed
+  spawned at main.ahoy:12
+  failed at  main.ahoy:7
+  group aborted; 1 other task(s) cancelled
+    running 'spin' (spawned at main.ahoy:16)
+```
+
+The group is marked failed and cancelled before the abort, so no queued task
+starts and no result is read after a failed producer. There is no
+user-level `try`/`catch`; failure is meant to be loud and precise, and the
+static checker is what makes ordinary code failure-free.
+
+`ahoy_wait(ms)` is a bounded join:
+
+```ahoy
+r: ahoy decode(big)
+ahoy_wait(50)          ? abort with the outstanding tasks if 50 ms is not enough
+print(r)
+```
+
+On expiry it cancels the group and reports which tasks were still running and
+where they were spawned. It deliberately returns nothing: after a timeout the
+group's writes are still in flight, so continuing and reading its outputs
+would race. A bounded join never runs queued tasks itself (that could exceed
+the deadline); a plain `ahoy_wait()` and the implicit joins still help the run
+queue, which is what keeps nested spawns deadlock-free.
+
+Two builtins expose the current group while it is live:
+
+```ahoy
+n: ahoy_task_count()   ? tasks still outstanding in this function's group
+t: ahoy_tasks()        ? "group: 2 outstanding, failed=0 cancelled=0" + one line per task
+```
+
+`ahoy_tasks()` is a debugging aid (the Erlang `process_info` analogue): each
+line carries the task's state, function name and spawn site.
+
+#### Supervised retry for `parloop`
+
+`parloop` chunks can report a retryable failure by returning `bool`
+(`false`) or `int` (`0`). `parloop_retry` re-runs the chunks that failed, up to
+the attempt count, and returns whether every chunk eventually succeeded:
+
+```ahoy
+@ chunk |start:int, end:int| bool:
+    ok: fetch_range(start, end)
+    return ok
+
+@ main ||:
+    p: jobs(4)
+    done: p.parloop_retry(0, 1000, &chunk, 3)
+    print(done)
+$
+```
+
+A chunk that still fails after the last attempt is listed on stderr with its
+range. A retried chunk must write its outputs only on success: the next
+attempt sees the previous attempt's partial writes through the context
+argument. This is the useful subset of an Erlang supervisor (retry, then
+report) rather than restart trees, which do not fit the structured model.
+
+FFI calls, `unsafe` blocks and raw C pointers are outside the static model:
+the checker cannot see through them. Use `-race` when a task crosses that
+boundary.
+
+#### Race detector
+
+`-race` builds the generated C with ThreadSanitizer (gcc/clang):
+
+```bash
+./ahoy-bin -race -f game.ahoy -r
+```
+
+This catches races that escape the static model (FFI, `unsafe`, C
+callbacks). On Linux the compiler runs the binary under `setarch -R`
+automatically because TSan needs reduced ASLR entropy. `-race` is a debug
+tool: it forces gcc/clang and is much slower than a normal build.
+
+Programs that use `ahoy` are compiled with gcc/clang/MSVC even in debug
+mode; TCC has no thread-local storage, so per-worker arenas would alias the
+main thread's arena.
+
+The sea backend (`-sea`) has no ELF TLS yet, so the generated header uses
+pthread-key-backed slots for the arena pointers when `__SEA__` is defined.
+That keeps per-worker arenas isolated on the sea single-pass backend; the
+concurrency fixtures (hand-off, auto-join, task results, per-value waits and
+string/arena cases) run under sea, and independent CPU tasks still scale
+across cores.
+
 ### Jobs (worker pool)
 
 `jobs(n)` starts a pool of `n` worker threads. `pool.submit(fn, arg)` queues a
@@ -832,8 +1070,34 @@ $
 ```
 
 A switch can also produce a value (`out: string = switch x: ...`) or be
-returned directly (`return switch x: ...`). See
-[docs/SWITCH_STATEMENT.md](docs/SWITCH_STATEMENT.md) for the full reference.
+returned directly (`return switch x: ...`). A switch over an enum must handle
+every member unless it has a `_:` case — `_:` is both the catch-all and the
+opt-out, Odin style. Missing members produce a warning that names them.
+See [docs/SWITCH_STATEMENT.md](docs/SWITCH_STATEMENT.md) for the full reference.
+
+### Compile-time reflection and sum types
+
+`when` accepts constant expressions, not just `-D` flags, and a set of
+reflection builtins (`field_count`, `member_name`, `type_name`, ...) fold to
+literals at compile time. `sum Name:` declares a sum type (a tagged union / ADT) whose tag is a
+real enum, so `switch` exhaustiveness applies to it:
+
+```ahoy
+sum Message:
+    TEXT|text: string|
+    DATA|data: array[int], count: int|
+    QUIT
+$
+
+m: Message = Message.TEXT("hello")
+n: variant_count(Message)   ? 3
+```
+
+Payloads are declared with definition syntax (`TEXT|text: string|`) and
+constructed with call syntax (`Message.TEXT("hello")`). Arrays of sums support
+`push`, indexing and `pop` into a sum.
+
+See [docs/COMPILETIME.md](docs/COMPILETIME.md) for the full reference.
 
 ### Type System
 
@@ -936,6 +1200,12 @@ The compiler automatically:
 |----------|-------------|---------|
 | `print(...)` | Print to stdout | `print("Hello")` |
 | `ahoy(...)` | Alias for print | `ahoy("World")` |
+| `ahoy f(...)` | Spawn a task with an implicit wait group | `ahoy load(a)` |
+| `r: ahoy f(...)` | Spawn and store f's single return value | `n: ahoy square(7)` |
+| `ahoy_wait()` | Join this function's spawned tasks early | `ahoy_wait()` |
+| `ahoy_wait(ms)` | Bounded join; aborts listing tasks still running | `ahoy_wait(250)` |
+| `ahoy_task_count()` | Outstanding tasks in the current group | `n: ahoy_task_count()` |
+| `ahoy_tasks()` | Snapshot of the current group (debugging) | `t: ahoy_tasks()` |
 | `len(x)` | Get length of array, dict, or string | `len(my_array)` |
 | `length(x)` | Alias for len | `length(my_dict)` |
 | `int(x)` | Convert to integer | `int("42")` |
@@ -979,6 +1249,8 @@ Options:
   -no_semantics    Skip semantic validation (type errors, undeclared names, duplicate definitions)
   -format          Format the source file
   -release         Use optimizing compiler (gcc/clang) for release build
+  -race            Build with ThreadSanitizer (gcc/clang) to report data races
+  -fast            Disable runtime array bounds checks (expert opt-in)
   -show_leaks      Enable memory leak detection with AddressSanitizer
   -quiet           Suppress warnings (errors still fail); Bell runs use this for clean output
   -target <t>      Cross-compile target: linux, windows, web, macos, or all
@@ -1172,6 +1444,36 @@ repeatable:
   fingerprint over file contents, `-D` defines, and C headers).
 - **Deterministic output**: the generated C is byte-identical across runs
   for the same inputs, so rebuilds and diffs are trustworthy.
+
+### Single-core parallelism (loops over buffers)
+
+`buffer[f32]` and `buffer[int]` are contiguous lanes, so counted loops over
+them are the path the C compiler auto-vectorizes. Codegen keeps that path
+open:
+
+- a counted loop whose body touches buffers only as `buf[i]` gets one hoisted
+  range guard instead of a bounds branch per element. A bad range aborts at
+  the loop head with the buffer name and `[lo, hi)` (no partial writes).
+  The body must be straight-line: an access under `if`/`halt` may run for only
+  part of the range, so those loops keep per-element checks;
+- an allocation-free loop body takes no per-iteration arena watermark;
+- crash-location stores are emitted once for the loop, not per statement.
+
+Measured on 32M elements (`out[i] = a[i] * 2.0 + b[i]`, gcc `-O3`,
+`-release`, bounds checks on): **1.07s before, ~0.23s after**, with GCC
+reporting 16-byte vectorized loops.
+
+Limits worth knowing:
+
+- Reductions (`s = s + a[i]`) stay scalar: reordering them needs
+  `-ffast-math` semantics, which the compiler does not enable by default.
+- Release targets baseline x86-64 (SSE2, 4 floats); wider AVX2/AVX-512
+  vectors need a `-march` flag, which is not exposed yet.
+- `-fast` removes bounds checks and crash stores entirely. It is a speed
+  opt-in, not a prerequisite for vectorization.
+- `array[Struct]` is an array of heap pointers, so a struct-of-arrays layout
+  is written explicitly as parallel `buffer` arrays, not with an attribute.
+  Only contiguous buffers vectorize.
 
 ## Testing
 

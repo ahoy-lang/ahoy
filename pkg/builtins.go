@@ -23,6 +23,10 @@ func init() {
 		"assert", "exit", "float", "free", "input", "int", "len", "log",
 		"panic", "print", "rand", "rand_range", "read_json", "sleep", "str",
 		"typeof", "write_json", "f32",
+		// concurrency: joins every task spawned by the current function
+		"ahoy_wait",
+		// concurrency introspection: outstanding count, group snapshot
+		"ahoy_task_count", "ahoy_tasks",
 		// fixed-width integer casts: i64(x), u32(x), ...
 		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
 		// job system
@@ -69,7 +73,7 @@ func init() {
 	// tolerated as bare calls.
 	for _, name := range []string{
 		// array
-		"length", "push", "pop", "sum", "has", "sort", "sort_strings", "reverse", "shuffle",
+		"length", "push", "pop", "total", "has", "sort", "sort_strings", "reverse", "shuffle",
 		"pick", "fill", "remove", "dup", "dupe", "clear", "size",
 		"slice", "index_of", "reduce", "insert", "join", "append", "erase",
 		// dict
@@ -88,14 +92,14 @@ func init() {
 
 	// Handled directly by the code generator rather than by stdlib.go.
 	for _, name := range []string{
-		"ahoy",    // alias for print
-		"sprintf", // C (dynamic sizing; see format)
-		"format",  // safe dynamic formatter (snprintf probe + malloc)
+		"ahoy",      // alias for print
+		"sprintf",   // C (dynamic sizing; see format)
+		"format",    // safe dynamic formatter (snprintf probe + malloc)
 		"from_code", // UTF-8 encode of a codepoint (Tier-3 Feature 2)
-		"malloc",  // C
-		"char",    // cast
-		"string",  // cast
-		"map",     // collection pipeline
+		"malloc",    // C
+		"char",      // cast
+		"string",    // cast
+		"map",       // collection pipeline
 		"filter",
 		// no "each": a lambda body is a pure expression (calls do not
 		// parse there), so each could only silently do nothing. A missing
@@ -110,9 +114,25 @@ func init() {
 		"insert",
 		"erase",
 		"join",
-		"type",        // value.type property
-		"dump_struct", // debug helper
+		"type",                  // value.type property
+		"dump_struct",           // debug helper
 		"ahoy_scene_arena_swap", // runtime: double-buffer scene arena swap
+	} {
+		builtinCallNames[name] = true
+		builtinMethodNames[name] = true
+	}
+
+	// Compile-time reflection. These fold to literals in the generated C and
+	// are usable in `when` conditions and ordinary expressions.
+	for _, name := range []string{
+		"type_name",     // type_name(x) -> string literal
+		"field_count",   // field_count(T) -> int literal
+		"field_name",    // field_name(T, i) -> string literal
+		"field_type",    // field_type(T, i) -> string literal
+		"member_count",  // member_count(E) -> int literal
+		"member_name",   // member_name(E, i) -> string literal
+		"variant_count", // variant_count(S) -> int literal (sum types)
+		"variant_name",  // variant_name(S, i) -> string literal
 	} {
 		builtinCallNames[name] = true
 		builtinMethodNames[name] = true
@@ -126,6 +146,20 @@ func init() {
 		builtinCallNames[name] = true
 		builtinMethodNames[name] = true
 	}
+}
+
+// ReflectionReturnType gives the static result type of a compile-time
+// reflection builtin, or "" for other names. Both the checker (declaration
+// inference) and codegen (format selection) use it so a folded literal gets
+// the C type its value actually has.
+func ReflectionReturnType(name string) string {
+	switch name {
+	case "type_name", "field_name", "field_type", "member_name", "variant_name":
+		return "string"
+	case "field_count", "member_count", "variant_count":
+		return "int"
+	}
+	return ""
 }
 
 // IsBuiltinCallName reports whether name is callable as a bare call.

@@ -1,0 +1,41 @@
+program go_spawn_result
+
+? A task result: r is written asynchronously and the later spawn receives
+? it through the internal hand-off (the consumer does not copy r at spawn
+? time). No wait call is needed.
+
+@ spin |ms:int| void:
+	start: clock_ms()
+	deadline: start + float(ms)
+	loop while clock_ms() < deadline do
+	$
+$
+@ square |n:int| int:
+	spin(500)
+	return n * n
+$
+
+@ add_one |v:int, out:array[int]| void:
+	out[0] = v + 1
+$
+
+@ main ||:
+	expected: []
+
+	out: array[int] = []
+	out2: array[int] = []
+	out.push(0)
+	out2.push(0)
+
+	r: ahoy square(7)
+	ahoy add_one(r, out)
+	print(out[0])
+
+	? A computed result expression is joined in the parent before spawn.
+	ahoy add_one(r + 1, out2)
+	print(out2[0])
+
+	expected.push("50")
+	expected.push("51")
+	print(expected)
+$

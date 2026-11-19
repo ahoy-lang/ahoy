@@ -1,0 +1,60 @@
+program sum_types
+
+? Sum types: constructors, payloads, switch exhaustiveness, shared fields,
+? arrays of sums (including pop into a sum), and the pipe definition syntax.
+
+sum Msg:
+	TEXT|text: string|
+	DATA|data: array[int], count: int|
+	QUIT
+$
+
+sum Num:
+	ONE|n: int|
+	TWO|m: int|
+$
+
+sum Pair:
+	A|value: string|
+	B|value: string|
+$
+
+@ describe |m:Msg| string:
+	switch m.kind:
+		on .TEXT: return m.text
+		on .DATA: return "data"
+		on .QUIT: return "quit"
+	$
+	return "?"
+$
+
+@ main ||:
+	expected: array[string] = []
+
+	m: Msg = Msg.TEXT("hello")
+	expected.push(describe(m))
+
+	xs: array[Msg] = []
+	xs.push(Msg.TEXT("alpha"))
+	xs.push(Msg.TEXT("beta"))
+	loop while xs.length > 0 do
+		v: Msg = xs.pop()
+		expected.push(describe(v))
+	$
+
+	nums: array[Num] = []
+	nums.push(Num.ONE(7))
+	v2: Num = nums[0]
+	expected.push("7")
+
+	inactive: Msg = Msg.QUIT()
+	p1: Pair = Pair.A("same")
+	p2: Pair = Pair.B("same")
+	expected.push(p1.value)
+	expected.push(p2.value)
+
+	loop i:0 to expected.length do
+		print(expected[i])
+	$
+	print(expected)
+$

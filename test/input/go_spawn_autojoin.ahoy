@@ -1,0 +1,35 @@
+program go_spawn_autojoin
+
+? No explicit wait: the compiler joins at the end of work(), so the
+? caller reads complete arrays. This checks the implicit wait group.
+
+@ fill |a:array[int], base:int| void:
+	loop i:0 to 40 do
+		a[i] = base + i
+	$
+$
+
+@ work |a:array[int], b:array[int]| void:
+	ahoy fill(a, 200)
+	ahoy fill(b, 300)
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	b: array[int] = []
+	loop i:0 to 40 do
+		a.push(0)
+		b.push(0)
+	$
+
+	work(a, b)
+	sa: a.total()
+	sb: b.total()
+	print(sa)
+	print(sb)
+	expected.push("8780")
+	expected.push("12780")
+	print(expected)
+$

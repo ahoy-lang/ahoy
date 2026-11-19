@@ -1,0 +1,23 @@
+program go_spawn_autowait
+
+? No wait call at all: the compiler sees the parent read a[0] while the
+? task still owns a, so it inserts the join before print. The only
+? concurrency syntax the programmer wrote is `ahoy`.
+
+@ fill |a:array[int]| void:
+	sleep(1)
+	a[0] = 42
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	a.push(0)
+
+	ahoy fill(a)
+	print(a[0])
+
+	expected.push("42")
+	print(expected)
+$

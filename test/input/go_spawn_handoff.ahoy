@@ -1,0 +1,31 @@
+program go_spawn_handoff
+
+? A read-after-write spawn is ordered by the internal hand-off graph.
+? consume() does not run until produce() has written a[0]; no channel or
+? select syntax is involved, just `ahoy` on both calls.
+
+@ produce |a:array[int]| void:
+	sleep(1)
+	a[0] = 10
+$
+
+@ consume |a:array[int], out:array[int]| void:
+	out[0] = a[0] + 1
+$
+
+@ main ||:
+	expected: []
+
+	a: array[int] = []
+	out: array[int] = []
+	a.push(0)
+	out.push(0)
+
+	ahoy produce(a)
+	ahoy consume(a, out)
+	ahoy_wait()
+
+	print(out[0])
+	expected.push("11")
+	print(expected)
+$

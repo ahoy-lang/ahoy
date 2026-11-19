@@ -1,0 +1,22 @@
+program go_spawn_result_strarray
+
+? A task-returned array[string]: element dispatch, ownership and scope
+? cleanup must agree with an ordinary array declaration.
+
+@ make || array[string]:
+	a: array[string] = []
+	a.push("alpha")
+	a.push("beta")
+	return a
+$
+
+@ main ||:
+	expected: []
+
+	r: ahoy make()
+	v: r[1]
+	print(v)
+
+	expected.push("beta")
+	print(expected)
+$

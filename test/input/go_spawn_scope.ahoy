@@ -1,0 +1,28 @@
+program go_spawn_scope
+
+? A spawn inside a loop body uses a loop-local array. The compiler joins
+? at the end of that block before freeing the array, so every task sees
+? live memory and the printed values are deterministic (1,2,3,4).
+
+@ fill |a:array[int], v:int| void:
+	loop j:0 to 100 do
+		a[0] = a[0] + v
+	$
+	print(a[0])
+$
+
+@ main ||:
+	expected: []
+
+	loop i:0 to 4 do
+		a: array[int] = []
+		a.push(0)
+		ahoy fill(a, i + 1)
+	$
+
+	expected.push("100")
+	expected.push("200")
+	expected.push("300")
+	expected.push("400")
+	print(expected)
+$

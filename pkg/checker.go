@@ -94,9 +94,14 @@ type checker struct {
 	// exactly the candidate set knownNames() would compute at that moment.
 	// suggestLens holds each candidate's rune length for the length prefilter,
 	// and suggestMaxLen sizes the DP buffers suggest() reuses across candidates.
+	//
+	// The snapshot is built lazily, on the first suggest() call: a clean file
+	// never needs it, and building it eagerly cost ~37MB of allocations plus
+	// a PascalToSnake pass over every C header symbol per file.
 	suggestNames  []string
 	suggestLens   []int
 	suggestMaxLen int
+	suggestReady  bool
 }
 
 // checkSemantics walks a parsed program and appends diagnostics to p.Errors.
@@ -108,28 +113,19 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 		return
 	}
 	c := &checker{
-		p:            p,
-		scopes:       []map[string]bool{{}},
-		scopeTypes:   []map[string]string{{}},
-		programNames: make(map[string]bool, len(programNames)),
-		freedNames:   make(map[string]bool),
-		nonNull:      make(map[string]bool),
-		movedNames:  make(map[string]bool),
-		errUnchecked: make(map[string]bool),
-		errChecked:   make(map[string]bool),
+		p:               p,
+		scopes:          []map[string]bool{{}},
+		scopeTypes:      []map[string]string{{}},
+		programNames:    make(map[string]bool, len(programNames)),
+		freedNames:      make(map[string]bool),
+		nonNull:         make(map[string]bool),
+		movedNames:      make(map[string]bool),
+		errUnchecked:    make(map[string]bool),
+		errChecked:      make(map[string]bool),
 		valFromFallible: make(map[string]string),
 	}
 	for _, name := range programNames {
 		c.programNames[name] = true
-	}
-	c.suggestNames = c.knownNames()
-	c.suggestLens = make([]int, len(c.suggestNames))
-	for i, name := range c.suggestNames {
-		n := utf8.RuneCountInString(name)
-		c.suggestLens[i] = n
-		if n > c.suggestMaxLen {
-			c.suggestMaxLen = n
-		}
 	}
 	// Method tables: this file's methods plus the other files', so method
 	// calls validate across the program the way free functions do via
@@ -180,8 +176,8 @@ func DeclaredNames(ast *ASTNode) []string {
 	for _, child := range ast.Children {
 		switch child.Type {
 		case NODE_FUNCTION, NODE_STRUCT_DECLARATION, NODE_ENUM_DECLARATION,
-			NODE_CONSTANT_DECLARATION, NODE_ALIAS_DECLARATION,
-			NODE_UNION_DECLARATION, NODE_VARIABLE_DECLARATION, NODE_ASSIGNMENT:
+			NODE_SUM_DECLARATION, NODE_CONSTANT_DECLARATION, NODE_ALIAS_DECLARATION,
+			NODE_VARIABLE_DECLARATION, NODE_ASSIGNMENT:
 			if child.Value != "" {
 				out = append(out, child.Value)
 			}
@@ -355,9 +351,6 @@ func (c *checker) isDefined(name string) bool {
 	if _, ok := p.typeAliases[name]; ok {
 		return true
 	}
-	if _, ok := p.unionTypes[name]; ok {
-		return true
-	}
 	if _, ok := p.distinctTypes[name]; ok {
 		return true
 	}
@@ -502,7 +495,8 @@ func (c *checker) cHeaders() []*CHeaderInfo {
 	return out
 }
 
-// knownNames returns every name the program can refer to, for suggestions.
+// knownNames returns the static part of the names a program can refer to, for
+// suggestions. Live block scopes are appended by suggest() at the call site.
 func (c *checker) knownNames() []string {
 	seen := map[string]bool{}
 	add := func(name string) {
@@ -519,14 +513,10 @@ func (c *checker) knownNames() []string {
 	for name := range c.p.functions {
 		add(name)
 	}
-	for name := range c.scopes[0] {
-		add(name)
-	}
-	for i := range c.scopes {
-		for name := range c.scopes[i] {
-			add(name)
-		}
-	}
+	// Live scopes are deliberately not included here: suggest() appends them
+	// per call, and this list may be built lazily on the first undefined name
+	// (when the current block scope is not the static candidate set the eager
+	// version saw at checker construction).
 	for name := range builtinCallNames {
 		add(name)
 	}
@@ -562,7 +552,26 @@ var controlKeywordHints = map[string]string{
 	"continue": "next (skip iteration)",
 }
 
+// ensureSuggestNames builds the static suggestion candidate list on first
+// use. Clean files never call suggest(), so they skip this entirely.
+func (c *checker) ensureSuggestNames() {
+	if c.suggestReady {
+		return
+	}
+	c.suggestReady = true
+	c.suggestNames = c.knownNames()
+	c.suggestLens = make([]int, len(c.suggestNames))
+	for i, name := range c.suggestNames {
+		n := utf8.RuneCountInString(name)
+		c.suggestLens[i] = n
+		if n > c.suggestMaxLen {
+			c.suggestMaxLen = n
+		}
+	}
+}
+
 func (c *checker) suggest(name string) string {
+	c.ensureSuggestNames()
 	// Only suggest genuinely similar names, and never for very short ones.
 	limit := len(name) / 3
 	if limit < 1 {
@@ -780,8 +789,13 @@ func (c *checker) checkTopLevel(node *ASTNode) {
 	case NODE_CONSTANT_DECLARATION:
 		c.checkExpr(childAt(node, 0))
 		c.declare(node.Value)
+	case NODE_SUM_DECLARATION:
+		// Desugared enum + struct + constructors: check each generated decl.
+		for _, child := range node.Children {
+			c.checkTopLevel(child)
+		}
 	case NODE_STRUCT_DECLARATION, NODE_ENUM_DECLARATION, NODE_ALIAS_DECLARATION,
-		NODE_UNION_DECLARATION, NODE_PROGRAM_DECLARATION, NODE_IMPORT_STATEMENT:
+		NODE_PROGRAM_DECLARATION, NODE_IMPORT_STATEMENT:
 		// Declarations only; nothing executable to check.
 	case NODE_BLOCK:
 		c.checkBlock(node)
@@ -1173,7 +1187,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 				}
 			}
 		}
-	// -strict: an explicit annotation contradicting an array read
+		// -strict: an explicit annotation contradicting an array read
 		// (n: int = strs[i]) is shaped exactly like the lines[i]-as-int
 		// segfault. Flowing inference stays silent; only an explicit
 		// claim that disagrees with the array's element type warns.
@@ -1214,6 +1228,15 @@ func (c *checker) checkStatement(node *ASTNode) {
 			if val := childAt(node, 1); val != nil {
 				if lane, ok := c.bufferFieldLane(target); ok {
 					c.checkBufferLane("buffer["+lane+"]", c.argActualType(val), node, "field '"+target.Value+"'")
+				}
+			}
+			// A sum's tag and payload are one value. Assigning `.kind`
+			// directly can leave the old payload under a new tag; nudge
+			// callers toward a constructor, which sets both.
+			if target.Value == "kind" && len(target.Children) > 0 {
+				t := strings.TrimSuffix(c.inferNodeType(target.Children[0]), "*")
+				if c.p.sums[t] {
+					c.warningAt(node, "assigning the tag of sum '%s' directly can leave its payload inconsistent; build a new value with a variant constructor", t)
 				}
 			}
 		}
@@ -1420,6 +1443,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 			c.checkSwitchCase(caseNode)
 		}
 		c.checkSwitchDuplicates(node)
+		c.checkSwitchExhaustiveness(node)
 
 	case NODE_RETURN_STATEMENT:
 		for _, child := range node.Children {
@@ -1466,6 +1490,20 @@ func (c *checker) checkStatement(node *ASTNode) {
 			c.checkStatement(child)
 		}
 
+	case NODE_SPAWN:
+		// A spawn is a call statement with worker lifetime. Check the call
+		// itself (arguments, callee) exactly like a normal call; the
+		// race/ownership rules are enforced by the code generator's
+		// concurrency pass, where the whole-program call graph is known.
+		if len(node.Children) > 0 {
+			child := node.Children[0]
+			if child != nil && child.Type == NODE_CALL {
+				c.checkCall(child)
+			} else {
+				c.checkExpr(child)
+			}
+		}
+
 	case NODE_DEFER_STATEMENT:
 		// free(x) inside a defer runs at scope end: later uses before then
 		// are fine, so deferred frees are not recorded (see checkCall).
@@ -1490,7 +1528,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 
 	case NODE_HALT, NODE_NEXT,
 		NODE_IMPORT_STATEMENT, NODE_PROGRAM_DECLARATION, NODE_ALIAS_DECLARATION,
-		NODE_UNION_DECLARATION, NODE_STRUCT_DECLARATION, NODE_ENUM_DECLARATION:
+		NODE_STRUCT_DECLARATION, NODE_ENUM_DECLARATION:
 		// Type declarations carry no expressions.
 
 	default:
@@ -1783,10 +1821,22 @@ func (c *checker) checkExpr(node *ASTNode) {
 	}
 	switch node.Type {
 	case NODE_IDENTIFIER:
+		// `.MEMBER` is the enum member shorthand, valid in any expression
+		// (generated sum constructors use it for the tag field).
+		if strings.HasPrefix(node.Value, ".") && c.enumForMember(node.Value[1:]) != "" {
+			break
+		}
 		c.checkNameUse(node, node.Value)
 
 	case NODE_CALL:
 		c.checkCall(node)
+
+	case NODE_SPAWN:
+		if len(node.Children) > 0 && node.Children[0] != nil && node.Children[0].Type == NODE_CALL {
+			c.checkCall(node.Children[0])
+		} else if len(node.Children) > 0 {
+			c.checkExpr(node.Children[0])
+		}
 
 	case NODE_UNIQUE_ACCESS:
 		// `%name` is bell's unique-name scene lookup: it desugars to
@@ -1896,7 +1946,16 @@ func (c *checker) checkExpr(node *ASTNode) {
 		// Arrays, dicts (key lookup), structs and enums keep their routing.
 		if node.Type == NODE_MEMBER_ACCESS {
 			if obj := childAt(node, 0); obj != nil && obj.Type == NODE_IDENTIFIER {
-				if _, isEnum := c.p.enums[obj.Value]; !isEnum {
+				// `Type.method` without `()` is a field read; an associated
+				// function (including a zero-payload sum constructor) is a
+				// call. Without this the codegen emitted invalid C such as
+				// `strdup(Collider3D.None)`.
+				_, isStruct := c.p.structs[obj.Value]
+				_, isEnum := c.p.enums[obj.Value]
+				if (isStruct || isEnum) && c.p.functions[MangleMethodName(obj.Value, node.Value)] != nil {
+					c.errorAt(node, "associated function '%s.%s' must be called with parentheses: %s.%s()", obj.Value, node.Value, obj.Value, node.Value)
+				}
+				if !isEnum {
 					t := c.lookupType(obj.Value)
 					if t == "buffer[f32]" || strings.HasPrefix(t, "buffer[") {
 						if node.Value != "length" {
@@ -1941,6 +2000,7 @@ func (c *checker) checkExpr(node *ASTNode) {
 			c.checkSwitchCase(caseNode)
 		}
 		c.checkSwitchDuplicates(node)
+		c.checkSwitchExhaustiveness(node)
 		if !switchHasDefault(node) {
 			c.errorAt(node, "switch expression has no default case (' _: ...'); add one so every value is covered")
 		}
@@ -2801,6 +2861,23 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	if object != nil && object.Type == NODE_IDENTIFIER {
 		if _, isNamespace := c.p.cHeaders[object.Value]; isNamespace {
 			c.checkNamespacedCall(node, object.Value)
+			return
+		}
+		// `reflect.name(..)` is a compile-time namespace, not a value and not
+		// an import. Check only the arguments; codegen folds the call.
+		if object.Value == "reflect" && ReflectionReturnType(method) != "" {
+			if args := childAt(node, 1); args != nil {
+				for _, arg := range args.Children {
+					c.checkExpr(arg)
+				}
+			}
+			return
+		}
+		// math.*, file.*, os.*, time.* and rand.* are stdlib namespaces.
+		// Validate against the canonical function's signature.
+		if _, ok := StdlibNamespaceFunction(object.Value, method); ok {
+			args := childAt(node, 1)
+			c.checkExpr(args) // walks the argument list's children
 			return
 		}
 	}

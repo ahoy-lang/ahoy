@@ -276,6 +276,17 @@ func (c *checker) inferVarType(node *ASTNode) string {
 	if node.Type == NODE_CALL && node.Value == "sprintf" {
 		return "string"
 	}
+	if node.Type == NODE_CALL {
+		if rt := ReflectionReturnType(node.Value); rt != "" {
+			return rt
+		}
+	}
+	if node.Type == NODE_METHOD_CALL && len(node.Children) > 0 &&
+		node.Children[0].Type == NODE_IDENTIFIER && node.Children[0].Value == "reflect" {
+		if rt := ReflectionReturnType(node.Value); rt != "" {
+			return rt
+		}
+	}
 	t := c.p.inferType(node)
 	if t == "unknown" {
 		return ""

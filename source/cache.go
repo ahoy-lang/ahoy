@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/md5"
 	"encoding/gob"
 	"encoding/hex"
@@ -49,6 +50,7 @@ type BuildCache struct {
 	// fingerprint covers every input, and only an exact match reuses.
 	Validation  *ValidationCache
 	Enabled     bool
+	dirty       bool          // true when Files/CHeaders/Validation changed since load
 	CacheTime   time.Duration // Total time spent on cache operations
 	CacheHits   int           // Number of cache hits
 	CacheMisses int           // Number of cache misses
@@ -82,6 +84,7 @@ func (bc *BuildCache) SetValidation(fingerprint string, errors map[string][]ahoy
 	}
 	bc.mu.Lock()
 	bc.Validation = &ValidationCache{Fingerprint: fingerprint, Errors: errors}
+	bc.dirty = true
 	bc.mu.Unlock()
 }
 
@@ -158,11 +161,12 @@ func (bc *BuildCache) load() {
 	defer file.Close()
 
 	var data CacheData
-	decoder := gob.NewDecoder(file)
+	decoder := gob.NewDecoder(bufio.NewReaderSize(file, 1<<20))
 	if err := decoder.Decode(&data); err != nil {
 		// Cache corrupted, clear it
 		bc.Files = make(map[string]*FileCache)
 		bc.CHeaders = make(map[string]*CHeaderCache)
+		bc.dirty = true // rewrite a clean cache next save
 		return
 	}
 
@@ -175,6 +179,7 @@ func (bc *BuildCache) load() {
 	if data.Validation != nil {
 		bc.Validation = data.Validation
 	}
+	bc.dirty = false
 }
 
 // save saves the cache to disk
@@ -200,8 +205,10 @@ func (bc *BuildCache) save() {
 		CHeaders:   bc.CHeaders,
 		Validation: bc.Validation,
 	}
-	encoder := gob.NewEncoder(file)
+	w := bufio.NewWriterSize(file, 1<<20)
+	encoder := gob.NewEncoder(w)
 	encoder.Encode(data)
+	_ = w.Flush()
 }
 
 // computeChecksum computes MD5 checksum of content
@@ -336,6 +343,7 @@ func (bc *BuildCache) CacheFile(pf *PackageFile) {
 		ProgramName:    pf.ProgramName,
 		SemanticErrors: pf.SemanticErrors,
 	}
+	bc.dirty = true
 	bc.mu.Unlock()
 }
 
@@ -413,6 +421,7 @@ func (bc *BuildCache) CacheCHeader(headerPath string, info *ahoy.CHeaderInfo) {
 		Checksum: computeChecksum(string(content)),
 		Info:     info,
 	}
+	bc.dirty = true
 	bc.mu.Unlock()
 }
 
@@ -430,8 +439,14 @@ func (bc *BuildCache) GetCacheStats() (hits, misses int) {
 	return bc.CacheHits, bc.CacheMisses
 }
 
-// SaveAndClose saves the cache and cleans up
+// SaveAndClose saves the cache when it changed and cleans up.
 func (bc *BuildCache) SaveAndClose() {
+	bc.mu.RLock()
+	dirty := bc.dirty
+	bc.mu.RUnlock()
+	if !dirty {
+		return
+	}
 	bc.save()
 }
 
@@ -440,6 +455,7 @@ func (bc *BuildCache) Clear() {
 	bc.mu.Lock()
 	bc.Files = make(map[string]*FileCache)
 	bc.CHeaders = make(map[string]*CHeaderCache)
+	bc.dirty = false
 	bc.mu.Unlock()
 	if bc.CacheDir != "" {
 		// Must match the name save()/load() use, otherwise Clear() removes a

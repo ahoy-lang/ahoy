@@ -28,6 +28,12 @@ var CrashLineTracking = true
 // builds unless -fast is passed explicitly.
 var noBoundsChecks = false
 
+// SpawnUsed is set by generateC when the program contains `ahoy f(...)`.
+// main.go uses it to prefer a TLS-capable C compiler even in debug mode:
+// TCC has no thread-local storage, so per-worker arenas would alias the
+// main thread's arena pointer and corrupt memory under real parallelism.
+var SpawnUsed = false
+
 // ArenaDebug carries the -show_leaks CLI flag: poison arena regions on
 // reset (0xAB fill, so use-after-reset is detectable) and report region
 // high-water marks to stderr at program exit. Default false (zero cost).
@@ -152,7 +158,7 @@ type StructInfo struct {
 }
 
 type CodeGenerator struct {
-	output                        strings.Builder
+	output                        *strings.Builder
 	indent                        int
 	varCounter                    int
 	dictCounter                   int             // Counter for inline dict/array literals
@@ -173,6 +179,7 @@ type CodeGenerator struct {
 	constants                     map[string]string                       // constant name -> type
 	declaredConstants             map[string]bool                         // constant name -> declared (for duplicate check)
 	enums                         map[string]map[string]bool              // enum name -> {member names}
+	enumMemberOrder               map[string][]string                     // enum name -> members in declaration order
 	enumOriginalNames             map[string]bool                         // tracks original (lowercase) enum names vs aliases
 	enumMemberTypes               map[string]string                       // "enumName.memberName" -> type
 	enumTypes                     map[string]string                       // enum name -> enum type (int, string, etc.)
@@ -188,6 +195,22 @@ type CodeGenerator struct {
 	dictMethods                   map[string]bool                         // Track which dict methods are used
 	useJSON                       bool                                    // Track if JSON functions are used
 	useJobs                       bool                                    // Track if the job system is used
+	useSpawn                      bool                                    // Track if `ahoy f(...)` tasks are used
+	funcSpawns                    map[string]bool                         // Ahoy function name -> contains a spawn statement
+	topLevelSpawn                 bool                                    // Top-level code contains a spawn statement
+	currentGoGroupVar             string                                  // C local holding the active implicit wait group ("" if none)
+	spawnScopes                   map[int]bool                            // scope depths that contain a spawn and must join before their locals die
+	spawnArgRoots                 map[*ahoy.ASTNode][]string              // spawn node -> argument root names
+	spawnArgShared                map[*ahoy.ASTNode][]bool                // spawn node -> argument is shared storage
+	spawnArgWrites                map[*ahoy.ASTNode][]bool                // spawn node -> callee mutates that parameter
+	spawnArgLate                  map[*ahoy.ASTNode][]bool                // spawn node -> arg must be read after producers finish (task result)
+	spawnHandleVars               map[*ahoy.ASTNode]string                // spawn node -> C task-handle variable
+	goOwnerScopes                 []map[string]*goRootState               // block scopes -> root name -> reader/writer handles
+	autoJoinBefore                map[*ahoy.ASTNode]bool                  // statement must group-join (static global conflict)
+	autoJoinRoots                 map[*ahoy.ASTNode][]string              // statement waits only these roots' owner tasks
+	currentGoHandles              []string                                // task-handle locals of the function/top-level being generated
+	inDeferred                    bool                                    // generating deferred code (runs after enclosing joins)
+	topLevelResultFrees           []resultFree                            // owned top-level result locals freed at main exit
 	jobResultTypes                map[string]string                       // job variable -> task result Ahoy type
 	jobTaskFunctions              map[string]bool                         // functions used as job tasks (return values treated as Owned transfer)
 	jsonVariables                 map[string]bool                         // Track which variables hold JSON data
@@ -221,6 +244,7 @@ type CodeGenerator struct {
 	dictSourcedVars               map[string]string                       // variable name -> dict name (for dict-accessed vars)
 	dictSourcedKeys               map[string]string                       // variable name -> key (for dict-accessed vars)
 	generatedTypes                map[string]bool                         // Track which types have been generated
+	sumStructs                    map[string]bool                         // Payload structs generated by `sum` declarations
 	cFunctionNames                map[string]string                       // snake_case name -> actual C name
 	cNamespaces                   map[string]map[string]string            // namespace -> (snake_case name -> actual C name)
 	cFunctionReturnTypes          map[string]string                       // C function name (snake_case) -> return type
@@ -232,7 +256,13 @@ type CodeGenerator struct {
 	enableBoundsChecking          bool                                    // Enable runtime array bounds checking
 	enableSignalHandler           bool                                    // Enable signal handler for crash reporting
 	skipBoundsCheck               bool                                    // Temporarily skip bounds check (for lvalue contexts)
+	skipNextScopeMark             bool                                    // next enterScope emits no arena mark (allocation-free loop body)
+	arenaFreeRegions              int                                     // >0 inside an allocation-free loop body: nested scopes skip marks too
+	scopeMarkSkipped              map[int]bool                            // scope depth -> its arena mark was omitted
+	suppressCrashStores           int                                     // >0 inside a loop body: keep #line, skip volatile location stores
+	provenBufferRange             map[string]string                       // buffer var -> loop var whose [lo,hi) guard proved in-bounds
 	sourceFilename                string                                  // Source filename for error messages
+	escapedFiles                  map[string]string                       // source path -> C-string-escaped spelling
 	heapAllocatedVars             map[string]bool                         // Track heap-allocated variables in current function
 	heapVarScopes                 map[string]int                          // Track scope depth where each heap var was allocated
 	heapVarTypes                  map[string]string                       // Track type of each heap-allocated variable for proper freeing
@@ -353,13 +383,22 @@ var fstringLegacy bool
 func arenaRoutingOn() bool { return arenaRoutingLevel != "off" }
 
 func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
+	SpawnUsed = false
+	// Crash-location tracking writes three process-wide globals from every
+	// statement. Concurrent tasks would race on them. It is a diagnostic
+	// aid, not program data, so concurrent programs opt out of it. Restore
+	// the setting afterwards for the next compile in a watch process.
+	savedCrashTracking := CrashLineTracking
+	defer func() { CrashLineTracking = savedCrashTracking }()
 	gen := &CodeGenerator{
+		output:                &strings.Builder{},
 		includes:              make(map[string]bool),
 		orderedIncludes:       make([]string, 0),
 		variables:             make(map[string]string),
 		constants:             make(map[string]string),
 		declaredConstants:     make(map[string]bool),
 		enums:                 make(map[string]map[string]bool),
+		enumMemberOrder:       make(map[string][]string),
 		enumOriginalNames:     make(map[string]bool),
 		enumMemberTypes:       make(map[string]string),
 		enumTypes:             make(map[string]string),
@@ -396,6 +435,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		declaredGlobalVars:    make(map[string]bool),
 		declaredFunctionVars:  make(map[string]bool),
 		generatedTypes:        make(map[string]bool),
+		sumStructs:            make(map[string]bool),
 		jsonVariables:         make(map[string]bool),
 		jsonStructs:           make(map[string]bool),
 		enableBoundsChecking:  !noBoundsChecks,
@@ -423,6 +463,16 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		maxMarkDepth:          0,
 		jobResultTypes:        make(map[string]string),
 		jobTaskFunctions:      make(map[string]bool),
+		funcSpawns:            make(map[string]bool),
+		spawnScopes:           make(map[int]bool),
+		spawnArgRoots:         make(map[*ahoy.ASTNode][]string),
+		spawnArgShared:        make(map[*ahoy.ASTNode][]bool),
+		spawnArgWrites:        make(map[*ahoy.ASTNode][]bool),
+		spawnArgLate:          make(map[*ahoy.ASTNode][]bool),
+		spawnHandleVars:       make(map[*ahoy.ASTNode]string),
+		autoJoinBefore:        make(map[*ahoy.ASTNode]bool),
+		autoJoinRoots:         make(map[*ahoy.ASTNode][]string),
+		goOwnerScopes:         []map[string]*goRootState{{}},
 		parsedCHeaders:        make(map[string]*ahoy.CHeaderInfo),
 		// lambdaValues is append-only (never reset per function): per-function
 		// sequential generation keeps each function's entries current while
@@ -499,6 +549,26 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// Sixth-and-a-half pass: scan for function calls to track which functions are actually used
 	gen.scanForFunctionCalls(ast)
 
+	// Concurrency pass: find `ahoy f(...)` spawns, then reject shared mutable
+	// state that could race. Both use the whole-program AST, so the checks are
+	// interprocedural (a task that writes a global through a callee is caught).
+	// Alias-return analysis feeds the concurrency checker: a passthrough
+	// function can hand a task the caller's array, and the claim must land
+	// on the real storage.
+	gen.collectFuncBodies(ast)
+	gen.scanSpawnUsage(ast)
+	SpawnUsed = gen.useSpawn
+	if gen.useSpawn {
+		CrashLineTracking = false
+	}
+	if gen.topLevelSpawn {
+		// Top-level statements run inside the group declared by the
+		// generated main(). Functions save/restore this for their own
+		// implicit groups.
+		gen.currentGoGroupVar = "__ahoy_go_group_top"
+	}
+	gen.checkConcurrency(ast)
+
 	// Seventh pass: Generate all type declarations (enums, structs) first
 	gen.generateTypeDeclarations(ast)
 
@@ -506,6 +576,27 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// a callee returning its parameter/global/field aliases it, so callers
 	// must not track the result as fresh. Pre-pass covers forward refs.
 	gen.collectFuncBodies(ast)
+
+	if gen.topLevelSpawn {
+		// Hoist task-handle locals for top-level writer spawns, matching the
+		// function-body prologue. They start NULL and are set by the spawn.
+		var top []*ahoy.ASTNode
+		if ast != nil && ast.Type == ahoy.NODE_PROGRAM {
+			for _, c := range ast.Children {
+				if c != nil && c.Type != ahoy.NODE_FUNCTION {
+					top = append(top, c)
+				}
+			}
+		} else if ast != nil {
+			top = append(top, ast)
+		}
+		gen.currentGoHandles = gen.collectSpawnHandleVars(&ahoy.ASTNode{Type: ahoy.NODE_BLOCK, Children: top})
+		for _, h := range gen.currentGoHandles {
+			gen.output.WriteString("void* ")
+			gen.output.WriteString(h)
+			gen.output.WriteString(" = NULL;\n")
+		}
+	}
 
 	// Generate main code (skipping type declarations since they're already generated)
 	gen.generateNode(ast)
@@ -578,6 +669,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("extern const char* volatile __ahoy_file;\n")
 	gen.header.WriteString("extern volatile int __ahoy_line;\n")
 	gen.header.WriteString("extern const char* volatile __ahoy_func;\n\n")
+	// Fatal runtime errors (panic, bounds checks) report through this hook so
+	// the task runtime can add task/spawn attribution when the failure came
+	// from a spawned task. The default (no task runtime) prints and exits.
+	gen.header.WriteString("void ahoy_fatal_exit_at(const char* file, int line);\n\n")
 	// Arena globals (defined in main.c).
 	gen.header.WriteString("typedef struct AhoyArena AhoyArena;\n")
 	// tcc (the embedded backend used by `ahoy -r` / bell/run.sh) implements
@@ -585,14 +680,24 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// __STDC_VERSION__ so the generic fallback used to emit __thread and fail.
 	// Give tcc an empty qualifier: its builds were single-threaded before the
 	// TLS conversion anyway. gcc/clang keep real thread-local arenas.
-	gen.header.WriteString("#if defined(_MSC_VER)\n#define AHOY_TLS __declspec(thread)\n#elif defined(__TINYC__)\n#define AHOY_TLS\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define AHOY_TLS _Thread_local\n#else\n#define AHOY_TLS __thread\n#endif\n")
+	gen.header.WriteString("#if defined(_MSC_VER)\n#define AHOY_TLS __declspec(thread)\n#elif defined(__TINYC__)\n#define AHOY_TLS\n#elif defined(__SEA__)\n// sea has no ELF TLS backend yet; the arena slots go through pthread keys.\n#define AHOY_TLS\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define AHOY_TLS _Thread_local\n#else\n#define AHOY_TLS __thread\n#endif\n")
 	gen.header.WriteString("#include <stddef.h>\n")
 	gen.header.WriteString("typedef struct AhoyArenaBlock AhoyArenaBlock;\n")
 	gen.header.WriteString("typedef struct { AhoyArenaBlock* block; size_t used; size_t live; unsigned gen; } AhoyArenaMark;\n")
+	gen.header.WriteString("#if defined(__SEA__)\n")
+	gen.header.WriteString("// pthread-key-backed thread-local arena pointers (sea backend).\n")
+	gen.header.WriteString("void ahoy_sea_tls_init(void);\n")
+	gen.header.WriteString("AhoyArena** ahoy_sea_arena_slot(int which);\n")
+	gen.header.WriteString("#define __ahoy_current_arena (*ahoy_sea_arena_slot(0))\n")
+	gen.header.WriteString("#define __ahoy_frame_arena (*ahoy_sea_arena_slot(1))\n")
+	gen.header.WriteString("#define __ahoy_scene_arena (*ahoy_sea_arena_slot(2))\n")
+	gen.header.WriteString("#define __ahoy_scene_arena_next (*ahoy_sea_arena_slot(3))\n")
+	gen.header.WriteString("#else\n")
 	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_current_arena;\n")
 	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_frame_arena;\n")
 	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_scene_arena;\n")
-	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_scene_arena_next;\n\n")
+	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_scene_arena_next;\n")
+	gen.header.WriteString("#endif\n\n")
 	// Arena runtime prototypes (definitions live in main.c).
 	gen.header.WriteString("AhoyArena* ahoy_arena_new(size_t blockSize);\n")
 	gen.header.WriteString("void* ahoy_arena_alloc(AhoyArena* a, size_t size);\n")
@@ -716,7 +821,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("void ahoy_jobs_stop(AhoyPool* pool);\n")
 	gen.header.WriteString("void ahoy_jobs_destroy(AhoyPool* pool);\n")
 	gen.header.WriteString("void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t a2, intptr_t a3, int kind);\n")
-	gen.header.WriteString("void ahoy_parfor(int lo, int hi, int count, AhoyFn fn, intptr_t ctx);\n")
+	gen.header.WriteString("void ahoy_parloop(int lo, int hi, int count, AhoyFn fn, intptr_t ctx);\n")
+	gen.header.WriteString("int ahoy_parloop_retry(int lo, int hi, int count, AhoyFn fn, intptr_t ctx, int attempts);\n")
 	gen.header.WriteString("void* ahoy_jobs_go(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t a2, intptr_t a3, int kind);\n")
 	gen.header.WriteString("void ahoy_jobs_join(void* handle);\n")
 	gen.header.WriteString("int ahoy_jobs_count(AhoyPool* pool);\n")
@@ -725,6 +831,37 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("intptr_t ahoy_jobs_last_bits(AhoyPool* pool);\n")
 	gen.header.WriteString("double ahoy_jobs_last_float(AhoyPool* pool);\n")
 	gen.header.WriteString("intptr_t ahoy_jobs_last_int(AhoyPool* pool);\n\n")
+
+	if gen.useSpawn {
+		gen.header.WriteString("// ahoy task runtime (implicit wait groups)\n")
+		// The group is a complete type in the header: spawning functions
+		// declare one on the stack in their own TU (multi-TU builds compile
+		// that TU against main.h, not against main.c).
+		gen.header.WriteString("struct AhoyGoTask;\n")
+		gen.header.WriteString("typedef struct AhoyGoGroup {\n")
+		gen.header.WriteString("    long count;\n")
+		gen.header.WriteString("    struct AhoyGoGroup* parent;\n")
+		gen.header.WriteString("    struct AhoyGoTask* all_tasks; /* held until the group joins */\n")
+		gen.header.WriteString("    int failed;                 /* a task hit a fatal error */\n")
+		gen.header.WriteString("    int cancelled;              /* stop starting queued tasks */\n")
+		gen.header.WriteString("    struct AhoyGoTask* failure_task;\n")
+		gen.header.WriteString("} AhoyGoGroup;\n")
+		gen.header.WriteString("typedef void (*AhoyGoFn)(void*);\n")
+		gen.header.WriteString("void ahoy_go_init(void);\n")
+		gen.header.WriteString("void ahoy_go_shutdown(void);\n")
+		gen.header.WriteString("void ahoy_go_enter(AhoyGoGroup* g);\n")
+		gen.header.WriteString("void ahoy_go_leave(void);\n")
+		gen.header.WriteString("void ahoy_go_join_current(void);\n")
+		gen.header.WriteString("void ahoy_go_wait_current(long long ms, const char* file, int line);\n")
+		gen.header.WriteString("void ahoy_go_cancel_current(void);\n")
+		gen.header.WriteString("void ahoy_go_wait_handles(void** handles, int n);\n")
+		gen.header.WriteString("void* ahoy_go_submit(AhoyGoFn fn, void* env, const char* name, const char* file, int line);\n")
+		gen.header.WriteString("void* ahoy_go_submit_deps(AhoyGoFn fn, void* env, void** deps, int ndeps, const char* name, const char* file, int line);\n")
+		gen.header.WriteString("char* ahoy_go_tasks_report(void);\n")
+		gen.header.WriteString("int ahoy_go_task_count(void);\n")
+		gen.header.WriteString("char* ahoy_go_strdup(const char* s);\n")
+		gen.header.WriteString("int ahoy_go_worker_count(void);\n\n")
+	}
 
 	// Array helper prototypes -> header (definitions already in funcDecls)
 	if gen.arrayImpls || len(gen.arrayMethods) > 0 {
@@ -743,8 +880,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.arrayMethods["remove"] {
 			gen.header.WriteString("AhoyArray* ahoy_array_remove(AhoyArray* arr, int index);\n")
 		}
-		if gen.arrayMethods["sum"] {
-			gen.header.WriteString("int ahoy_array_sum(AhoyArray* arr);\n")
+		if gen.arrayMethods["total"] {
+			gen.header.WriteString("int ahoy_array_total(AhoyArray* arr);\n")
 		}
 		if gen.arrayMethods["has"] {
 			gen.header.WriteString("int ahoy_array_has(AhoyArray* arr, intptr_t value, AhoyValueType vtype);\n")
@@ -902,6 +1039,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("\n")
 	}
 
+	// ahoy task runtime stays in .c. Only programs that spawn pay for it.
+	if gen.useSpawn {
+		result.WriteString(getGoRuntime())
+		result.WriteString("\n")
+	}
+
 	// main() stays in .c.
 	if gen.hasMainFunc {
 		result.WriteString("#line 1 \"<ahoy-generated>\"\n")
@@ -910,7 +1053,14 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
 		}
+		result.WriteString("#if defined(__SEA__)\n    ahoy_sea_tls_init();\n#endif\n")
+		if gen.useSpawn {
+			result.WriteString("    ahoy_go_init();\n")
+		}
 		result.WriteString("    ahoy_main();\n")
+		if gen.useSpawn {
+			result.WriteString("    ahoy_go_shutdown();\n")
+		}
 		result.WriteString("    return 0;\n")
 		result.WriteString("}\n")
 	} else {
@@ -925,6 +1075,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
 		}
+		result.WriteString("#if defined(__SEA__)\n    ahoy_sea_tls_init();\n#endif\n")
+		if gen.useSpawn {
+			result.WriteString("    ahoy_go_init();\n")
+		}
 		result.WriteString("    __ahoy_frame_arena = ahoy_arena_new(1 << 16);\n")
 		result.WriteString("    __ahoy_scene_arena = ahoy_arena_new(1 << 20);\n")
 		result.WriteString("    __ahoy_scene_arena_next = ahoy_arena_new(1 << 20);\n")
@@ -932,7 +1086,21 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 			result.WriteString("    AhoyArenaMark __ahoy_marks[64];\n")
 			result.WriteString("    __ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
 		}
+		if gen.topLevelSpawn {
+			result.WriteString("    AhoyGoGroup __ahoy_go_group_top;\n")
+			result.WriteString("    ahoy_go_enter(&__ahoy_go_group_top);\n")
+		}
+		if len(gen.topLevelResultFrees) > 0 {
+			gen.output.WriteString("    ahoy_go_join_current();\n")
+			gen.output.WriteString(gen.goHandleClearCode("    "))
+			for _, v := range gen.topLevelResultFrees {
+				gen.output.WriteString(gen.generateFreeCodeForVar(v.name, v.typ))
+			}
+		}
 		result.WriteString(gen.output.String())
+		if gen.topLevelSpawn {
+			result.WriteString("    ahoy_go_leave();\n")
+		}
 		if gen.arenaMarksEnabled {
 			result.WriteString("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[0]);\n")
 		}
@@ -942,6 +1110,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("    ahoy_arena_destroy(__ahoy_frame_arena); __ahoy_frame_arena = NULL;\n")
 		result.WriteString("    ahoy_arena_destroy(__ahoy_scene_arena); __ahoy_scene_arena = NULL;\n")
 		result.WriteString("    ahoy_arena_destroy(__ahoy_scene_arena_next); __ahoy_scene_arena_next = NULL;\n")
+		if gen.useSpawn {
+			result.WriteString("    ahoy_go_shutdown();\n")
+		}
 		result.WriteString("    return 0;\n")
 		result.WriteString("}\n")
 	}
@@ -1088,11 +1259,56 @@ static AhoyArenaBlock* ahoy_arena_new_block(size_t cap) {
 
 // Global current arena used by compiler-routed allocations.
 // Declared early: helpers below reference it. Thread-local (phase 6).
+#if defined(__SEA__)
+// sea has no ELF TLS yet. pthread keys give the same per-thread semantics
+// (and are what the ahoy task runtime already uses for its wait-group
+// pointer), without requiring a TLS code model in the backend.
+#include <pthread.h>
+typedef struct { AhoyArena* slot[4]; } AhoySeaArenaSlots;
+static pthread_key_t __ahoy_sea_arena_key;
+static int __ahoy_sea_arena_key_ready = 0;
+void ahoy_sea_tls_init(void) {
+    if (!__ahoy_sea_arena_key_ready) {
+        pthread_key_create(&__ahoy_sea_arena_key, NULL);
+        __ahoy_sea_arena_key_ready = 1;
+    }
+}
+AhoyArena** ahoy_sea_arena_slot(int which) {
+    AhoySeaArenaSlots* s;
+    if (which < 0 || which > 3) which = 0;
+    if (!__ahoy_sea_arena_key_ready) ahoy_sea_tls_init();
+    s = (AhoySeaArenaSlots*)pthread_getspecific(__ahoy_sea_arena_key);
+    if (s == NULL) {
+        s = (AhoySeaArenaSlots*)calloc(1, sizeof(AhoySeaArenaSlots));
+        pthread_setspecific(__ahoy_sea_arena_key, s);
+    }
+    return &s->slot[which];
+}
+#else
 AHOY_TLS AhoyArena* __ahoy_current_arena = NULL;
 // Global frame + scene arenas. NULL until created by ahoy_main / scene hooks.
 AHOY_TLS AhoyArena* __ahoy_frame_arena = NULL;
 AHOY_TLS AhoyArena* __ahoy_scene_arena = NULL;
 AHOY_TLS AhoyArena* __ahoy_scene_arena_next = NULL;
+#endif
+
+/* Fatal runtime errors (panic, bounds checks) all funnel through here so the
+ * task runtime can attribute them: a spawned task knows its function name and
+ * spawn site, and installs a hook at ahoy_go_init. Without that runtime this
+ * just flushes and exits, exactly like the direct exit(1) it replaces. */
+typedef void (*AhoyFatalTaskHook)(const char* file, int line);
+static AhoyFatalTaskHook __ahoy_fatal_task_hook = NULL;
+
+void ahoy_fatal_exit_at(const char* file, int line) {
+    fflush(stdout);
+    if (__ahoy_fatal_task_hook != NULL) {
+        __ahoy_fatal_task_hook(file, line);
+    } else if (file != NULL) {
+        fprintf(stderr, "\nFATAL: runtime error at %s:%d\n", file, line);
+    }
+    fflush(stderr);
+    exit(1);
+}
 
 AhoyArena* ahoy_arena_new(size_t blockSize) {
     AhoyArena* a = (AhoyArena*)malloc(sizeof(AhoyArena));
@@ -1219,7 +1435,27 @@ typedef struct AhoyArenaArrayEntry {
     struct AhoyArenaArrayEntry* next;
 } AhoyArenaArrayEntry;
 
+#if defined(__SEA__)
+#include <pthread.h>
+static pthread_key_t __ahoy_sea_arrays_key;
+static pthread_once_t __ahoy_sea_arrays_once = PTHREAD_ONCE_INIT;
+static void __ahoy_sea_arrays_key_init(void) {
+    pthread_key_create(&__ahoy_sea_arrays_key, NULL);
+}
+AhoyArenaArrayEntry** ahoy_sea_arena_arrays_slot(void) {
+    AhoyArenaArrayEntry** p;
+    pthread_once(&__ahoy_sea_arrays_once, __ahoy_sea_arrays_key_init);
+    p = (AhoyArenaArrayEntry**)pthread_getspecific(__ahoy_sea_arrays_key);
+    if (p == NULL) {
+        p = (AhoyArenaArrayEntry**)calloc(1, sizeof(AhoyArenaArrayEntry*));
+        pthread_setspecific(__ahoy_sea_arrays_key, p);
+    }
+    return p;
+}
+#define __ahoy_arena_arrays (*ahoy_sea_arena_arrays_slot())
+#else
 static AHOY_TLS AhoyArenaArrayEntry* __ahoy_arena_arrays = NULL;
+#endif
 
 void ahoy_arena_array_register(AhoyArray* arr, AhoyArena* arena) {
     if (arr == NULL || arena == NULL) return;
@@ -2191,6 +2427,7 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 		for _, member := range node.Children {
 			memberName := member.Value
 			gen.enums[enumName][memberName] = true
+			gen.enumMemberOrder[enumName] = append(gen.enumMemberOrder[enumName], memberName)
 			gen.enumMemberTypes[enumName+"."+memberName] = enumName
 			gen.enumMemberTypes[capitalizeFirst(enumName)+"."+memberName] = enumName
 		}
@@ -2274,6 +2511,12 @@ func (gen *CodeGenerator) recordConstantGetterOrder(constName string) {
 func (gen *CodeGenerator) generateTypeDeclarations(node *ahoy.ASTNode) {
 	if node == nil {
 		return
+	}
+
+	// A `sum` is a desugared struct + enum; record it so locals built by a
+	// constructor can take ownership of their string payloads.
+	if node.Type == ahoy.NODE_SUM_DECLARATION {
+		gen.sumStructs[node.Value] = true
 	}
 
 	// Generate enum declarations first
@@ -2448,21 +2691,40 @@ func (gen *CodeGenerator) inferAllFunctionReturnTypes(node *ahoy.ASTNode) {
 }
 
 func (gen *CodeGenerator) writeIndent() {
+	if gen.indent <= 0 {
+		return
+	}
+	if gen.indent < len(indentSpaces) {
+		gen.output.WriteString(indentSpaces[gen.indent])
+		return
+	}
 	for i := 0; i < gen.indent; i++ {
 		gen.output.WriteString("    ")
 	}
 }
 
-// emitLineDirective writes a C #line directive so that anything reported about
-// the generated code - compiler errors, sanitizer output, stack traces - names
-// the .ahoy file and line instead of a line in output/*.c.
+// indentSpaces[c] is c levels of four-space indentation. writeIndent is called
+// for every generated line, so avoiding the per-level loop and repeated
+// WriteString calls measurably reduces codegen string churn.
+var indentSpaces = func() [65]string {
+	var out [65]string
+	for i := 1; i < len(out); i++ {
+		out[i] = strings.Repeat("    ", i)
+	}
+	return out
+}()
+
+// emitStatementLocation writes the C #line directive and, when crash tracking
+// is enabled, the file/line/function globals the signal handler reads. Both
+// used to run as separate per-statement passes, resolving the same file and
+// formatting the same line twice; one pass is enough.
 //
 // Directives are emitted per statement rather than per node: statements are
 // what carry meaningful line numbers, and expressions inside a statement would
 // only add noise. A statement that generates several lines of C leaves the
 // following generated lines attributed to consecutive Ahoy lines, which is
 // close enough to be useful.
-func (gen *CodeGenerator) emitLineDirective(node *ahoy.ASTNode) {
+func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	if node == nil || node.Line <= 0 {
 		return
 	}
@@ -2474,40 +2736,25 @@ func (gen *CodeGenerator) emitLineDirective(node *ahoy.ASTNode) {
 	if file == "" {
 		return
 	}
+
+	line := strconv.Itoa(node.Line)
 	gen.output.WriteString("#line ")
-	gen.output.WriteString(strconv.Itoa(node.Line))
+	gen.output.WriteString(line)
 	gen.output.WriteString(" \"")
-	gen.output.WriteString(escapeCFilename(file))
+	gen.output.WriteString(gen.escapedFile(file))
 	gen.output.WriteString("\"\n")
-}
 
-// escapeCFilename escapes a path for use inside a C string literal.
-func escapeCFilename(path string) string {
-	path = strings.ReplaceAll(path, "\\", "\\\\")
-	return strings.ReplaceAll(path, "\"", "\\\"")
-}
-
-// emitCrashLocation stores the statement's Ahoy file/line in globals the
-// crash handler reads back. It is emitted next to the #line directive, so it
-// travels with the statement into every buffer bodies are built in (function
-// bodies, switch cases, deferred-statement temporaries). Deferred code keeps
-// its own line, which is correct: if it crashes at function exit, the defer
-// statement is what faulted.
-func (gen *CodeGenerator) emitCrashLocation(node *ahoy.ASTNode) {
-	if node == nil || node.Line <= 0 {
+	// Inside a loop body the volatile stores would run per iteration and
+	// block vectorization. The loop statement itself already recorded its
+	// file/line, so a crash in the body reports the loop line.
+	if gen.suppressCrashStores > 0 {
 		return
 	}
+
 	if !gen.enableSignalHandler || !CrashLineTracking {
 		return
 	}
-	file := node.File
-	if file == "" {
-		// Same inheritance rule as emitLineDirective.
-		file = gen.currentFile
-	}
-	if file == "" {
-		return
-	}
+
 	// Report paths relative to the project root: absolute build-machine paths
 	// must not leak into shipped binaries, and engine/core.ahoy:4708 reads
 	// better in a gamer's crash report anyway. Files outside the common root
@@ -2518,9 +2765,9 @@ func (gen *CodeGenerator) emitCrashLocation(node *ahoy.ASTNode) {
 	}
 	gen.writeIndent()
 	gen.output.WriteString("__ahoy_file = \"")
-	gen.output.WriteString(escapeCFilename(display))
+	gen.output.WriteString(gen.escapedFile(display))
 	gen.output.WriteString("\"; __ahoy_line = ")
-	gen.output.WriteString(strconv.Itoa(node.Line))
+	gen.output.WriteString(line)
 	gen.output.WriteString(";\n")
 	// The lexically enclosing function travels with the statement too: a
 	// bare entry marker goes stale as soon as the function calls anything
@@ -2532,6 +2779,28 @@ func (gen *CodeGenerator) emitCrashLocation(node *ahoy.ASTNode) {
 		gen.output.WriteString(gen.currentAhoyFunction)
 		gen.output.WriteString("\";\n")
 	}
+}
+
+// escapeCFilename escapes a path for use inside a C string literal.
+func escapeCFilename(path string) string {
+	path = strings.ReplaceAll(path, "\\", "\\\\")
+	return strings.ReplaceAll(path, "\"", "\\\"")
+}
+
+// escapedFile caches the C-string spelling of a source path. Every statement
+// emits its file in a #line directive and again in the crash-location store;
+// the same handful of paths repeat for the whole TU, and the two ReplaceAll
+// passes in escapeCFilename are pure repeated work.
+func (gen *CodeGenerator) escapedFile(path string) string {
+	if gen.escapedFiles == nil {
+		gen.escapedFiles = make(map[string]string)
+	}
+	if escaped, ok := gen.escapedFiles[path]; ok {
+		return escaped
+	}
+	escaped := escapeCFilename(path)
+	gen.escapedFiles[path] = escaped
+	return escaped
 }
 
 // isHeapAllocatedType reports whether a declaration of this type owns heap
@@ -2579,10 +2848,21 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 	// Statements carry a #line directive so that anything the C compiler,
 	// sanitizers or a debugger report points at the .ahoy source rather than at
 	// the generated C. They also record their Ahoy file/line in globals so a
-	// segfault can be attributed to the exact statement (see emitCrashLocation).
+	// segfault can be attributed to the exact statement (see emitStatementLocation).
 	if isStatement {
-		gen.emitLineDirective(node)
-		gen.emitCrashLocation(node)
+		gen.emitStatementLocation(node)
+		// The concurrency checker marks statements that touch state still
+		// owned by a live task. Join before the statement: the programmer
+		// does not have to write ahoy_wait() for ordinary result reads.
+		if node.Type != ahoy.NODE_RETURN_STATEMENT && node.Type != ahoy.NODE_SPAWN && !gen.inDeferred {
+			if gen.autoJoinBefore[node] {
+				gen.writeIndent()
+				gen.output.WriteString("ahoy_go_join_current();\n")
+				gen.emitGoHandleClears()
+			} else if roots := gen.autoJoinRoots[node]; len(roots) > 0 {
+				gen.emitWaitForRoots(roots)
+			}
+		}
 	}
 
 	switch node.Type {
@@ -2600,6 +2880,14 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 		gen.generateFunction(node)
 
 	case ahoy.NODE_ASSIGNMENT, ahoy.NODE_VARIABLE_DECLARATION:
+		// `r: ahoy f(args)` stores a task result. Requires a dedicated
+		// declaration path (the task writes through a result pointer), so
+		// handle it before the normal assignment/ownership machinery.
+		if node.Type == ahoy.NODE_VARIABLE_DECLARATION && len(node.Children) == 1 &&
+			node.Children[0] != nil && node.Children[0].Type == ahoy.NODE_SPAWN {
+			gen.generateResultSpawnDeclaration(node)
+			return
+		}
 		// A lambda initialised into a variable with a declared fn(...) type takes
 		// its parameter and return types from that declaration.
 		savedPending := gen.pendingFuncType
@@ -2680,6 +2968,15 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 	case ahoy.NODE_PROGRAM_DECLARATION:
 		// Skip program declarations in code generation
 		return
+
+	case ahoy.NODE_SPAWN:
+		if !isStatement {
+			fmt.Fprintf(os.Stderr, "error: 'ahoy' spawn is a statement, not an expression (line %d)\n", node.Line)
+			gen.hasError = true
+			return
+		}
+		gen.generateSpawn(node)
+		gen.output.WriteString(";\n")
 
 	case ahoy.NODE_CALL:
 		if isStatement {
@@ -2835,9 +3132,15 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 				gen.output.WriteString(node.Value)
 			}
 		}
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_NUMBER:
 		gen.output.WriteString(node.Value)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_STRING:
 		// If used as a statement (isStatement == true), ignore it (no side effects)
@@ -2862,6 +3165,9 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 		gen.output.WriteString("'")
 		gen.output.WriteString(node.Value)
 		gen.output.WriteString("'")
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_BOOLEAN:
 		if node.Value == "true" {
@@ -2872,6 +3178,9 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 
 	case ahoy.NODE_NULL_LITERAL:
 		gen.output.WriteString("NULL")
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_DICT_LITERAL:
 		gen.generateDictLiteral(node)
@@ -2884,15 +3193,27 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 
 	case ahoy.NODE_ARRAY_ACCESS:
 		gen.generateArrayAccess(node)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_STRING_SLICE:
 		gen.generateStringSlice(node)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_DICT_ACCESS:
 		gen.generateDictAccess(node)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_OBJECT_ACCESS:
 		gen.generateObjectAccess(node)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 
 	case ahoy.NODE_BLOCK:
 		for _, child := range node.Children {
@@ -2900,6 +3221,12 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 		}
 	case ahoy.NODE_ENUM_DECLARATION:
 		gen.generateEnum(node)
+	case ahoy.NODE_SUM_DECLARATION:
+		// Desugared tag enum + payload struct + constructors. Types were
+		// already emitted by generateTypeDeclarations; generate the functions.
+		for _, child := range node.Children {
+			gen.generateNodeInternal(child, false)
+		}
 	case ahoy.NODE_CONSTANT_DECLARATION:
 		gen.generateConstant(node)
 	case ahoy.NODE_TUPLE_ASSIGNMENT:
@@ -2916,9 +3243,6 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 			gen.distinctTypes[node.Value] = node.DataType
 		}
 		return
-	case ahoy.NODE_UNION_DECLARATION:
-		// Union types are compile-time only, no C code needed
-		return
 	case ahoy.NODE_METHOD_CALL:
 		if isStatement {
 			gen.writeIndent()
@@ -2931,9 +3255,18 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 		gen.generateTypeProperty(node)
 	case ahoy.NODE_MEMBER_ACCESS:
 		gen.generateMemberAccess(node)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 	case ahoy.NODE_STATIC_MEMBER_ACCESS:
 		gen.generateStaticMemberAccess(node)
+		if isStatement {
+			gen.output.WriteString(";\n")
+		}
 	case ahoy.NODE_HALT:
+		// A halt leaves scopes whose cleanup frees locals. Spawned tasks may
+		// still read those locals, so join before defers and frees run.
+		gen.emitSpawnJoinForEarlyExit()
 		// In-flight block-scoped defers would otherwise be skipped: the
 		// early exit jumps over their block end. Flush them first
 		// (use-then-free), over exactly the scopes being left.
@@ -2977,6 +3310,7 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 			gen.output.WriteString("break;\n")
 		}
 	case ahoy.NODE_NEXT:
+		gen.emitSpawnJoinForEarlyExit()
 		// Generate cleanup for variables in nested scopes before continuing
 		// Note: generateEarlyExitCleanup returns code WITH indentation/newlines.
 		// Like halt, flush in-flight block-scoped defers first: `continue`
@@ -3015,6 +3349,10 @@ func (gen *CodeGenerator) funcImplTarget() *strings.Builder {
 		b, ok := gen.fileFuncDecls[gen.currentFile]
 		if !ok {
 			b = &strings.Builder{}
+			// A source file's generated body is several times its source
+			// size; a small initial reservation avoids the first handful of
+			// grow-and-copy steps for every TU.
+			b.Grow(256 * 1024)
 			gen.fileFuncDecls[gen.currentFile] = b
 		}
 		return b
@@ -3022,8 +3360,17 @@ func (gen *CodeGenerator) funcImplTarget() *strings.Builder {
 	return &gen.funcDecls
 }
 
+// generateFunction compiles one function into the per-file implementation
+// buffer.
 func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	funcName := node.Value
+	// Top-level code may run inside the synthetic main group; a function
+	// body has its own group (or none) and must restore the outer context
+	// when codegen returns to its siblings.
+	savedOuterGoGroup := gen.currentGoGroupVar
+	savedOuterSpawnScopes := gen.spawnScopes
+	savedOuterGoOwners := gen.goOwnerScopes
+	savedOuterGoHandles := gen.currentGoHandles
 
 	// Rename main to ahoy_main to avoid conflict with C's main
 	cFuncName := funcName
@@ -3182,7 +3529,7 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		fd.WriteString("#line ")
 		fd.WriteString(strconv.Itoa(node.Line))
 		fd.WriteString(" \"")
-		fd.WriteString(escapeCFilename(node.File))
+		fd.WriteString(gen.escapedFile(node.File))
 		fd.WriteString("\"\n")
 	}
 	fd.WriteString(returnType)
@@ -3195,7 +3542,10 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	// Function body
 	body := node.Children[1]
 	oldOutput := gen.output
-	gen.output = strings.Builder{}
+	// Write the body directly into the target file builder. The old path
+	// built each body in a fresh strings.Builder and copied the whole result
+	// into fd at the end; on multi-MB outputs that copy showed up as memmove.
+	gen.output = fd
 	gen.indent++
 
 	// Store current function info for return statement generation
@@ -3260,6 +3610,8 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	gen.heapVarScopes = make(map[string]int)
 	gen.heapVarTypes = make(map[string]string)
 	gen.scopeDepth = 0
+	gen.spawnScopes = make(map[int]bool)
+	gen.goOwnerScopes = []map[string]*goRootState{{}}
 	gen.scopeAllocations = make(map[int][]string)
 	gen.loopScopeStack = make([]int, 0)
 	gen.loopEndLabels = make([]loopEndLabel, 0)
@@ -3339,7 +3691,47 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		gen.output.WriteString("__ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
 	}
 
+	// Implicit wait group for every function that spawns tasks. The group
+	// lives on this function's stack; tasks carry a pointer to it, and the
+	// join below (plus the one emitted at every return) guarantees no task
+	// can outlive the frame.
+	gen.currentGoGroupVar = ""
+	gen.currentGoHandles = nil
+	if gen.funcSpawns[funcName] {
+		groupVar := fmt.Sprintf("__ahoy_go_group_%d", gen.varCounter)
+		gen.varCounter++
+		gen.writeIndent()
+		gen.output.WriteString("AhoyGoGroup ")
+		gen.output.WriteString(groupVar)
+		gen.output.WriteString(";\n")
+		gen.writeIndent()
+		gen.output.WriteString("ahoy_go_enter(&")
+		gen.output.WriteString(groupVar)
+		gen.output.WriteString(");\n")
+		gen.currentGoGroupVar = groupVar
+
+		gen.currentGoHandles = gen.collectSpawnHandleVars(body)
+		for _, h := range gen.currentGoHandles {
+			gen.writeIndent()
+			gen.output.WriteString("void* ")
+			gen.output.WriteString(h)
+			gen.output.WriteString(" = NULL;\n")
+		}
+	}
+
 	gen.generateNodeInternal(body, false)
+
+	// Join before auto-frees and deferred cleanup: tasks may read values
+	// those cleanups would otherwise release.
+	if gen.currentGoGroupVar != "" {
+		gen.writeIndent()
+		gen.output.WriteString("ahoy_go_leave();\n")
+		gen.currentGoGroupVar = ""
+	}
+	gen.currentGoGroupVar = savedOuterGoGroup
+	gen.spawnScopes = savedOuterSpawnScopes
+	gen.goOwnerScopes = savedOuterGoOwners
+	gen.currentGoHandles = savedOuterGoHandles
 
 	// Add automatic defer free for heap-allocated variables that don't escape
 	gen.addAutomaticDeferFrees()
@@ -3379,7 +3771,6 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		gen.output.WriteString("ahoy_arena_destroy(__ahoy_scene_arena_next); __ahoy_scene_arena_next = NULL;\n")
 	}
 
-	fd.WriteString(gen.output.String())
 	fd.WriteString("}\n\n")
 
 	gen.indent--
@@ -3401,7 +3792,7 @@ func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName stri
 	objExpr := gen.nameExpr(arrayName)
 	cStruct := bufferCStruct(elem)
 	cElem := bufferCarith(elem)
-	if gen.enableBoundsChecking {
+	if gen.enableBoundsChecking && !gen.rangeProvesBuffer(arrayName, indexNode) {
 		gen.output.WriteString("{ int __idx = ")
 		gen.generateNode(indexNode)
 		gen.output.WriteString("; ")
@@ -3422,7 +3813,7 @@ func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName stri
 		gen.output.WriteString("\\n\"); ")
 		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-		gen.output.WriteString("exit(1); } ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
 		gen.output.WriteString("__b->data[__idx] = (")
 		gen.output.WriteString(cElem)
 		gen.output.WriteString(")(")
@@ -3553,7 +3944,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString("\\n\"); ")
 				gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 				gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __arr->length - 1); ")
-				gen.output.WriteString("exit(1); ")
+				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); ")
 				gen.output.WriteString("} ")
 			}
 
@@ -3912,7 +4303,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 						gen.output.WriteString("\\n\"); ")
 						gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 						gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __arr->length - 1); ")
-						gen.output.WriteString("exit(1); } ")
+						gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
 						gen.output.WriteString("((")
 						gen.output.WriteString(cType)
 						gen.output.WriteString("*)__arr->data[__idx])->")
@@ -4103,6 +4494,13 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 	}
 
 	if isDeclared && !canRedeclare {
+		// `a = a` is a no-op. It must not escape-mark the binding (the only
+		// reference would then be skipped at cleanup and leak) or free it
+		// before the store (use-after-free).
+		if node.Type == ahoy.NODE_ASSIGNMENT && len(node.Children) == 1 &&
+			node.Children[0].Type == ahoy.NODE_IDENTIFIER && node.Children[0].Value == node.Value {
+			return
+		}
 		// Just assignment - mark RHS variables as escaping if being assigned to existing var.
 		// Narrowed (Phase 3): reads into primitive targets retain nothing,
 		// so they must not protect the read roots forever. Only stores
@@ -4124,11 +4522,45 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 		// (`y: x`) would dangle. Skipping leaks the old value instead, which
 		// is always the safe direction.
 		varName := node.Value
+		// `a = b` rebinding: the target becomes an alias of b. Freeing the
+		// old value must be conditional on it not already being b — a loop
+		// re-running this binding would otherwise free b's storage and leave
+		// a dangling — and the target must stop owning its binding so scope
+		// cleanup does not free b too. Restrict to heap containers and
+		// pointer values; strings keep value semantics (they are copied).
+		rhsType := gen.inferType(valueNode)
+		aliasRebind := gen.currentFunction != "" && valueNode.Type == ahoy.NODE_IDENTIFIER &&
+			valueNode.Value != varName &&
+			(gen.isHeapAllocatedType(rhsType) || isStringLikeType(rhsType)) &&
+			!ahoy.IsFunctionType(rhsType)
+		aliasGuard := false
+		aliasVarType := ""
+		if aliasRebind {
+			delete(gen.autoFreedVars, varName)
+			aliasVarType = gen.heapVarTypes[varName]
+			if aliasVarType == "" {
+				aliasVarType = gen.functionVars[varName]
+			}
+			ct := gen.mapType(aliasVarType)
+			aliasGuard = !gen.isStaticVar(varName) && gen.heapAllocatedVars[varName] &&
+				!gen.functionParameters[varName] && !gen.escapingVars[varName] &&
+				len(gen.aliasEdges[varName]) == 0 && aliasVarType != "" &&
+				strings.HasSuffix(ct, "*")
+			// The source now has another live alias: reassigning it must not
+			// free eagerly or the alias dangles (leak-safe, like `y: x`).
+			src := valueNode.Value
+			edges := gen.aliasEdges[src]
+			if edges == nil {
+				edges = make(map[string]int)
+				gen.aliasEdges[src] = edges
+			}
+			edges[varName] = gen.scopeDepth
+		}
 		// Eager free of the overwritten binding. Computed first, emitted
 		// either before RHS evaluation (legacy order) or after it (temp
 		// order, see below) — never both.
 		eagerCode := ""
-		if gen.currentFunction != "" && !gen.isStaticVar(varName) && gen.heapAllocatedVars[varName] && !gen.functionParameters[varName] && !gen.escapingVars[varName] && len(gen.aliasEdges[varName]) == 0 {
+		if gen.currentFunction != "" && !aliasRebind && !gen.isStaticVar(varName) && gen.heapAllocatedVars[varName] && !gen.functionParameters[varName] && !gen.escapingVars[varName] && len(gen.aliasEdges[varName]) == 0 && (valueNode.Type != ahoy.NODE_IDENTIFIER || valueNode.Value != varName) {
 			// Get the variable type
 			varType := gen.heapVarTypes[varName]
 			if varType == "" {
@@ -4210,6 +4642,35 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			gen.output.WriteString(" = strdup(")
 			gen.generateNode(node.Children[0])
 			gen.output.WriteString(");\n")
+		} else if aliasRebind {
+			if aliasGuard {
+				oldTmp := fmt.Sprintf("__ahoy_old_%d", gen.varCounter)
+				gen.varCounter++
+				gen.output.WriteString("{ ")
+				gen.output.WriteString(gen.mapType(aliasVarType))
+				gen.output.WriteString(" ")
+				gen.output.WriteString(oldTmp)
+				gen.output.WriteString(" = ")
+				gen.output.WriteString(assignTarget)
+				gen.output.WriteString("; ")
+				gen.output.WriteString(assignTarget)
+				gen.output.WriteString(" = ")
+				gen.generateNode(node.Children[0])
+				gen.output.WriteString("; if (")
+				gen.output.WriteString(oldTmp)
+				gen.output.WriteString(" && ")
+				gen.output.WriteString(oldTmp)
+				gen.output.WriteString(" != ")
+				gen.output.WriteString(assignTarget)
+				gen.output.WriteString(") {")
+				gen.output.WriteString(gen.freeCodeForTemp(varName, oldTmp, aliasVarType))
+				gen.output.WriteString("} }\n")
+			} else {
+				gen.output.WriteString(assignTarget)
+				gen.output.WriteString(" = ")
+				gen.generateNode(node.Children[0])
+				gen.output.WriteString(";\n")
+			}
 		} else {
 			gen.output.WriteString(assignTarget)
 			gen.output.WriteString(" = ")
@@ -4319,6 +4780,51 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 					delete(gen.heapAllocatedVars, varName)
 					delete(gen.heapVarTypes, varName)
 					delete(gen.heapVarScopes, varName)
+					delete(gen.heapArrayOwnsStrings, varName)
+				} else if valueNode.Type == ahoy.NODE_IDENTIFIER && !isStringLikeType(valueType) {
+					// `a = b`: who frees the binding after the rebind?
+					// - arrays/dicts: their shell is freed by the source's
+					//   cleanup even when escape-marked (container policy), so
+					//   the target must not free it too.
+					// - other pointers (buffers, struct pointers): the source
+					//   was escape-marked above and will not free it, so the
+					//   target takes ownership.
+					// - parameter/static sources are borrows: never free.
+					// (Keep heapVarScopes so a later fresh assignment re-arms
+					// cleanup.)
+					containerRHS := strings.HasPrefix(valueType, "array") || valueType == "AhoyArray*" ||
+						strings.HasPrefix(valueType, "dict") || valueType == "HashMap*"
+					srcOwned := gen.heapAllocatedVars[valueNode.Value] && !gen.functionParameters[valueNode.Value]
+					if containerRHS || !srcOwned {
+						delete(gen.heapAllocatedVars, varName)
+						delete(gen.heapVarTypes, varName)
+						delete(gen.heapArrayOwnsStrings, varName)
+					} else {
+						// The old binding was released by the guarded free;
+						// the new one must be freed by scope cleanup.
+						delete(gen.autoFreedVars, varName)
+					}
+				}
+			} else if valueNode.Type == ahoy.NODE_IDENTIFIER && isStringLikeType(valueType) {
+				// `s = t` aliases t's heap string (assignments do not copy).
+				// A tracked local source was escape-marked above and will not
+				// free it, so s takes ownership; a parameter/static/arena
+				// source is a borrow and s must not free it. Keep the
+				// declaration scope when already tracked; a never-tracked
+				// target stays untracked (leak-safe) rather than freeing at
+				// the wrong scope.
+				srcOwned := gen.heapAllocatedVars[valueNode.Value] &&
+					!gen.functionParameters[valueNode.Value] &&
+					gen.varAllocClass[valueNode.Value] != AllocArena
+				if srcOwned {
+					if _, tracked := gen.heapVarScopes[varName]; tracked {
+						delete(gen.autoFreedVars, varName)
+						gen.heapAllocatedVars[varName] = true
+						gen.heapVarTypes[varName] = "string"
+					}
+				} else {
+					delete(gen.heapAllocatedVars, varName)
+					delete(gen.heapVarTypes, varName)
 					delete(gen.heapArrayOwnsStrings, varName)
 				}
 			} else if gen.valueAllocatesString(valueNode) || valueNode.Type == ahoy.NODE_F_STRING || gen.ownedReadNeedsDup(valueNode) || gen.isOwnedStringReturningCall(valueNode) {
@@ -4643,6 +5149,9 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString(node.Value)
 				gen.output.WriteString(";\n")
 				gen.generateSwitchExpression(valueNode, node.Value)
+			} else if gen.emitStructPoppedValue(node.Value, varType, valueNode) {
+				// Struct `pop()`: copy the element out of its heap shell and
+				// release the shell, so the variable owns the payload fields.
 			} else if valueNode.Type == ahoy.NODE_F_STRING && gen.currentFunction != "" {
 				// Bound f-string: the variable owns its copy (tracked as a
 				// fresh string below). emitStringCopy frees an ephemeral
@@ -4700,6 +5209,28 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString(" = ")
 				gen.generateNode(valueNode)
 				gen.output.WriteString(";\n")
+			}
+
+			// A sum value built by one of its constructors owns the string
+			// payload fields the constructor duplicated. Register them for
+			// scope-exit cleanup; a plain copy (`n: Msg = m`) must not be
+			// registered here (it shares the source's strings).
+			baseType := strings.TrimPrefix(strings.TrimSpace(varType), "struct:")
+			if gen.sumStructs[baseType] && valueNode.Type == ahoy.NODE_METHOD_CALL &&
+				len(valueNode.Children) > 0 && valueNode.Children[0] != nil &&
+				valueNode.Children[0].Type == ahoy.NODE_IDENTIFIER &&
+				valueNode.Children[0].Value == baseType {
+				if info := gen.structs[baseType]; info != nil && gen.currentFunction != "" {
+					owned := make(map[string]bool)
+					for _, f := range info.Fields {
+						if isStringLikeType(f.AhoyType) || isStringLikeType(f.Type) {
+							owned[f.Name] = true
+						}
+					}
+					if len(owned) > 0 {
+						gen.registerOwnedStructVar(node.Value, baseType, owned)
+					}
+				}
 			}
 
 			// Track if this variable came from dict access
@@ -5701,23 +6232,53 @@ func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
 	//   MACOS   -> __APPLE__     WEB   -> __EMSCRIPTEN__
 	//   POSIX   -> not _WIN32     UNIX  -> not _WIN32
 	cond := node.Value
-	negated := false
-	if strings.HasPrefix(cond, "!") {
-		negated = true
-		cond = strings.TrimPrefix(cond, "!")
+	// A `when` whose condition is a constant expression (or a named
+	// constant) is folded now. A plain -D flag / platform name still goes
+	// through #ifdef so cross-compilation keeps working.
+	folded := false
+	foldTruth := false
+	if node.Condition != nil {
+		flag := strings.TrimPrefix(cond, "!")
+		_, isNamedConst := gen.constantValues[flag]
+		if cond == "" || (flag != "" && isNamedConst) {
+			truth, ok := gen.evalWhenCondition(node.Condition)
+			if !ok {
+				gen.compileTimeError(node.Condition, "when condition cannot be evaluated at compile time")
+			} else {
+				folded = true
+				foldTruth = truth
+			}
+		}
 	}
-	// Map to C predefined macros. Returns the #ifdef/#ifndef target and
-	// whether the sense must flip (POSIX/UNIX are defined as NOT WINDOWS).
-	target, flip := whenCCondition(cond)
-	if flip {
-		negated = !negated
+
+	negated := false
+	directive := "#ifdef"
+	target := ""
+	if folded {
+		target = "0"
+		if foldTruth {
+			target = "1"
+		}
+		directive = "#if"
+	} else {
+		if strings.HasPrefix(cond, "!") {
+			negated = true
+			cond = strings.TrimPrefix(cond, "!")
+		}
+		// Map to C predefined macros. Returns the #ifdef/#ifndef target and
+		// whether the sense must flip (POSIX/UNIX are defined as NOT WINDOWS).
+		var flip bool
+		target, flip = whenCCondition(cond)
+		if flip {
+			negated = !negated
+		}
+		if negated {
+			directive = "#ifndef"
+		}
 	}
 	gen.writeIndent()
-	if negated {
-		gen.output.WriteString("#ifndef ")
-	} else {
-		gen.output.WriteString("#ifdef ")
-	}
+	gen.output.WriteString(directive)
+	gen.output.WriteString(" ")
 	gen.output.WriteString(target)
 	gen.output.WriteString("\n")
 
@@ -5875,10 +6436,169 @@ func (gen *CodeGenerator) popLoopVarType(loopVar string, old string, had bool) {
 	}
 }
 
+// arenaFreeBuiltins are calls that cannot allocate in the frame arena, so a
+// loop containing only these (plus arithmetic) needs no per-iteration
+// watermark. Anything not listed here is treated as allocating: a false
+// positive costs an optimization, a false negative would grow the arena.
+var arenaFreeBuiltins = map[string]bool{
+	"abs": true, "min": true, "max": true, "clamp": true, "lerp": true,
+	"sign": true, "floor": true, "ceil": true, "round": true, "sqrt": true,
+	"pow": true, "hypot": true, "mod": true, "sin": true, "cos": true,
+	"tan": true, "asin": true, "acos": true, "atan": true, "atan2": true,
+	"fmod": true, "ln": true, "exp": true,
+	"int": true, "float": true, "f32": true,
+	"i8": true, "u8": true, "i16": true, "u16": true,
+	"i32": true, "u32": true, "i64": true, "u64": true,
+	"len": true, "typeof": true, "clock_ms": true, "time_now": true,
+	"rand": true, "rand_range": true,
+	// print/log deliberately absent: printing a dict goes through
+	// format_dict_value, which allocates in the frame arena and relies on
+	// the loop's watermark to reclaim it.
+}
+
+// loopBodyMayAllocateArena reports whether a loop body can allocate in the
+// frame arena. When it cannot, the per-iteration watermark is pure overhead
+// (two calls per element) and is skipped.
+func (gen *CodeGenerator) loopBodyMayAllocateArena(node *ahoy.ASTNode) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Type {
+	case ahoy.NODE_F_STRING, ahoy.NODE_ARRAY_LITERAL, ahoy.NODE_DICT_LITERAL,
+		ahoy.NODE_OBJECT_LITERAL, ahoy.NODE_LAMBDA, ahoy.NODE_SPAWN:
+		return true
+	case ahoy.NODE_BINARY_OP:
+		if node.Value == "+" && strings.Contains(gen.inferType(node), "string") {
+			return true
+		}
+	case ahoy.NODE_CALL:
+		if !arenaFreeBuiltins[node.Value] && !gen.userFunctions[node.Value] {
+			return true
+		}
+	case ahoy.NODE_METHOD_CALL:
+		// Method results may be fresh strings or arena-container copies.
+		// Not worth proving here: numeric hot loops do not call methods.
+		return true
+	}
+	for _, c := range node.Children {
+		if gen.loopBodyMayAllocateArena(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// rangeProvesBuffer reports whether the index expression is exactly the loop
+// variable whose [lo,hi) guard covered this buffer, so the per-element check
+// can be omitted safely.
+func (gen *CodeGenerator) rangeProvesBuffer(name string, indexNode *ahoy.ASTNode) bool {
+	if gen.provenBufferRange == nil || indexNode == nil || indexNode.Type != ahoy.NODE_IDENTIFIER {
+		return false
+	}
+	return gen.provenBufferRange[name] == indexNode.Value
+}
+
+// bodyWritesVariable reports a whole-variable assignment (`a = ...`). An
+// element store (`a[i] = ...`) does not invalidate a range proof.
+func bodyWritesVariable(node *ahoy.ASTNode, name string) bool {
+	if node == nil {
+		return false
+	}
+	if node.Type == ahoy.NODE_ASSIGNMENT {
+		isElementStore := len(node.Children) > 0 &&
+			node.Children[0].Type == ahoy.NODE_ARRAY_ACCESS &&
+			node.Children[0].Value == name
+		if !isElementStore && node.Value == name {
+			return true
+		}
+	}
+	for _, c := range node.Children {
+		if bodyWritesVariable(c, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectProvableBuffers returns the buffers accessed in body as buf[loopVar]
+// and provably in range when the loop runs with 0 <= lo < hi <= buf->length.
+// It bails (returns nil) on anything that breaks the proof: capturing the
+// loop variable (lambda, &i), assigning to it, or shadowing it in a nested
+// loop.
+func (gen *CodeGenerator) collectProvableBuffers(body *ahoy.ASTNode, loopVar string) []string {
+	if body == nil || loopVar == "" {
+		return nil
+	}
+	found := make(map[string]bool)
+	unsafe := false
+	var walk func(n *ahoy.ASTNode)
+	walk = func(n *ahoy.ASTNode) {
+		if n == nil || unsafe {
+			return
+		}
+		switch n.Type {
+		case ahoy.NODE_LAMBDA:
+			unsafe = true
+			return
+		// Any control flow means an access may run for only a sub-range of
+		// the loop. The hoisted guard proves [lo,hi), which would then be a
+		// false positive (a loop over 10 elements that touches a 4-element
+		// buffer only under `if i < 4` is valid). Straight-line bodies are
+		// the exact, safe case; conditional ones keep per-element checks.
+		case ahoy.NODE_IF_STATEMENT, ahoy.NODE_SWITCH_STATEMENT,
+			ahoy.NODE_WHILE_LOOP, ahoy.NODE_FOR_LOOP, ahoy.NODE_FOR_RANGE_LOOP,
+			ahoy.NODE_FOR_COUNT_LOOP, ahoy.NODE_FOR_IN_ARRAY_LOOP,
+			ahoy.NODE_FOR_IN_DICT_LOOP, ahoy.NODE_RETURN_STATEMENT,
+			ahoy.NODE_HALT, ahoy.NODE_NEXT, ahoy.NODE_GOTO_STATEMENT,
+			ahoy.NODE_WHEN_STATEMENT, ahoy.NODE_ASSERT_STATEMENT:
+			unsafe = true
+			return
+		case ahoy.NODE_UNARY_OP:
+			if n.Value == "&" && len(n.Children) == 1 &&
+				n.Children[0].Type == ahoy.NODE_IDENTIFIER && n.Children[0].Value == loopVar {
+				unsafe = true
+				return
+			}
+		case ahoy.NODE_ASSIGNMENT:
+			if n.Value == loopVar {
+				unsafe = true
+				return
+			}
+		case ahoy.NODE_ARRAY_ACCESS:
+			if n.Value != "" && len(n.Children) > 0 {
+				idx := n.Children[0]
+				if idx.Type == ahoy.NODE_IDENTIFIER && idx.Value == loopVar && gen.isBufferVar(n.Value) {
+					found[n.Value] = true
+				}
+			}
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(body)
+	if unsafe || len(found) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(found))
+	for name := range found {
+		if bodyWritesVariable(body, name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 	gen.writeIndent()
 
 	var loopVar string
+	versioned := false
 
 	// Multiple patterns:
 	// 1. Constant range: Value has start, DataType has end, Children[0] is body (old syntax)
@@ -5888,31 +6608,99 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 	if len(node.Children) == 4 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
 		// Pattern 3: New syntax (loop i from 1 to 5 or loop i to 5)
 		loopVar = node.Children[0].Value
+		body := node.Children[3]
 
-		gen.output.WriteString("for (int ")
-		gen.output.WriteString(loopVar)
-		gen.output.WriteString(" = ")
-		gen.generateNode(node.Children[1])
-		gen.output.WriteString("; ")
-		gen.output.WriteString(loopVar)
-		gen.output.WriteString(" < ")
-		gen.generateNode(node.Children[2])
-		gen.output.WriteString("; ")
-		gen.output.WriteString(loopVar)
-		gen.output.WriteString("++) {\n")
+		// Hoisted range guard: when every buffer access in the body is
+		// buf[loopVar], one check proves the whole loop. This removes the
+		// per-element branch (whose fprintf/exit path is what stops the C
+		// compiler from vectorizing the loop).
+		var proven []string
+		if gen.enableBoundsChecking && !gen.skipBoundsCheck {
+			proven = gen.collectProvableBuffers(body, loopVar)
+		}
+		versioned = len(proven) > 0
+		if versioned {
+			loTmp := fmt.Sprintf("__ahoy_lo_%d", gen.varCounter)
+			gen.varCounter++
+			hiTmp := fmt.Sprintf("__ahoy_hi_%d", gen.varCounter)
+			gen.varCounter++
+			gen.output.WriteString("{ int " + loTmp + " = ")
+			gen.generateNode(node.Children[1])
+			gen.output.WriteString("; int " + hiTmp + " = ")
+			gen.generateNode(node.Children[2])
+			gen.output.WriteString(";\n")
+			for _, buf := range proven {
+				gen.writeIndent()
+				gen.output.WriteString("if (" + loTmp + " < " + hiTmp + " && (" + loTmp + " < 0 || " + hiTmp + " > " + gen.nameExpr(buf) + "->length)) {\n")
+				gen.indent++
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: loop range exceeds buffer bounds\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.sourceFilename + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Line: " + strconv.Itoa(node.Line) + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Buffer: " + buf + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Loop range: [%d, %d)\\n\", " + loTmp + ", " + hiTmp + ");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Buffer length: %d\\n\", " + gen.nameExpr(buf) + "->length);\n")
+				gen.writeIndent()
+				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0);\n")
+				gen.indent--
+				gen.writeIndent()
+				gen.output.WriteString("}\n")
+			}
+			gen.writeIndent()
+			gen.output.WriteString("for (int " + loopVar + " = " + loTmp + "; " + loopVar + " < " + hiTmp + "; " + loopVar + "++) {\n")
+		} else {
+			gen.output.WriteString("for (int ")
+			gen.output.WriteString(loopVar)
+			gen.output.WriteString(" = ")
+			gen.generateNode(node.Children[1])
+			gen.output.WriteString("; ")
+			gen.output.WriteString(loopVar)
+			gen.output.WriteString(" < ")
+			gen.generateNode(node.Children[2])
+			gen.output.WriteString("; ")
+			gen.output.WriteString(loopVar)
+			gen.output.WriteString("++) {\n")
+		}
 
 		gen.indent++
+		savedRanges := gen.provenBufferRange
+		if versioned {
+			ranges := make(map[string]string, len(savedRanges)+len(proven))
+			for k, v := range savedRanges {
+				ranges[k] = v
+			}
+			for _, b := range proven {
+				ranges[b] = loopVar
+			}
+			gen.provenBufferRange = ranges
+		}
+		gen.suppressCrashStores++
+		arenaFree := gen.arenaMarksEnabled && !gen.loopBodyMayAllocateArena(body)
+		gen.skipNextScopeMark = arenaFree
+		if arenaFree {
+			gen.arenaFreeRegions++
+		}
 		gen.enterScope()
 		gen.markDeclaredInCurrentScope(loopVar)
 		gen.enterLoopScope()
 		oldLoopType, hadLoopType := gen.pushLoopVarType(loopVar)
-		gen.generateNodeInternal(node.Children[3], false)
+		gen.generateNodeInternal(body, false)
 		gen.popLoopVarType(loopVar, oldLoopType, hadLoopType)
 		gen.exitLoopScope()
 		cleanup := gen.exitScope()
 		if cleanup != "" {
 			gen.output.WriteString(cleanup)
 		}
+		gen.suppressCrashStores--
+		if arenaFree {
+			gen.arenaFreeRegions--
+		}
+		gen.provenBufferRange = savedRanges
 		gen.indent--
 	} else {
 		// Old patterns - generate anonymous loop variable
@@ -5983,6 +6771,11 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 
 	gen.writeIndent()
 	gen.output.WriteString("}\n")
+	if versioned {
+		// Close the guard block opened for the materialized bounds.
+		gen.writeIndent()
+		gen.output.WriteString("}\n")
+	}
 	gen.emitLoopEndLabel()
 }
 
@@ -6561,6 +7354,39 @@ func (gen *CodeGenerator) generateForInDictLoop(node *ahoy.ASTNode) {
 
 func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 	defer func() { gen.inReturnExpr = false }()
+	// A struct returned across a call boundary owns its string fields. Mark
+	// them so an object-literal return duplicates borrowed sources (a sum
+	// constructor's parameter, a literal, ...). Without this, pushing a
+	// constructor result into an array stored a borrowed string and array
+	// teardown freed it (double free / munmap_chunk).
+	savedOwned := gen.pendingOwnedLiteralFields
+	defer func() { gen.pendingOwnedLiteralFields = savedOwned }()
+	if savedOwned == nil && len(node.Children) == 1 {
+		if lit := node.Children[0]; lit != nil && lit.Type == ahoy.NODE_OBJECT_LITERAL && lit.Value != "" {
+			// Only fields the return literal actually sets need duplication.
+			// Marking every string field would strdup inactive sum payloads
+			// (e.g. NUM's unused text) and leak them, because teardown skips
+			// empty strings.
+			owned := make(map[string]bool)
+			for _, prop := range lit.Children {
+				if prop == nil || prop.Type != ahoy.NODE_OBJECT_PROPERTY {
+					continue
+				}
+				if gen.structFieldIsString(lit.Value, prop.Value) {
+					owned[prop.Value] = true
+				}
+			}
+			if len(owned) > 0 {
+				gen.pendingOwnedLiteralFields = owned
+			}
+		}
+	}
+	// A return leaves the function, so it also has to leave (join) the
+	// implicit wait group before any value is evaluated or cleaned up.
+	if gen.currentGoGroupVar != "" {
+		gen.writeIndent()
+		gen.output.WriteString("ahoy_go_leave();\n")
+	}
 	gen.inReturnExpr = true
 	// Mark storage that escapes through the return value: bare names, values
 	// stored into returned literals, and ternary branches. Reads of primitives
@@ -6822,10 +7648,18 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 			// an extra copy (the submit-side strdup owns the allocation).
 			isJobTaskParam := gen.jobTaskFunctions[gen.currentFunction] && gen.functionParameters[v]
 			if isStr && gen.varAllocClass[v] != AllocOwned && !isJobTaskParam {
-				// Promote borrowed/static/unknown-class strings to Owned.
-				gen.output.WriteString("strdup(")
-				gen.generateNode(node.Children[0])
-				gen.output.WriteString(")")
+				if gen.stringReturnOwnedLocally(v) {
+					// A local heap string is owned here and no alias is freed
+					// on this path (markValueDeps protects them), so transfer
+					// it: the caller frees it. Copying here leaked the local
+					// (the escaping mark skipped its cleanup).
+					gen.generateNode(node.Children[0])
+				} else {
+					// Borrowed (parameter/static/arena): promote to Owned.
+					gen.output.WriteString("strdup(")
+					gen.generateNode(node.Children[0])
+					gen.output.WriteString(")")
+				}
 			} else {
 				gen.generateNode(node.Children[0])
 			}
@@ -6899,15 +7733,18 @@ func (gen *CodeGenerator) generateDeferStatement(node *ahoy.ASTNode) {
 
 		// Generate the deferred statement into a temporary buffer
 		savedOutput := gen.output
-		gen.output = strings.Builder{}
+		gen.output = &strings.Builder{}
 		savedIndent := gen.indent
 		gen.indent = 0
+		savedDeferred := gen.inDeferred
+		gen.inDeferred = true
 
 		gen.generateNodeInternal(node.Children[0], true) // Generate as statement
 
 		deferredCode := gen.output.String()
 		gen.output = savedOutput
 		gen.indent = savedIndent
+		gen.inDeferred = savedDeferred
 
 		// Add to deferred statements stack
 		// A defer that mentions a loop counter or a nested-block local cannot run
@@ -7054,7 +7891,7 @@ func (gen *CodeGenerator) isOwnedStringReturningCall(node *ahoy.ASTNode) bool {
 	switch node.Value {
 	case "sprintf", "format", "from_code", "errno_str", "time_format",
 		"path_join", "path_parent", "path_name", "fs_read_text",
-		"clock_string", "cwd", "exe_dir":
+		"clock_string", "cwd", "exe_dir", "ahoy_tasks":
 		return true
 	}
 	return false
@@ -7152,7 +7989,7 @@ func (gen *CodeGenerator) promoteOwnedStringArrayLiteral(varName string, lit *ah
 			continue // the array owns this fresh allocation
 		}
 		gen.writeIndent()
-		fmt.Fprintf(&gen.output, "%s->data[%d] = (intptr_t)strdup((char*)(intptr_t)%s->data[%d]);\n",
+		fmt.Fprintf(gen.output, "%s->data[%d] = (intptr_t)strdup((char*)(intptr_t)%s->data[%d]);\n",
 			varName, i, varName, i)
 	}
 }
@@ -7272,6 +8109,75 @@ func (gen *CodeGenerator) prepareOwnedStructLocals(body *ahoy.ASTNode) {
 	stores(body)
 }
 
+// emitStructPoppedValue handles `v: Struct = arr.pop()` for an array of
+// Ahoy structs. The array stores pointer-sized element shells, so a plain
+// `Struct v = ahoy_array_pop(arr);` is not valid C. Copy the element out,
+// recycle the shell, and mark any string payload fields as owned by v.
+func (gen *CodeGenerator) emitStructPoppedValue(varName, varType string, valueNode *ahoy.ASTNode) bool {
+	if valueNode == nil || valueNode.Type != ahoy.NODE_METHOD_CALL || valueNode.Value != "pop" || len(valueNode.Children) < 1 {
+		return false
+	}
+	if len(valueNode.Children) > 1 && valueNode.Children[1] != nil && len(valueNode.Children[1].Children) > 0 {
+		return false
+	}
+	baseType := strings.TrimPrefix(strings.TrimSpace(varType), "struct:")
+	info := gen.structs[baseType]
+	if info == nil {
+		return false
+	}
+	recv := valueNode.Children[0]
+	recvType := strings.TrimSpace(gen.inferType(recv))
+	if !strings.HasPrefix(recvType, "array[") || !strings.HasSuffix(recvType, "]") {
+		return false
+	}
+	elemType := strings.TrimSpace(recvType[len("array[") : len(recvType)-1])
+	if ahoy.NormalizeReceiverType(elemType) != ahoy.NormalizeReceiverType(baseType) {
+		return false
+	}
+	cType := gen.mapType(baseType)
+	if cType == "" {
+		return false
+	}
+	gen.arrayImpls = true
+	gen.arrayMethods["pop"] = true
+	_, release := gen.structPoolNames(baseType)
+	gen.output.WriteString(cType)
+	gen.output.WriteString(" ")
+	gen.output.WriteString(varName)
+	gen.output.WriteString("; { ")
+	gen.output.WriteString(cType)
+	gen.output.WriteString("* __p = (")
+	gen.output.WriteString(cType)
+	gen.output.WriteString("*)ahoy_array_pop(")
+	gen.generateNodeInternal(recv, false)
+	gen.output.WriteString("); if (__p) { ")
+	gen.output.WriteString(varName)
+	gen.output.WriteString(" = *__p; ")
+	if release != "" {
+		gen.output.WriteString(release)
+		gen.output.WriteString("(__p); ")
+	} else {
+		gen.output.WriteString("free(__p); ")
+	}
+	gen.output.WriteString("} else { memset(&")
+	gen.output.WriteString(varName)
+	gen.output.WriteString(", 0, sizeof(")
+	gen.output.WriteString(varName)
+	gen.output.WriteString(")); } }\n")
+	if gen.currentFunction != "" {
+		owned := make(map[string]bool)
+		for _, f := range info.Fields {
+			if isStringLikeType(f.AhoyType) || isStringLikeType(f.Type) {
+				owned[f.Name] = true
+			}
+		}
+		if len(owned) > 0 {
+			gen.registerOwnedStructVar(varName, baseType, owned)
+		}
+	}
+	return true
+}
+
 // registerOwnedStructVar starts scope cleanup for the tracked string fields
 // of a local struct literal.
 func (gen *CodeGenerator) registerOwnedStructVar(varName, varType string, fields map[string]bool) {
@@ -7332,7 +8238,7 @@ func (gen *CodeGenerator) isOwnedStringExpr(valueNode *ahoy.ASTNode) bool {
 		switch valueNode.Value {
 		case "sprintf", "format", "from_code", "errno_str", "time_format",
 			"path_join", "path_parent", "path_name", "fs_read_text",
-			"clock_string", "cwd", "exe_dir":
+			"clock_string", "cwd", "exe_dir", "ahoy_tasks":
 			return true
 		}
 		return false
@@ -7410,6 +8316,35 @@ func (gen *CodeGenerator) ownedReadNeedsDup(valueNode *ahoy.ASTNode) bool {
 		return false
 	}
 	return gen.heapArrayOwnsStrings[valueNode.Value]
+}
+
+// stringReturnOwnedLocally reports whether a bare string identifier is safe
+// to transfer on return: its value is a heap allocation owned here, not a
+// borrowed parameter, static literal or arena value. Follows declaration /
+// assignment aliases (s: t), so an aliased local still transfers and the
+// returned value is not duplicated. Escaped aliases are protected by
+// markValueDeps, so the transfer cannot dangle.
+func (gen *CodeGenerator) stringReturnOwnedLocally(name string) bool {
+	for depth := 0; depth < 16; depth++ {
+		if name == "" {
+			return false
+		}
+		if gen.functionParameters[name] || gen.isStaticVar(name) {
+			return false
+		}
+		if gen.varAllocClass[name] == AllocArena {
+			return false
+		}
+		if gen.heapAllocatedVars[name] {
+			return true
+		}
+		src, ok := gen.valueBindings[name]
+		if !ok || src == nil || src.Type != ahoy.NODE_IDENTIFIER {
+			return false
+		}
+		name = src.Value
+	}
+	return false
 }
 
 // returnTypeCanHoldString reports whether the current function's return
@@ -7548,7 +8483,7 @@ func (gen *CodeGenerator) promoteArrayStringOwnershipForPush(object, arg *ahoy.A
 	}
 	gen.heapArrayOwnsStrings[name] = true
 	gen.writeIndent()
-	fmt.Fprintf(&gen.output,
+	fmt.Fprintf(gen.output,
 		"{ for (int __i=0; __i<%s->length; __i++) if (%s->types && %s->types[__i]==AHOY_TYPE_STRING && %s->data[__i]) %s->data[__i]=(intptr_t)strdup((char*)(intptr_t)%s->data[__i]); }\n",
 		name, name, name, name, name, name)
 }
@@ -7758,7 +8693,17 @@ func staticPrefix(node *ahoy.ASTNode) string {
 func (gen *CodeGenerator) enterScope() {
 	gen.scopeDepth++
 	gen.scopeDeclared = append(gen.scopeDeclared, map[string]bool{})
-	if gen.arenaMarksEnabled {
+	gen.goOwnerScopes = append(gen.goOwnerScopes, make(map[string]*goRootState))
+	// A loop body that cannot allocate in the frame arena does not need a
+	// per-iteration watermark: there is nothing to reclaim. The skip is
+	// recorded per depth so every rewind path can retarget outward.
+	skipMark := gen.skipNextScopeMark || gen.arenaFreeRegions > 0
+	gen.skipNextScopeMark = false
+	if gen.scopeMarkSkipped == nil {
+		gen.scopeMarkSkipped = make(map[int]bool)
+	}
+	gen.scopeMarkSkipped[gen.scopeDepth] = skipMark
+	if gen.arenaMarksEnabled && !skipMark {
 		// The emitted mark stack is fixed at 64 entries (function top).
 		// Bell peaks at depth 10; abort codegen rather than emitting an
 		// out-of-bounds slot for pathological nesting.
@@ -7768,12 +8713,10 @@ func (gen *CodeGenerator) enterScope() {
 			return
 		}
 		gen.writeIndent()
-		fmt.Fprintf(&gen.output, "__ahoy_marks[%d] = ahoy_arena_mark(__ahoy_frame_arena);\n", gen.scopeDepth)
+		fmt.Fprintf(gen.output, "__ahoy_marks[%d] = ahoy_arena_mark(__ahoy_frame_arena);\n", gen.scopeDepth)
 	}
 }
 
-// markDeclaredInCurrentScope records that a name was declared in the innermost
-// open block, so a later block can tell whether it is still visible.
 func (gen *CodeGenerator) markDeclaredInCurrentScope(name string) {
 	if name == "" || name == "_" || len(gen.scopeDeclared) == 0 {
 		return
@@ -7949,8 +8892,9 @@ func (gen *CodeGenerator) generateEarlyExitCleanupTo(targetDepth int) string {
 		}
 	}
 
-	// Watermark rewind to the target scope (phase 2).
-	if gen.arenaMarksEnabled {
+	// Watermark rewind to the target scope (phase 2). A skipped target has
+	// no watermark and allocated nothing, so there is nothing to restore.
+	if gen.arenaMarksEnabled && !gen.scopeMarkSkipped[targetDepth] {
 		cleanup.WriteString(fmt.Sprintf("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[%d]);\n", targetDepth))
 	}
 
@@ -8065,8 +9009,176 @@ func leadingIdentifierText(expr string) string {
 	return expr[:end]
 }
 
+// goRootState is the per-block hand-off state for one shared object. Spawns
+// are ordered with a tiny internal readers/writer graph:
+//
+//   - a new reader waits for the last writer;
+//   - a new writer waits for the last writer and every reader since it;
+//   - readers with no intervening writer run in parallel.
+//
+// The user never writes a channel or select; `ahoy` on the call is enough.
+type goRootState struct {
+	lastWriter string
+	readers    []string
+}
+
+type resultFree struct {
+	name string
+	typ  string
+}
+
+func (gen *CodeGenerator) lookupGoRoot(root string) *goRootState {
+	if root == "" {
+		return nil
+	}
+	for i := len(gen.goOwnerScopes) - 1; i >= 0; i-- {
+		if s, ok := gen.goOwnerScopes[i][root]; ok {
+			return s
+		}
+	}
+	return nil
+}
+
+// goDepsFor returns the task handles a new access must wait for.
+func (gen *CodeGenerator) goDepsFor(root string, write bool) []string {
+	s := gen.lookupGoRoot(root)
+	if s == nil {
+		return nil
+	}
+	var out []string
+	if s.lastWriter != "" {
+		out = append(out, s.lastWriter)
+	}
+	if write {
+		for _, r := range s.readers {
+			dup := false
+			for _, o := range out {
+				if o == r {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
+}
+
+// emitGoHandleClears invalidates every task handle after a group join. The
+// join waited for all group tasks, so handles are dead; nulling them on this
+// path lets the runtime release task records without leaving dangling
+// handles for later dependencies. On paths where the join did not execute,
+// these assignments do not run and the handles stay valid.
+func (gen *CodeGenerator) emitGoHandleClears() {
+	for _, h := range gen.currentGoHandles {
+		gen.writeIndent()
+		gen.output.WriteString(h)
+		gen.output.WriteString(" = NULL;\n")
+	}
+}
+
+func (gen *CodeGenerator) goHandleClearCode(indent string) string {
+	var b strings.Builder
+	for _, h := range gen.currentGoHandles {
+		b.WriteString(indent)
+		b.WriteString(h)
+		b.WriteString(" = NULL;\n")
+	}
+	return b.String()
+}
+
+// emitWaitForRoots waits only for tasks that currently touch the roots a
+// statement reads/writes. Independent tasks keep running.
+func (gen *CodeGenerator) emitWaitForRoots(roots []string) {
+	var handles []string
+	seen := map[string]bool{}
+	add := func(h string) {
+		if h == "" || seen[h] {
+			return
+		}
+		seen[h] = true
+		handles = append(handles, h)
+	}
+	for _, root := range roots {
+		s := gen.lookupGoRoot(root)
+		if s == nil {
+			continue
+		}
+		add(s.lastWriter)
+		for _, r := range s.readers {
+			add(r)
+		}
+	}
+	if len(handles) == 0 {
+		return
+	}
+	id := gen.varCounter
+	gen.varCounter++
+	name := fmt.Sprintf("__ahoy_wait_handles_%d", id)
+	gen.writeIndent()
+	gen.output.WriteString("void* ")
+	gen.output.WriteString(name)
+	gen.output.WriteString("[")
+	gen.output.WriteString(strconv.Itoa(len(handles)))
+	gen.output.WriteString("]; ")
+	for i, h := range handles {
+		gen.output.WriteString(name)
+		gen.output.WriteString("[")
+		gen.output.WriteString(strconv.Itoa(i))
+		gen.output.WriteString("] = ")
+		gen.output.WriteString(h)
+		gen.output.WriteString("; ")
+	}
+	gen.output.WriteString("ahoy_go_wait_handles(")
+	gen.output.WriteString(name)
+	gen.output.WriteString(", ")
+	gen.output.WriteString(strconv.Itoa(len(handles)))
+	gen.output.WriteString(");\n")
+}
+
+func (gen *CodeGenerator) goRecordAccess(root string, write bool, handle string) {
+	if root == "" || handle == "" || len(gen.goOwnerScopes) == 0 {
+		return
+	}
+	s := gen.goOwnerScopes[len(gen.goOwnerScopes)-1][root]
+	if s == nil {
+		s = &goRootState{}
+		gen.goOwnerScopes[len(gen.goOwnerScopes)-1][root] = s
+	}
+	if write {
+		s.lastWriter = handle
+		s.readers = nil
+		return
+	}
+	s.readers = append(s.readers, handle)
+}
+
+// emitSpawnJoinForEarlyExit joins tasks before a halt/next skips block
+// cleanup. Joining the whole function group is safe and keeps the rule simple:
+// once anything in the function has spawned, an early loop exit synchronizes
+// before locals are freed.
+func (gen *CodeGenerator) emitSpawnJoinForEarlyExit() {
+	if gen.currentGoGroupVar == "" || len(gen.spawnScopes) == 0 {
+		return
+	}
+	gen.writeIndent()
+	gen.output.WriteString("ahoy_go_join_current();\n")
+	gen.emitGoHandleClears()
+}
+
 func (gen *CodeGenerator) exitScope() string {
 	var cleanup strings.Builder
+
+	// Tasks spawned in this block must finish before the block's locals are
+	// freed. The function body (depth 0) is handled by the function-end join,
+	// which already runs before function cleanup.
+	if gen.scopeDepth > 0 && gen.spawnScopes[gen.scopeDepth] && gen.currentGoGroupVar != "" {
+		cleanup.WriteString("    ahoy_go_join_current();\n")
+		cleanup.WriteString(gen.goHandleClearCode("    "))
+		delete(gen.spawnScopes, gen.scopeDepth)
+	}
 
 	// Run any deferred statements written in this block now, while the names
 	// they mention are still in scope. LIFO within the block.
@@ -8081,6 +9193,14 @@ func (gen *CodeGenerator) exitScope() string {
 			kept = append(kept, d)
 		}
 		gen.deferredStatements = kept
+		if len(flushed) > 0 && gen.currentGoGroupVar != "" {
+			// A block defer may read data a task owns. It runs after this
+			// block's locals/joins; finish every live task first, then the
+			// deferred code can safely read and the runtime may release
+			// task records.
+			cleanup.WriteString("    ahoy_go_join_current();\n")
+			cleanup.WriteString(gen.goHandleClearCode("    "))
+		}
 		for i := len(flushed) - 1; i >= 0; i-- {
 			cleanup.WriteString(flushed[i].code)
 		}
@@ -8134,13 +9254,19 @@ func (gen *CodeGenerator) exitScope() string {
 	// Watermark rewind for this scope (phase 2). Emitted into the block's
 	// cleanup so it runs on both fall-through and (via early-exit helpers)
 	// break/continue/return paths.
-	if gen.arenaMarksEnabled {
+	if gen.arenaMarksEnabled && !gen.scopeMarkSkipped[gen.scopeDepth] {
+		// A skipped scope allocated nothing, so it has no watermark to
+		// restore; emitting an outer rewind here would run per iteration.
 		cleanup.WriteString(fmt.Sprintf("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[%d]);\n", gen.scopeDepth))
 	}
+	delete(gen.scopeMarkSkipped, gen.scopeDepth)
 
 	gen.scopeDepth--
 	if len(gen.scopeDeclared) > 0 {
 		gen.scopeDeclared = gen.scopeDeclared[:len(gen.scopeDeclared)-1]
+	}
+	if len(gen.goOwnerScopes) > 1 {
+		gen.goOwnerScopes = gen.goOwnerScopes[:len(gen.goOwnerScopes)-1]
 	}
 	return cleanup.String()
 }
@@ -8248,13 +9374,30 @@ func (gen *CodeGenerator) structPtrStructFields(info *StructInfo) []structPtrFie
 }
 
 // generateFreeCodeForVar generates the appropriate free() code for a variable based on its type
+// freeCodeForTemp renders the same teardown as generateFreeCodeForVar but for
+// a temporary C variable holding an old binding (used by the conditional
+// `a = b` rebind free). The name-keyed ownership maps are projected from the
+// original variable and removed afterwards.
+func (gen *CodeGenerator) freeCodeForTemp(fromVar, tmp, varType string) string {
+	gen.heapVarTypes[tmp] = varType
+	gen.varAllocClass[tmp] = gen.varAllocClass[fromVar]
+	gen.heapArrayOwnsStrings[tmp] = gen.heapArrayOwnsStrings[fromVar]
+	code := gen.generateFreeCodeForVar(tmp, varType)
+	delete(gen.heapVarTypes, tmp)
+	delete(gen.varAllocClass, tmp)
+	delete(gen.heapArrayOwnsStrings, tmp)
+	return code
+}
+
 func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string) string {
 	// A tracked local struct value owns only its listed string fields; the
 	// struct itself lives on the C stack and must never be free()d.
 	if gen.ownedStructVars[varName] {
 		var b strings.Builder
 		for _, field := range gen.ownedStructFields[varName] {
-			fmt.Fprintf(&b, "    if (%s.%s) free(%s.%s);\n", varName, field, varName, field)
+			// Empty strings may be the struct's static default (inactive sum
+			// payload); freeing one aborts. Non-empty fields are heap.
+			fmt.Fprintf(&b, "    if (%s.%s && %s.%s[0]) free(%s.%s);\n", varName, field, varName, field, varName, field)
 		}
 		return b.String()
 	}
@@ -8741,6 +9884,11 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 }
 
 func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
+	// Compile-time reflection folds to a literal; it has no runtime cost.
+	if lit, ok := gen.reflectLiteral(node); ok {
+		gen.output.WriteString(lit)
+		return
+	}
 	// Foreign (C) calls: f-strings passed as args must be Owned, not arena,
 	// because the C callee may retain them past the statement.
 	if _, ok := gen.cFunctionNames[node.Value]; ok {
@@ -8974,6 +10122,59 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 			gen.output.WriteString(")->length")
 			return
 		}
+		return
+	case "ahoy_wait":
+		// Explicit early join for the implicit per-function wait group.
+		// Spawns are also joined at every return and at function end.
+		// With an argument: bounded join. On expiry the group is cancelled
+		// and the process aborts with the outstanding tasks listed (there is
+		// no safe "timed out, keep going": the writes are still in flight).
+		gen.useSpawn = true
+		if len(node.Children) > 0 {
+			if len(gen.currentGoHandles) == 0 {
+				gen.output.WriteString("ahoy_go_wait_current((long long)(")
+				gen.generateNode(node.Children[0])
+				gen.output.WriteString("), ")
+				gen.output.WriteString(strconv.Quote(gen.currentFile))
+				gen.output.WriteString(", ")
+				gen.output.WriteString(strconv.Itoa(node.Line))
+				gen.output.WriteString(")")
+				return
+			}
+			gen.output.WriteString("({ ahoy_go_wait_current((long long)(")
+			gen.generateNode(node.Children[0])
+			gen.output.WriteString("), ")
+			gen.output.WriteString(strconv.Quote(gen.currentFile))
+			gen.output.WriteString(", ")
+			gen.output.WriteString(strconv.Itoa(node.Line))
+			gen.output.WriteString("); ")
+			for _, h := range gen.currentGoHandles {
+				gen.output.WriteString(h)
+				gen.output.WriteString(" = NULL; ")
+			}
+			gen.output.WriteString("0; })")
+			return
+		}
+		if len(gen.currentGoHandles) == 0 {
+			gen.output.WriteString("ahoy_go_join_current()")
+		} else {
+			gen.output.WriteString("({ ahoy_go_join_current(); ")
+			for _, h := range gen.currentGoHandles {
+				gen.output.WriteString(h)
+				gen.output.WriteString(" = NULL; ")
+			}
+			gen.output.WriteString("0; })")
+		}
+		return
+	case "ahoy_task_count":
+		// Outstanding tasks in the current implicit group.
+		gen.useSpawn = true
+		gen.output.WriteString("ahoy_go_task_count()")
+		return
+	case "ahoy_tasks":
+		// Human-readable snapshot of the current group (debugging aid).
+		gen.useSpawn = true
+		gen.output.WriteString("ahoy_go_tasks_report()")
 		return
 	case "jobs":
 		gen.useJobs = true
@@ -9571,7 +10772,11 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 			}
 		}
 
-		gen.output.WriteString("; exit(1); })")
+		gen.output.WriteString("; ahoy_fatal_exit_at(")
+		gen.output.WriteString(strconv.Quote(gen.currentFile))
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString("); })")
 		return
 
 	case "sprintf", "format":
@@ -10470,21 +11675,21 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 			n := gen.varCounter
 			gen.varCounter++
 			gen.output.WriteString("({ AhoyFn _ahfn_a_")
-			fmt.Fprintf(&gen.output, "%d", n)
+			fmt.Fprintf(gen.output, "%d", n)
 			gen.output.WriteString(" = (")
 			gen.generateNode(node.Children[0])
 			gen.output.WriteString("); AhoyFn _ahfn_b_")
-			fmt.Fprintf(&gen.output, "%d", n)
+			fmt.Fprintf(gen.output, "%d", n)
 			gen.output.WriteString(" = (")
 			gen.generateNode(node.Children[1])
 			gen.output.WriteString("); (_ahfn_a_")
-			fmt.Fprintf(&gen.output, "%d", n)
+			fmt.Fprintf(gen.output, "%d", n)
 			gen.output.WriteString(".fn == _ahfn_b_")
-			fmt.Fprintf(&gen.output, "%d", n)
+			fmt.Fprintf(gen.output, "%d", n)
 			gen.output.WriteString(".fn && _ahfn_a_")
-			fmt.Fprintf(&gen.output, "%d", n)
+			fmt.Fprintf(gen.output, "%d", n)
 			gen.output.WriteString(".env == _ahfn_b_")
-			fmt.Fprintf(&gen.output, "%d", n)
+			fmt.Fprintf(gen.output, "%d", n)
 			gen.output.WriteString(".env); })")
 			return
 		}
@@ -10569,7 +11774,7 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 				renderConcatSide := func(n *ahoy.ASTNode, isStr bool) string {
 					savedOutput := gen.output
 					savedIndent := gen.indent
-					gen.output = strings.Builder{}
+					gen.output = &strings.Builder{}
 					gen.indent = 0
 					if isStr {
 						gen.generateNode(n)
@@ -10999,7 +12204,7 @@ func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 	// but need special handling if they're initialized with function calls
 	if gen.currentFunction == "" {
 		savedOutput := gen.output
-		gen.output = strings.Builder{}
+		gen.output = &strings.Builder{}
 
 		// For hot reload: generate getter function instead of const global
 		// Store the constant info for later generation
@@ -11033,7 +12238,7 @@ func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 		if isSimpleValue || canCompute {
 			// For hot reload: generate getter function instead of const global
 			savedOutput := gen.output
-			gen.output = strings.Builder{}
+			gen.output = &strings.Builder{}
 
 			gen.recordConstantGetterOrder(constName)
 			gen.globalConstantGetters[constName] = ConstantInfo{
@@ -11141,6 +12346,43 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	args := node.Children[1]
 	methodName := node.Value
 
+	// Reflection builtins fold in method form too: x.type_name(),
+	// reflect.member_count(E), Node.field_count(). Build a synthetic call so
+	// there is one evaluator. The `reflect` namespace is a marker, not an
+	// argument: it makes compile-time calls obvious at the call site and
+	// gives editors a stable completion prefix.
+	if isReflectBuiltin(methodName) {
+		var all []*ahoy.ASTNode
+		if !(object.Type == ahoy.NODE_IDENTIFIER && object.Value == "reflect") {
+			all = append(all, object)
+		}
+		if args != nil {
+			all = append(all, args.Children...)
+		}
+		call := &ahoy.ASTNode{Type: ahoy.NODE_CALL, Value: methodName, Children: all, Line: node.Line}
+		if lit, ok := gen.reflectLiteral(call); ok {
+			gen.output.WriteString(lit)
+			return
+		}
+	}
+
+	// Namespaced stdlib calls: math.tan(x), file.exists(p), rand.range(a,b).
+	// Reuse the ordinary call emitter with the canonical stdlib name so all
+	// usage tracking, header emission and argument handling stay in one place.
+	if object.Type == ahoy.NODE_IDENTIFIER {
+		if canonical, ok := ahoy.StdlibNamespaceFunction(object.Value, methodName); ok {
+			var callArgs []*ahoy.ASTNode
+			if args != nil {
+				callArgs = args.Children
+			}
+			gen.generateCall(&ahoy.ASTNode{
+				Type: ahoy.NODE_CALL, Value: canonical,
+				Children: callArgs, Line: node.Line, Column: node.Column,
+			})
+			return
+		}
+	}
+
 	// Handle dump_struct - returns type information as a string constant
 	if methodName == "dump_struct" {
 		objectType := gen.inferType(object)
@@ -11189,12 +12431,18 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	if object.Type == ahoy.NODE_IDENTIFIER && gen.inferType(object) == "pool" {
 		gen.useJobs = true
 		switch methodName {
-		case "parfor":
-			// parfor|lo, hi, &chunk| chunks [lo,hi) across the pool's
+		case "parloop":
+			// parloop|lo, hi, &chunk| chunks [lo,hi) across the pool's
 			// workers and waits: chunk(start, end) must only touch its own
 			// range (no shared container mutation, no GL). Each chunk call
 			// gets a distinct slice; count is the pool's thread count.
-			gen.emitJobParFor(object.Value, args)
+			gen.emitJobParLoop(object.Value, args, false)
+			return
+		case "parloop_retry":
+			// parloop_retry|lo, hi, &chunk, attempts[, ctx]| re-runs chunks
+			// that returned false, up to `attempts` total attempts, and
+			// yields true when every chunk eventually succeeded.
+			gen.emitJobParLoop(object.Value, args, true)
 			return
 		case "run":
 			// v2 (S3 7.4): p.run|fn, a0, a1, ...| runs one multi-argument
@@ -12086,7 +13334,7 @@ func (gen *CodeGenerator) generateLambdaValue(node *ahoy.ASTNode) {
 	savedOutput := gen.output
 	savedIndent := gen.indent
 	savedCaptures := gen.closureCaptures
-	gen.output = strings.Builder{}
+	gen.output = &strings.Builder{}
 	gen.indent = 0
 	gen.closureCaptures = map[string]string{}
 	// The thunk's C parameters are p0, p1, ...; the body uses the source names.
@@ -12618,7 +13866,9 @@ func (gen *CodeGenerator) isBufferVar(name string) bool {
 // "f32" reads float bits, "int" reads int32.
 func (gen *CodeGenerator) generateBufferRead(node *ahoy.ASTNode, objExpr string, arrayName string, elem string) {
 	cStruct := bufferCStruct(elem)
-	if gen.enableBoundsChecking && !gen.skipBoundsCheck {
+	// A hoisted loop guard (see collectProvableBuffers) already proved this
+	// exact index in range for this buffer; emit the unchecked load.
+	if gen.enableBoundsChecking && !gen.skipBoundsCheck && !gen.rangeProvesBuffer(arrayName, node.Children[0]) {
 		gen.output.WriteString("({ ")
 		gen.output.WriteString("int __idx = ")
 		gen.generateNode(node.Children[0])
@@ -12640,7 +13890,7 @@ func (gen *CodeGenerator) generateBufferRead(node *ahoy.ASTNode, objExpr string,
 		gen.output.WriteString("\\n\"); ")
 		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-		gen.output.WriteString("exit(1); } ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
 		gen.output.WriteString("__b->data[__idx]; })")
 		return
 	}
@@ -12686,7 +13936,7 @@ func (gen *CodeGenerator) generateStringIndex(node *ahoy.ASTNode, objExpr string
 	gen.output.WriteString("\\n\"); ")
 	gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 	gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __n - 1); ")
-	gen.output.WriteString("exit(1); } __s[__idx]; })")
+	gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } __s[__idx]; })")
 }
 
 // charTarget reports whether a variable name currently holds a char:
@@ -12873,7 +14123,7 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 		gen.output.WriteString("\\n\"); ")
 		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __arr->length - 1); ")
-		gen.output.WriteString("exit(1); ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); ")
 		gen.output.WriteString("} ")
 
 		// Check if we know the element type
@@ -13037,7 +14287,7 @@ func (gen *CodeGenerator) generateChainedArrayAccess(node *ahoy.ASTNode) {
 				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Buffer bounds violation\\n\"); ")
 				gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 				gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-				gen.output.WriteString("exit(1); } ")
+				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
 				gen.output.WriteString("__b->data[__idx]; })")
 				return
 			}
@@ -13123,7 +14373,7 @@ func (gen *CodeGenerator) generateChainedArrayAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Buffer bounds violation\\n\"); ")
 				gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
 				gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-				gen.output.WriteString("exit(1); } ")
+				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
 				gen.output.WriteString("__b->data[__idx] = (")
 				gen.output.WriteString(bufferCarith(elemS))
 				gen.output.WriteString(")(")
@@ -13593,6 +14843,13 @@ func (gen *CodeGenerator) mapType(langType string) string {
 
 func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 	switch node.Type {
+	case ahoy.NODE_SPAWN:
+		// As a declaration value (`r: ahoy f(...)`) the spawn carries the
+		// callee's single return type; as a statement it is ignored.
+		if rets := gen.functionReturnTypes[node.Value]; len(rets) == 1 {
+			return rets[0]
+		}
+		return "void"
 	case ahoy.NODE_IS_LIST:
 		return "bool"
 	case ahoy.NODE_TYPE_PROPERTY:
@@ -13632,6 +14889,11 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		return "struct"
 	case ahoy.NODE_CALL:
+		// Reflection builtins fold to literals; give them their real type so
+		// a folded string is not printed through %d.
+		if rt := ahoy.ReflectionReturnType(node.Value); rt != "" {
+			return rt
+		}
 		// Infer return type of function calls
 		if td, ok := gen.cFuncPtrTypedefVar(node.Value); ok {
 			return td.ReturnType
@@ -13642,6 +14904,15 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		if node.Value == "jobs" {
 			return "pool"
+		}
+		if node.Value == "ahoy_wait" {
+			return "void"
+		}
+		if node.Value == "ahoy_task_count" {
+			return "int"
+		}
+		if node.Value == "ahoy_tasks" {
+			return "string"
 		}
 		if node.Value == "sprintf" {
 			return "string"
@@ -13754,10 +15025,30 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		return "int"
 	case ahoy.NODE_METHOD_CALL:
+		// A namespaced stdlib call has the return type of its canonical func.
+		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
+			if canonical, ok := ahoy.StdlibNamespaceFunction(node.Children[0].Value, node.Value); ok {
+				if rt := stdlibReturnType(canonical); rt != "" {
+					return rt
+				}
+			}
+		}
+		// Compile-time reflection through the `reflect` namespace folds to a
+		// literal; give it the literal's type so format selection is correct.
+		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER &&
+			node.Children[0].Value == "reflect" {
+			if rt := ahoy.ReflectionReturnType(node.Value); rt != "" {
+				return rt
+			}
+		}
 		// Job pool methods
 		if node.Value == "submit" && len(node.Children) > 0 &&
 			gen.inferType(node.Children[0]) == "pool" {
 			return "job"
+		}
+		if node.Value == "parloop_retry" && len(node.Children) > 0 &&
+			gen.inferType(node.Children[0]) == "pool" {
+			return "bool"
 		}
 		if node.Value == "drain" && len(node.Children) > 0 &&
 			gen.inferType(node.Children[0]) == "pool" {
@@ -13806,10 +15097,20 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 				if types, exists := gen.functionReturnTypes[mangled]; exists && len(types) > 0 {
 					return types[0]
 				}
-				if e, ok2 := gen.methodTable[ahoy.NormalizeReceiverType(gen.inferType(node.Children[0]))][node.Value]; ok2 {
-					if len(e.Sig.ReturnTypes) > 0 {
-						return e.Sig.ReturnTypes[0]
+				// Associated function on a type name: inferType(receiver)
+				// is "int" because the receiver is a type, not a variable.
+				// Resolve the method table by the type spelling instead.
+				recvKey := ahoy.NormalizeReceiverType(gen.inferType(node.Children[0]))
+				if node.Children[0].Type == ahoy.NODE_IDENTIFIER {
+					name := node.Children[0].Value
+					if _, isStruct := gen.structs[name]; isStruct {
+						recvKey = ahoy.NormalizeReceiverType(name)
+					} else if _, isEnum := gen.enums[name]; isEnum {
+						recvKey = ahoy.NormalizeReceiverType(name)
 					}
+				}
+				if e, ok2 := gen.methodTable[recvKey][node.Value]; ok2 && e.Sig != nil && len(e.Sig.ReturnTypes) > 0 {
+					return e.Sig.ReturnTypes[0]
 				}
 			}
 		}
@@ -13895,7 +15196,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			return "array"
 		}
 		// Array methods that return int
-		if node.Value == "sum" || node.Value == "pop" ||
+		if node.Value == "total" || node.Value == "pop" ||
 			node.Value == "pick" || node.Value == "has" ||
 			node.Value == "count_if" || node.Value == "find_index" {
 			return "int"
@@ -14509,7 +15810,7 @@ func (gen *CodeGenerator) isConstantOrEnum(name string) bool {
 
 func (gen *CodeGenerator) nodeToString(node *ahoy.ASTNode) string {
 	oldOutput := gen.output
-	gen.output = strings.Builder{}
+	gen.output = &strings.Builder{}
 	gen.generateNodeInternal(node, false)
 	result := gen.output.String()
 	gen.output = oldOutput
@@ -16173,6 +17474,8 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 		return node.Value
 	case ahoy.NODE_STRING:
 		return fmt.Sprintf("\"%s\"", node.Value)
+	case ahoy.NODE_NULL_LITERAL:
+		return "NULL"
 	case ahoy.NODE_BOOLEAN:
 		if node.Value == "true" {
 			return "true"
@@ -16698,7 +18001,7 @@ func (gen *CodeGenerator) writeTypeEnumToStringHelper() {
 // Generate signal handler for crash reporting.
 //
 // Generated code records the current Ahoy file/line/function in the globals
-// below before every statement (debug builds; see emitCrashLocation). The
+// below before every statement (debug builds; see emitStatementLocation). The
 // handler reads them back, so a segfault reports the exact Ahoy location
 // instead of a generic message. All handler output uses write(), never
 // fprintf/malloc, because almost nothing is async-signal-safe. After
@@ -16950,7 +18253,7 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 	gen.includes["time.h"] = true // For shuffle
 
 	// Use stdlib definitions for standard array methods
-	stdlibMethods := []string{"length", "push", "pop", "sum", "has", "sort", "sort_strings", "reverse", "shuffle", "pick", "fill", "remove"}
+	stdlibMethods := []string{"length", "push", "pop", "total", "has", "sort", "sort_strings", "reverse", "shuffle", "pick", "fill", "remove"}
 	for _, method := range stdlibMethods {
 		if gen.arrayMethods[method] {
 			if stdlibFunc, ok := ArrayMethods[method]; ok {
@@ -17022,6 +18325,7 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 
 	// print_string_array helper - formats string array for printing
 	if gen.arrayMethods["print_string_array"] {
+		gen.funcForwardDecls.WriteString("char* print_string_array_helper(AhoyArray* arr);\n")
 		gen.funcDecls.WriteString("char* print_string_array_helper(AhoyArray* arr) {\n")
 		gen.funcDecls.WriteString("    if (arr == NULL || arr->length == 0) return strdup(\"[]\");\n")
 		gen.funcDecls.WriteString("    char* buffer = malloc(4096);\n")
@@ -17807,6 +19111,14 @@ func (gen *CodeGenerator) getValueType(node *ahoy.ASTNode) string {
 			return node.Value
 		}
 		return "int"
+	case ahoy.NODE_METHOD_CALL:
+		// A call returning a struct must be tagged as a struct when the
+		// result is pushed into an array. Without this, `xs.push(Msg.TEXT(..))`
+		// stored a pointer tagged AHOY_TYPE_INT and teardown misread it.
+		if t := gen.inferType(node); t != "" {
+			return t
+		}
+		return "int"
 	case ahoy.NODE_IDENTIFIER:
 		// Check if identifier is a variable with a known type
 		if varType, exists := gen.variables[node.Value]; exists {
@@ -17877,6 +19189,10 @@ func (gen *CodeGenerator) getValueType(node *ahoy.ASTNode) string {
 				cType != "int" && cType != "double" && cType != "char*" && cType != "bool" {
 				return rt
 			}
+		}
+		// User function returning a struct (e.g. a sum constructor wrapper).
+		if t := gen.inferType(node); t != "" {
+			return t
 		}
 		return "int"
 	default:
@@ -19580,7 +20896,11 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 
 			// If not explicitly set, use default value or type default
 			if !fieldSet {
-				if gen.pendingOwnedLiteralFields[field.Name] &&
+				if ahoy.IsFunctionType(field.AhoyType) && (field.DefaultValue == "" || field.DefaultValue == "NULL") {
+					// Inactive sum payloads may leave a function field unset.
+					// A null function value is an {code,env} pair, not NULL.
+					gen.output.WriteString("(AhoyFn){0, 0}")
+				} else if gen.pendingOwnedLiteralFields[field.Name] &&
 					(isStringLikeType(field.AhoyType) || isStringLikeType(field.Type)) {
 					// The field takes part in scope-exit teardown, so even its
 					// zero value must be a private heap copy.
@@ -20112,6 +21432,467 @@ func (gen *CodeGenerator) jobResultExpr(callExpr, jobName string) string {
 	return callExpr
 }
 
+// collectSpawnHandleVars returns the task-handle locals needed by writer
+// spawns in this function body (nested functions/lambdas excluded). The
+// declarations are hoisted to the function prologue so a reader outside a
+// `when` branch can still refer to a handle that the compiled-out branch
+// would have set (it stays NULL, so no dependency is recorded).
+func (gen *CodeGenerator) collectSpawnHandleVars(node *ahoy.ASTNode) []string {
+	set := make(map[string]bool)
+	var walk func(n *ahoy.ASTNode)
+	walk = func(n *ahoy.ASTNode) {
+		if n == nil {
+			return
+		}
+		if n.Type == ahoy.NODE_FUNCTION || n.Type == ahoy.NODE_LAMBDA {
+			return
+		}
+		if n.Type == ahoy.NODE_SPAWN {
+			if h := gen.spawnHandleVars[n]; h != "" {
+				set[h] = true
+			}
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(node)
+	out := make([]string, 0, len(set))
+	for h := range set {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// generateResultSpawnDeclaration emits `r: ahoy f(args)`: the variable is
+// declared, the task writes f's single return value into it, and the normal
+// auto-join on the first read makes it visible. Owned strings/arrays/dicts
+// are registered for the usual scope cleanup.
+func (gen *CodeGenerator) generateResultSpawnDeclaration(node *ahoy.ASTNode) {
+	if gen.hasError {
+		return
+	}
+	if node == nil || len(node.Children) != 1 || node.Children[0] == nil {
+		return
+	}
+	// Top-level code runs in main() without a per-function tracking reset;
+	// lazily provide the maps the declaration path writes.
+	if gen.functionVars == nil {
+		gen.functionVars = make(map[string]string)
+	}
+	if gen.scopeDeclared == nil {
+		gen.scopeDeclared = []map[string]bool{{}}
+	}
+	if gen.declaredFunctionVars == nil {
+		gen.declaredFunctionVars = make(map[string]bool)
+	}
+	if gen.varAllocClass == nil {
+		gen.varAllocClass = make(map[string]AllocationClass)
+	}
+	if gen.heapVarScopes == nil {
+		gen.heapVarScopes = make(map[string]int)
+	}
+	if gen.heapVarTypes == nil {
+		gen.heapVarTypes = make(map[string]string)
+	}
+	if gen.scopeAllocations == nil {
+		gen.scopeAllocations = make(map[int][]string)
+	}
+	if gen.heapArrayOwnsStrings == nil {
+		gen.heapArrayOwnsStrings = make(map[string]bool)
+	}
+	if gen.functionParameters == nil {
+		gen.functionParameters = make(map[string]bool)
+	}
+	if node.Value == "" || node.Value == "_" {
+		fmt.Fprintf(os.Stderr, "error: result spawn needs a named variable (line %d)\n", node.Line)
+		gen.hasError = true
+		return
+	}
+	if node.IsStatic {
+		fmt.Fprintf(os.Stderr, "error: result spawn cannot be static (line %d); bind the result in a normal local\n", node.Line)
+		gen.hasError = true
+		return
+	}
+	spawn := node.Children[0]
+	if len(spawn.Children) == 0 || spawn.Children[0] == nil {
+		return
+	}
+	call := spawn.Children[0]
+	name := call.Value
+	rets := gen.functionReturnTypes[name]
+	if len(rets) != 1 || rets[0] == "" || rets[0] == "void" {
+		fmt.Fprintf(os.Stderr, "error: result spawn of '%s' needs exactly one return value (line %d)\n", name, node.Line)
+		gen.hasError = true
+		return
+	}
+	retType := rets[0]
+	retC := gen.mapType(retType)
+	if node.DataType != "" && gen.mapType(node.DataType) != retC {
+		fmt.Fprintf(os.Stderr, "error: result spawn variable '%s' is %s but '%s' returns %s (line %d)\n",
+			node.Value, node.DataType, name, retType, node.Line)
+		gen.hasError = true
+		return
+	}
+
+	gen.writeIndent()
+	gen.output.WriteString(retC)
+	gen.output.WriteString(" ")
+	gen.output.WriteString(node.Value)
+	gen.output.WriteString(";\n")
+
+	gen.declaredFunctionVars[node.Value] = true
+	gen.markDeclaredInCurrentScope(node.Value)
+	gen.functionVars[node.Value] = retType
+	gen.varDeclIndent[node.Value] = gen.indent
+	if strings.HasPrefix(retType, "array[") {
+		elem := strings.TrimSuffix(strings.TrimPrefix(retType, "array["), "]")
+		gen.arrayElementTypes[node.Value] = elem
+		if strings.HasPrefix(elem, "array[") {
+			gen.array2DElementTypes[node.Value] = strings.TrimSuffix(strings.TrimPrefix(elem, "array["), "]")
+		}
+	}
+
+	switch {
+	case isStringLikeType(retType), strings.HasPrefix(retType, "array"),
+		strings.HasPrefix(retType, "dict"), strings.HasPrefix(retType, "buffer"):
+		gen.varAllocClass[node.Value] = AllocOwned
+		// Top-level main has no scope-exit cleanup pass; keep the value
+		// (bounded to process lifetime) rather than panic on uninitialised
+		// function-local tracking maps.
+		if gen.currentFunction == "" && gen.scopeDepth == 0 {
+			// Top-level main has no scope-exit cleanup pass; free at main exit.
+			gen.topLevelResultFrees = append(gen.topLevelResultFrees, resultFree{name: node.Value, typ: retType})
+		} else {
+			// Function locals and top-level block locals are freed by the
+			// normal scope/function cleanup after the enclosing join.
+			gen.registerHeapAllocation(node.Value, retType)
+			if _, isStrArray := gen.stringArrayElem(node.Value); isStrArray {
+				gen.heapArrayOwnsStrings[node.Value] = true
+			}
+		}
+	}
+
+	gen.writeIndent()
+	gen.generateSpawnEx(spawn, node.Value, retC)
+	gen.output.WriteString(";\n")
+}
+
+// generateSpawn emits `ahoy f(args)`: allocate a one-shot environment, copy
+// string arguments, and hand a thunk to the portable task runtime. The task's
+// return value is discarded; spawn is for side effects and owned output
+// buffers. The concurrency checker has already proved argument ownership.
+func (gen *CodeGenerator) generateSpawn(node *ahoy.ASTNode) {
+	gen.generateSpawnEx(node, "", "")
+}
+
+// generateSpawnEx emits a spawn. When resultVar is non-empty the task writes
+// its single return value through &resultVar (a task result / future).
+func (gen *CodeGenerator) generateSpawnEx(node *ahoy.ASTNode, resultVar, resultC string) {
+	// The whole-program concurrency pass runs first and reports the
+	// structural errors (method target, missing function, arity, shared
+	// ownership). Do not re-report them from codegen.
+	if gen.hasError {
+		return
+	}
+	if gen.autoJoinBefore[node] {
+		// A spawn argument computed from owned state must be evaluated only
+		// after those tasks finish (bare arguments can use the hand-off).
+		gen.writeIndent()
+		gen.output.WriteString("ahoy_go_join_current();\n")
+		gen.emitGoHandleClears()
+	}
+	if len(node.Children) == 0 || node.Children[0] == nil {
+		fmt.Fprintf(os.Stderr, "error: empty ahoy spawn at line %d\n", node.Line)
+		gen.hasError = true
+		return
+	}
+	call := node.Children[0]
+	if call.Type == ahoy.NODE_METHOD_CALL {
+		fmt.Fprintf(os.Stderr, "error: ahoy cannot spawn a method call yet (line %d); spawn a free function that takes the receiver as an argument\n", node.Line)
+		gen.hasError = true
+		return
+	}
+	if call.Type != ahoy.NODE_CALL {
+		fmt.Fprintf(os.Stderr, "error: ahoy spawn target must be a named function call, got %d (line %d)\n", call.Type, node.Line)
+		gen.hasError = true
+		return
+	}
+	name := call.Value
+	if name == "main" {
+		fmt.Fprintf(os.Stderr, "error: ahoy cannot spawn main (line %d)\n", node.Line)
+		gen.hasError = true
+		return
+	}
+	if !gen.userFunctions[name] {
+		fmt.Fprintf(os.Stderr, "error: ahoy can only spawn Ahoy functions; '%s' is a builtin or C function (line %d)\n", name, node.Line)
+		gen.hasError = true
+		return
+	}
+	paramTypes := gen.functionParamTypes[name]
+	paramNames := gen.functionParamNames[name]
+	if len(paramTypes) == 0 && len(paramNames) == 0 {
+		// The signature scanner stores an empty slice for a zero-arg
+		// function, which is indistinguishable from "not seen"; the
+		// forward declaration map is authoritative for user functions.
+		paramTypes = []string{}
+	}
+	if len(call.Children) != len(paramTypes) {
+		fmt.Fprintf(os.Stderr, "error: ahoy spawn of '%s' needs %d argument(s), got %d (defaults and named arguments are not supported in a spawn yet) at line %d\n",
+			name, len(paramTypes), len(call.Children), node.Line)
+		gen.hasError = true
+		return
+	}
+	for i, arg := range call.Children {
+		if arg != nil && arg.Type == ahoy.NODE_BINARY_OP && arg.Value == "named_arg" {
+			fmt.Fprintf(os.Stderr, "error: ahoy spawn does not support named arguments yet ('%s', line %d)\n", name, node.Line)
+			gen.hasError = true
+			return
+		}
+		if i < len(paramTypes) && ahoy.IsFunctionType(paramTypes[i]) {
+			fmt.Fprintf(os.Stderr, "error: ahoy spawn cannot capture a function value argument for '%s' yet (line %d)\n", name, node.Line)
+			gen.hasError = true
+			return
+		}
+		if i < len(paramTypes) && (paramTypes[i] == "any" || paramTypes[i] == "generic") {
+			fmt.Fprintf(os.Stderr, "error: ahoy spawn needs typed parameters; '%s' parameter %d is '%s' (line %d)\n", name, i+1, paramTypes[i], node.Line)
+			gen.hasError = true
+			return
+		}
+	}
+
+	if resultVar != "" {
+		rets := gen.functionReturnTypes[name]
+		if len(rets) != 1 || rets[0] == "" || rets[0] == "void" {
+			fmt.Fprintf(os.Stderr, "error: result spawn of '%s' needs exactly one return value (line %d); use an output buffer for void/multi-return tasks\n", name, node.Line)
+			gen.hasError = true
+			return
+		}
+		resultC = gen.mapType(rets[0])
+	}
+
+	gen.useSpawn = true
+	if gen.spawnScopes == nil {
+		gen.spawnScopes = make(map[int]bool)
+	}
+	// The block must join before its locals are freed: a task may still be
+	// reading an array declared there. Depth 0 is the function body, whose
+	// existing function-end join runs before cleanup.
+	gen.spawnScopes[gen.scopeDepth] = true
+	id := gen.varCounter
+	gen.varCounter++
+	envName := fmt.Sprintf("__ahoy_spawn_env_%d", id)
+	taskName := fmt.Sprintf("__ahoy_spawn_task_%d", id)
+	late := gen.spawnArgLate[node]
+
+	gen.closureDecls.WriteString("typedef struct {\n")
+	for i, pt := range paramTypes {
+		gen.closureDecls.WriteString("    ")
+		gen.closureDecls.WriteString(gen.mapType(pt))
+		if i < len(late) && late[i] {
+			gen.closureDecls.WriteString("*")
+		}
+		gen.closureDecls.WriteString(" a")
+		gen.closureDecls.WriteString(strconv.Itoa(i))
+		gen.closureDecls.WriteString(";\n")
+	}
+	if resultVar != "" {
+		gen.closureDecls.WriteString("    ")
+		gen.closureDecls.WriteString(resultC)
+		gen.closureDecls.WriteString("* out;\n")
+	}
+	gen.closureDecls.WriteString("} ")
+	gen.closureDecls.WriteString(envName)
+	gen.closureDecls.WriteString(";\n")
+
+	// The thunk is a plain C function: no nested functions, no compiler
+	// extensions, so it works on the same targets as the generated C.
+	gen.closureDecls.WriteString("static void ")
+	gen.closureDecls.WriteString(taskName)
+	gen.closureDecls.WriteString("(void* __raw) {\n    ")
+	gen.closureDecls.WriteString(envName)
+	gen.closureDecls.WriteString("* e = (")
+	gen.closureDecls.WriteString(envName)
+	gen.closureDecls.WriteString("*)__raw;\n    ")
+
+	callArgs := make([]string, 0, len(paramTypes))
+	for i := range paramTypes {
+		if i < len(late) && late[i] {
+			callArgs = append(callArgs, fmt.Sprintf("(*e->a%d)", i))
+		} else {
+			callArgs = append(callArgs, fmt.Sprintf("e->a%d", i))
+		}
+	}
+	retC := "void"
+	if rets := gen.functionReturnTypes[name]; len(rets) == 1 {
+		retC = gen.mapType(rets[0])
+	}
+	callExpr := name + "(" + strings.Join(callArgs, ", ") + ")"
+	if resultVar != "" {
+		gen.closureDecls.WriteString("    ")
+		gen.closureDecls.WriteString(resultC)
+		gen.closureDecls.WriteString(" __r = ")
+		gen.closureDecls.WriteString(callExpr)
+		gen.closureDecls.WriteString(";\n    *e->out = __r;\n")
+	} else if retC == "void" {
+		gen.closureDecls.WriteString(callExpr + ";\n")
+	} else {
+		// Bind then discard: a struct return cannot be cast to void.
+		gen.closureDecls.WriteString("    ")
+		gen.closureDecls.WriteString(retC)
+		gen.closureDecls.WriteString(" __r = ")
+		gen.closureDecls.WriteString(callExpr)
+		gen.closureDecls.WriteString(";\n    (void)__r;\n")
+	}
+	for i, pt := range paramTypes {
+		if isStringLikeType(pt) && !(i < len(late) && late[i]) {
+			gen.closureDecls.WriteString("    free(e->a")
+			gen.closureDecls.WriteString(strconv.Itoa(i))
+			gen.closureDecls.WriteString(");\n")
+		}
+	}
+	gen.closureDecls.WriteString("    free(e);\n}\n")
+
+	gen.output.WriteString("({ ")
+	gen.output.WriteString(envName)
+	gen.output.WriteString("* __e = (")
+	gen.output.WriteString(envName)
+	gen.output.WriteString("*)malloc(sizeof(")
+	gen.output.WriteString(envName)
+	gen.output.WriteString(")); ")
+	if resultVar != "" {
+		gen.output.WriteString("__e->out = &")
+		gen.output.WriteString(resultVar)
+		gen.output.WriteString("; ")
+	}
+	for i, arg := range call.Children {
+		pt := paramTypes[i]
+		gen.output.WriteString("__e->a")
+		gen.output.WriteString(strconv.Itoa(i))
+		gen.output.WriteString(" = ")
+		if i < len(late) && late[i] {
+			// A result of an earlier task: the thunk must read the variable
+			// only after the producer finishes, not now. Codegen records the
+			// producer handle as a dependency.
+			if arg == nil || arg.Type != ahoy.NODE_IDENTIFIER {
+				fmt.Fprintf(os.Stderr, "error: result value at line %d must be passed as a bare variable to another task\n", node.Line)
+				gen.hasError = true
+				return
+			}
+			gen.output.WriteString("&")
+			gen.output.WriteString(arg.Value)
+		} else if isStringLikeType(pt) {
+			// Copy strings so a parent reassignment cannot change what the
+			// worker reads. Arrays/dicts/structs stay shared and are governed
+			// by the ownership checker.
+			gen.output.WriteString("ahoy_go_strdup((const char*)(")
+			gen.generateNode(arg)
+			gen.output.WriteString("))")
+		} else {
+			gen.output.WriteString("(")
+			gen.output.WriteString(gen.mapType(pt))
+			gen.output.WriteString(")(")
+			gen.generateNode(arg)
+			gen.output.WriteString(")")
+		}
+		gen.output.WriteString("; ")
+	}
+
+	// Internal hand-off channels: conflicting accesses to the same owned
+	// object are ordered as a readers/writer graph. A new reader waits for
+	// the last writer; a new writer waits for the last writer and the
+	// readers since it. Readers with no writer between them stay parallel.
+	// The user only wrote `ahoy`.
+	roots := gen.spawnArgRoots[node]
+	shared := gen.spawnArgShared[node]
+	writes := gen.spawnArgWrites[node]
+	access := make(map[string]bool)
+	var deps []string
+	depSeen := map[string]bool{}
+	addDep := func(h string) {
+		if h == "" || depSeen[h] {
+			return
+		}
+		depSeen[h] = true
+		deps = append(deps, h)
+	}
+	for i := range call.Children {
+		if i >= len(roots) || !shared[i] || roots[i] == "" {
+			continue
+		}
+		access[roots[i]] = access[roots[i]] || writes[i]
+		for _, h := range gen.goDepsFor(roots[i], writes[i]) {
+			addDep(h)
+		}
+	}
+
+	handleVar := gen.spawnHandleVars[node]
+	if len(access) > 0 && handleVar == "" {
+		fmt.Fprintf(os.Stderr, "error: internal concurrency error: shared spawn at line %d has no handle slot\n", node.Line)
+		gen.hasError = true
+		return
+	}
+	depsVar := ""
+	if len(deps) > 0 {
+		depsVar = fmt.Sprintf("__ahoy_deps_%d", id)
+		gen.output.WriteString("void* ")
+		gen.output.WriteString(depsVar)
+		gen.output.WriteString("[")
+		gen.output.WriteString(strconv.Itoa(len(deps)))
+		gen.output.WriteString("]; ")
+		for i, d := range deps {
+			gen.output.WriteString(depsVar)
+			gen.output.WriteString("[")
+			gen.output.WriteString(strconv.Itoa(i))
+			gen.output.WriteString("] = ")
+			gen.output.WriteString(d)
+			gen.output.WriteString("; ")
+		}
+	}
+	if handleVar != "" {
+		gen.output.WriteString(handleVar)
+		gen.output.WriteString(" = ")
+	}
+	if len(deps) > 0 {
+		gen.output.WriteString("ahoy_go_submit_deps(")
+		gen.output.WriteString(taskName)
+		gen.output.WriteString(", __e, ")
+		gen.output.WriteString(depsVar)
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Itoa(len(deps)))
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Quote(name))
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Quote(gen.currentFile))
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString(")")
+	} else {
+		gen.output.WriteString("ahoy_go_submit(")
+		gen.output.WriteString(taskName)
+		gen.output.WriteString(", __e, ")
+		gen.output.WriteString(strconv.Quote(name))
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Quote(gen.currentFile))
+		gen.output.WriteString(", ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString(")")
+	}
+	gen.output.WriteString("; })")
+	for root, write := range access {
+		gen.goRecordAccess(root, write, handleVar)
+	}
+	if resultVar != "" {
+		if handleVar == "" {
+			fmt.Fprintf(os.Stderr, "error: internal concurrency error: result spawn at line %d has no handle slot\n", node.Line)
+			gen.hasError = true
+			return
+		}
+		gen.goRecordAccess(resultVar, true, handleVar)
+	}
+}
+
 // emitJobRun writes a v2 multi-argument job (S3 7.4):
 //
 //	p.run(fn, a0, a1, a2, a3)        runs fn(env, a0..a3, job) on the pool
@@ -20276,15 +22057,31 @@ func mapTypes(gen *CodeGenerator, types []string) []string {
 	return out
 }
 
-// emitJobParFor writes p.parfor|lo, hi, &chunk| (S3 7.5): splits [lo,hi)
+// emitJobParLoop writes p.parloop|lo, hi, &chunk| (S3 7.5): splits [lo,hi)
 // into one contiguous chunk per pool worker, runs chunk(start, end) on the
 // pool, and waits. The chunk function takes (start:int, end:int); the split
 // is deterministic (count is the pool's thread count, chunks are contiguous
 // and cover the range exactly), so results are reproducible for reductions
 // into per-chunk storage. Contract: chunks must only touch their own range.
-func (gen *CodeGenerator) emitJobParFor(poolName string, args *ahoy.ASTNode) {
-	if len(args.Children) < 3 {
-		fmt.Fprintf(os.Stderr, "error: parfor needs |lo, hi, fn|\n")
+//
+// p.parloop_retry|lo, hi, &chunk, attempts[, ctx]| uses the same split but
+// treats a false/zero chunk result as a retryable failure: every chunk that
+// reported failure is re-run (fresh attempt, same ctx) up to `attempts`
+// times. It returns bool: true when every chunk eventually succeeded. Chunk
+// functions must return bool (or int, non-zero = success). A retried chunk
+// must write its outputs only on success: a failed attempt's partial writes
+// are visible to the next attempt through ctx.
+func (gen *CodeGenerator) emitJobParLoop(poolName string, args *ahoy.ASTNode, retry bool) {
+	minArgs := 3
+	if retry {
+		minArgs = 4
+	}
+	if len(args.Children) < minArgs {
+		if retry {
+			fmt.Fprintf(os.Stderr, "error: parloop_retry needs |lo, hi, fn, attempts|\n")
+		} else {
+			fmt.Fprintf(os.Stderr, "error: parloop needs |lo, hi, fn|\n")
+		}
 		gen.hasError = true
 		return
 	}
@@ -20296,20 +22093,38 @@ func (gen *CodeGenerator) emitJobParFor(poolName string, args *ahoy.ASTNode) {
 	// (start:int, end:int, ctx:...) with one optional context argument.
 	ctxType := ""
 	hasCtx := false
+	// The runtime hands each worker (start, end, ctx) and the thunk forwards
+	// the call, so the natural C return type is known here (bool for retry).
+	retC := "void"
+	chunkName := ""
 	if chunk.Type == ahoy.NODE_UNARY_OP && chunk.Value == "&" && len(chunk.Children) == 1 &&
 		chunk.Children[0].Type == ahoy.NODE_IDENTIFIER {
-		name := chunk.Children[0].Value
-		params := gen.functionParamTypes[name]
+		chunkName = chunk.Children[0].Value
+		params := gen.functionParamTypes[chunkName]
 		if len(params) == 3 {
 			ctxType = params[2]
 			hasCtx = true
 		} else if len(params) != 2 {
-			fmt.Fprintf(os.Stderr, "error: parfor chunk '%s' must take (start:int, end:int) or (start:int, end:int, ctx)\n", name)
+			fmt.Fprintf(os.Stderr, "error: parloop chunk '%s' must take (start:int, end:int) or (start:int, end:int, ctx)\n", chunkName)
 			gen.hasError = true
 			return
 		}
 		if params[0] != "int" || params[1] != "int" {
-			fmt.Fprintf(os.Stderr, "error: parfor chunk '%s' must take (start:int, end:int)\n", name)
+			fmt.Fprintf(os.Stderr, "error: parloop chunk '%s' must take (start:int, end:int)\n", chunkName)
+			gen.hasError = true
+			return
+		}
+	}
+	if retry {
+		rets := gen.functionReturnTypes[chunkName]
+		if len(rets) != 1 || (rets[0] != "bool" && rets[0] != "int") {
+			fmt.Fprintf(os.Stderr, "error: parloop_retry chunk '%s' must return bool (true = success) or int (non-zero = success)\n", chunkName)
+			gen.hasError = true
+			return
+		}
+		retC = gen.mapType(rets[0])
+		if hasCtx && len(args.Children) <= 4 {
+			fmt.Fprintf(os.Stderr, "error: parloop_retry chunk '%s' declares a context parameter; pass it as the fifth argument (lo, hi, &chunk, attempts, ctx)\n", chunkName)
 			gen.hasError = true
 			return
 		}
@@ -20317,20 +22132,32 @@ func (gen *CodeGenerator) emitJobParFor(poolName string, args *ahoy.ASTNode) {
 
 	id := gen.varCounter
 	gen.varCounter++
-	envName := fmt.Sprintf("__ahoy_par_env_%d", id)
-	thunk := fmt.Sprintf("__ahoy_par_task_%d", id)
+	envName := fmt.Sprintf("__ahoy_parloop_env_%d", id)
+	thunk := fmt.Sprintf("__ahoy_parloop_task_%d", id)
 
 	// The runtime hands each worker (start, end, ctx); the thunk unpacks the
 	// chunk's AhoyFn from a one-slot environment and forwards the call.
+	// Retry thunks return int so the runtime has one stable ABI; the chunk's
+	// own bool/int result is converted here.
 	gen.closureDecls.WriteString("typedef struct { AhoyFn fn; } ")
 	gen.closureDecls.WriteString(envName)
 	gen.closureDecls.WriteString(";\n")
-	gen.closureDecls.WriteString("static void ")
+	if retry {
+		gen.closureDecls.WriteString("static int ")
+	} else {
+		gen.closureDecls.WriteString("static void ")
+	}
 	gen.closureDecls.WriteString(thunk)
 	gen.closureDecls.WriteString("(void* env, int start, int end, intptr_t ctx) {\n")
 	gen.closureDecls.WriteString("    " + envName + "* e = (" + envName + "*)env;\n")
 	gen.closureDecls.WriteString("    AhoyFn fn = e->fn;\n")
-	if hasCtx {
+	if retry {
+		if hasCtx {
+			gen.closureDecls.WriteString("    return (int)((" + retC + "(*)(void*, int, int, " + gen.mapType(ctxType) + "))fn.fn)(fn.env, start, end, (" + gen.mapType(ctxType) + ")ctx);\n")
+		} else {
+			gen.closureDecls.WriteString("    return (int)((" + retC + "(*)(void*, int, int))fn.fn)(fn.env, start, end);\n")
+		}
+	} else if hasCtx {
 		gen.closureDecls.WriteString("    ((void(*)(void*, int, int, " + gen.mapType(ctxType) + "))fn.fn)(fn.env, start, end, (" + gen.mapType(ctxType) + ")ctx);\n")
 	} else {
 		gen.closureDecls.WriteString("    ((void(*)(void*, int, int))fn.fn)(fn.env, start, end);\n")
@@ -20339,7 +22166,13 @@ func (gen *CodeGenerator) emitJobParFor(poolName string, args *ahoy.ASTNode) {
 
 	// Stage the environment (carrying the chunk fn) and hand the range to the
 	// direct spawn/join runtime -- no pool queue, so no per-chunk locks.
-	gen.output.WriteString("({ " + envName + "* __pe = (" + envName + "*)malloc(sizeof(" + envName + ")); ")
+	gen.output.WriteString("({ ")
+	if retry {
+		// tcc accepts declarations in a statement expression only at the
+		// start of the block, so declare the result before the env.
+		gen.output.WriteString("int __ahoy_parloop_retry_result; ")
+	}
+	gen.output.WriteString(envName + "* __pe = (" + envName + "*)malloc(sizeof(" + envName + ")); ")
 	gen.output.WriteString("__pe->fn = ")
 	if chunk.Type == ahoy.NODE_UNARY_OP && chunk.Value == "&" && len(chunk.Children) == 1 &&
 		chunk.Children[0].Type == ahoy.NODE_IDENTIFIER && gen.userFunctions[chunk.Children[0].Value] {
@@ -20347,19 +22180,37 @@ func (gen *CodeGenerator) emitJobParFor(poolName string, args *ahoy.ASTNode) {
 	} else {
 		gen.generateNode(chunk)
 	}
-	gen.output.WriteString("; ahoy_parfor((int)(")
+	if retry {
+		gen.output.WriteString("; __ahoy_parloop_retry_result = ahoy_parloop_retry((int)(")
+	} else {
+		gen.output.WriteString("; ahoy_parloop((int)(")
+	}
 	gen.generateNode(loArg)
 	gen.output.WriteString("), (int)(")
 	gen.generateNode(hiArg)
 	gen.output.WriteString("), ahoy_jobs_count(" + poolName + "), (AhoyFn){ (void(*)(void))" + thunk + ", __pe }, ")
-	if hasCtx && len(args.Children) > 3 {
-		gen.output.WriteString("(intptr_t)(")
+	if retry {
+		// Signature: (lo, hi, count, fn, ctx, attempts). The chunk context
+		// is the optional fifth call argument; `attempts` is the fourth.
+		if hasCtx && len(args.Children) > 4 {
+			gen.output.WriteString("(intptr_t)(")
+			gen.generateNode(args.Children[4])
+			gen.output.WriteString("), (int)(")
+		} else {
+			gen.output.WriteString("(intptr_t)0, (int)(")
+		}
 		gen.generateNode(args.Children[3])
-		gen.output.WriteString(")")
+		gen.output.WriteString(")); free(__pe); __ahoy_parloop_retry_result; })")
 	} else {
-		gen.output.WriteString("0")
+		if hasCtx && len(args.Children) > 3 {
+			gen.output.WriteString("(intptr_t)(")
+			gen.generateNode(args.Children[3])
+			gen.output.WriteString(")")
+		} else {
+			gen.output.WriteString("0")
+		}
+		gen.output.WriteString("); free(__pe); })")
 	}
-	gen.output.WriteString("); free(__pe); })")
 }
 
 // emitJobHandler writes the handler and context arguments of a drain call:
@@ -20418,7 +22269,7 @@ struct AhoyJob {
     intptr_t ret_ptr;            /* heap/pointer result (ownership moved) */
     intptr_t ret_int;            /* int/bool result */
     int ret_kind;                /* 0 int, 1 bits, 2 ptr, 3 void */
-    /* Cache-line padding: parfor allocates one job per worker back to back,
+    /* Cache-line padding: parloop allocates one job per worker back to back,
        and adjacent job structs shared a line, so every worker's result
        store invalidated the others (measured 5x slowdown on 4 workers). */
     char _pad[64];
@@ -20696,7 +22547,7 @@ void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
     pool->tail = job;
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
-    /* Broadcast, not signal: parfor stages N jobs back to back, and a signal
+    /* Broadcast, not signal: parloop stages N jobs back to back, and a signal
        wakes one waiter while the others may not be waiting yet -- the rest
        then sleep through their jobs and one worker runs them serially
        (measured 4x slowdown). */
@@ -20718,7 +22569,7 @@ void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
 
 /* ahoy_jobs_go stages a v2 job WITHOUT waiting; ahoy_jobs_join waits for it
  * and stages its result. Submitting all chunks before joining any is what
- * makes p.parfor actually parallel (each run() waits, so a run-per-chunk
+ * makes p.parloop actually parallel (each run() waits, so a run-per-chunk
  * loop would serialize). */
 void* ahoy_jobs_go(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t a2, intptr_t a3, int kind) {
     if (pool == NULL) return NULL;
@@ -20759,7 +22610,7 @@ void ahoy_jobs_join(void* handle) {
 
 intptr_t ahoy_jobs_last_ptr(AhoyPool* pool) { return pool ? pool->last_ptr : 0; }
 intptr_t ahoy_jobs_last_bits(AhoyPool* pool) { return pool ? pool->last_bits : 0; }
-/* ---- parfor (S3 7.5) ----------------------------------------------------
+/* ---- parloop (S3 7.5) ----------------------------------------------------
  * Chunked data-parallel loop. Deliberately NOT built on the job pool: the
  * pool's shared queue takes a mutex per dequeue and a condvar per wake, which
  * dominated the work and serialized the chunks (measured: 4 workers ran 20x
@@ -20773,23 +22624,23 @@ typedef struct {
     AhoyFn fn;
     int lo, hi;         /* this worker's slice */
     intptr_t ctx;
-} AhoyParChunk;
+} AhoyParLoopChunk;
 
-static void* ahoy_par_worker(void* data) {
-    AhoyParChunk* c = (AhoyParChunk*)data;
+static void* ahoy_parloop_worker(void* data) {
+    AhoyParLoopChunk* c = (AhoyParLoopChunk*)data;
     if (c->hi > c->lo) ((void(*)(void*, int, int, intptr_t))c->fn.fn)(c->fn.env, c->lo, c->hi, c->ctx);
     return NULL;
 }
 
-void ahoy_parfor(int lo, int hi, int count, AhoyFn fn, intptr_t ctx) {
+void ahoy_parloop(int lo, int hi, int count, AhoyFn fn, intptr_t ctx) {
     int n = count, i, total;
-    AhoyParChunk* chunks;
+    AhoyParLoopChunk* chunks;
     pthread_t* th;
     if (n < 1) n = 1;
     total = hi - lo;
     if (total <= 0) return;
     if (n > total) n = total;
-    chunks = (AhoyParChunk*)calloc((size_t)n, sizeof(AhoyParChunk));
+    chunks = (AhoyParLoopChunk*)calloc((size_t)n, sizeof(AhoyParLoopChunk));
     th = (pthread_t*)calloc((size_t)n, sizeof(pthread_t));
     for (i = 0; i < n; i++) {
         int start = lo + (int)((long long)total * i / n);
@@ -20800,11 +22651,93 @@ void ahoy_parfor(int lo, int hi, int count, AhoyFn fn, intptr_t ctx) {
         chunks[i].ctx = ctx;
     }
     /* main thread takes the last chunk; workers take the rest */
-    for (i = 0; i < n - 1; i++) pthread_create(&th[i], NULL, ahoy_par_worker, &chunks[i]);
-    ahoy_par_worker(&chunks[n - 1]);
+    for (i = 0; i < n - 1; i++) pthread_create(&th[i], NULL, ahoy_parloop_worker, &chunks[i]);
+    ahoy_parloop_worker(&chunks[n - 1]);
     for (i = 0; i < n - 1; i++) pthread_join(th[i], NULL);
     free(chunks);
     free(th);
+}
+
+/* ---- parloop_retry: supervised chunk retry -------------------------------
+ * Same deterministic split as ahoy_parloop, but each chunk reports success
+ * through its return value (non-zero). A chunk that reports failure is
+ * re-run on the next attempt; all chunks are re-run with the same ctx and a
+ * fresh chunk record, so a failed attempt must not leave outputs that make
+ * the next attempt read stale state. This is the useful subset of an
+ * Erlang-style supervisor: retry and report, not restart trees. */
+typedef struct {
+    AhoyFn fn;
+    int lo, hi;
+    intptr_t ctx;
+    int ok;
+} AhoyParLoopRetryChunk;
+
+static void* ahoy_parloop_retry_worker(void* data) {
+    AhoyParLoopRetryChunk* c = (AhoyParLoopRetryChunk*)data;
+    if (c->hi > c->lo) {
+        c->ok = ((int(*)(void*, int, int, intptr_t))c->fn.fn)(c->fn.env, c->lo, c->hi, c->ctx);
+    } else {
+        c->ok = 1;
+    }
+    return NULL;
+}
+
+int ahoy_parloop_retry(int lo, int hi, int count, AhoyFn fn, intptr_t ctx, int attempts) {
+    int n = count, i, total, attempt, all_ok;
+    AhoyParLoopRetryChunk* chunks;
+    pthread_t* th;
+    if (attempts < 1) attempts = 1;
+    if (attempts > 64) attempts = 64;
+    if (n < 1) n = 1;
+    total = hi - lo;
+    if (total <= 0) return 1;
+    if (n > total) n = total;
+    chunks = (AhoyParLoopRetryChunk*)calloc((size_t)n, sizeof(AhoyParLoopRetryChunk));
+    th = (pthread_t*)calloc((size_t)n, sizeof(pthread_t));
+    if (chunks == NULL || th == NULL) {
+        free(chunks);
+        free(th);
+        return 0;
+    }
+    for (attempt = 0; attempt < attempts; attempt++) {
+        int created;
+        all_ok = 1;
+        for (i = 0; i < n; i++) {
+            int start = lo + (int)((long long)total * i / n);
+            int end = lo + (int)((long long)total * (i + 1) / n);
+            chunks[i].fn = fn;
+            chunks[i].lo = start;
+            chunks[i].hi = end;
+            chunks[i].ctx = ctx;
+            chunks[i].ok = 0;
+        }
+        created = 0;
+        for (i = 0; i < n - 1; i++) {
+            if (pthread_create(&th[created], NULL, ahoy_parloop_retry_worker, &chunks[i]) == 0) {
+                created++;
+            } else {
+                chunks[i].ok = 0;  /* could not run: counts as a failed attempt */
+            }
+        }
+        ahoy_parloop_retry_worker(&chunks[n - 1]);
+        for (i = 0; i < created; i++) pthread_join(th[i], NULL);
+        for (i = 0; i < n; i++) {
+            if (!chunks[i].ok) all_ok = 0;
+        }
+        if (all_ok) {
+            free(chunks);
+            free(th);
+            return 1;
+        }
+    }
+    fprintf(stderr, "ahoy: parloop_retry gave up after %d attempt(s)\n", attempts);
+    for (i = 0; i < n; i++) {
+        if (!chunks[i].ok) fprintf(stderr, "  chunk [%d,%d) still failing\n", chunks[i].lo, chunks[i].hi);
+    }
+    fflush(stderr);
+    free(chunks);
+    free(th);
+    return 0;
 }
 
 int ahoy_jobs_count(AhoyPool* pool) { return pool ? pool->thread_count : 1; }
@@ -20827,6 +22760,854 @@ void ahoy_job_ret(void* job, int kind, intptr_t v) {
     if (kind == 0) j->ret_int = v;
     else if (kind == 1) j->ret_bits = v;
     else if (kind == 2) j->ret_ptr = v;
+}
+`
+}
+
+// getGoRuntime returns the portable task runtime for `ahoy f(args)`.
+//
+// Design notes:
+//   - One global FIFO and one mutex. Task bodies run outside the lock, so
+//     coarse tasks (asset decode, chunk generation) are parallel.
+//   - The thread that joins helps execute queued tasks. This prevents the
+//     fixed-pool deadlock where every worker is blocked in a nested join.
+//   - The current implicit group uses a real TLS slot (pthread_key_t /
+//     TlsAlloc), not AHOY_TLS, because TCC has no thread-local storage.
+//   - Group counts are maintained under the pool lock, so no atomics and no
+//     compiler-specific builtins are required.
+func getGoRuntime() string {
+	return `#if defined(_WIN32)
+#include <windows.h>
+typedef CRITICAL_SECTION AhoyGoMutex;
+typedef CONDITION_VARIABLE AhoyGoCond;
+typedef HANDLE AhoyGoThread;
+#define AHOY_GO_THREAD_RET DWORD WINAPI
+#else
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
+typedef pthread_mutex_t AhoyGoMutex;
+typedef pthread_cond_t AhoyGoCond;
+typedef pthread_t AhoyGoThread;
+#define AHOY_GO_THREAD_RET void*
+#endif
+
+typedef struct AhoyGoTask {
+    AhoyGoFn fn;
+    void* env;
+    struct AhoyGoGroup* group;
+    struct AhoyGoTask* next;          /* run queue */
+    struct AhoyGoTask* all_next;      /* group registry, freed at join */
+    const char* name;                 /* Ahoy function name */
+    const char* spawn_file;           /* Ahoy spawn site */
+    int spawn_line;
+    int state;                        /* 0 queued, 1 running, 2 done */
+    int done;                         /* completed (record stays alive) */
+    int deps_left;                    /* producers not finished yet */
+    int ndeps;                        /* size of deps[] */
+    struct AhoyGoTask** deps;         /* internal hand-off dependencies */
+} AhoyGoTask;
+
+static AhoyGoMutex __ahoy_go_mutex;
+static AhoyGoCond __ahoy_go_work;
+static AhoyGoTask* __ahoy_go_head = NULL;
+static AhoyGoTask* __ahoy_go_tail = NULL;
+static int __ahoy_go_stop = 0;
+static int __ahoy_go_started = 0;
+static int __ahoy_go_workers = 0;
+static AhoyGoThread* __ahoy_go_threads = NULL;
+#if defined(_WIN32)
+static DWORD __ahoy_go_tls = TLS_OUT_OF_INDEXES;
+static DWORD __ahoy_go_cur_tls = TLS_OUT_OF_INDEXES;
+#else
+static pthread_key_t __ahoy_go_tls;
+static int __ahoy_go_tls_ready = 0;
+static pthread_key_t __ahoy_go_cur_tls;
+static int __ahoy_go_cur_tls_ready = 0;
+#endif
+
+static void ahoy_go_mutex_init(AhoyGoMutex* m) {
+#if defined(_WIN32)
+    InitializeCriticalSection(m);
+#else
+    pthread_mutex_init(m, NULL);
+#endif
+}
+static void ahoy_go_mutex_destroy(AhoyGoMutex* m) {
+#if defined(_WIN32)
+    DeleteCriticalSection(m);
+#else
+    pthread_mutex_destroy(m);
+#endif
+}
+static void ahoy_go_mutex_lock(AhoyGoMutex* m) {
+#if defined(_WIN32)
+    EnterCriticalSection(m);
+#else
+    pthread_mutex_lock(m);
+#endif
+}
+static void ahoy_go_mutex_unlock(AhoyGoMutex* m) {
+#if defined(_WIN32)
+    LeaveCriticalSection(m);
+#else
+    pthread_mutex_unlock(m);
+#endif
+}
+static void ahoy_go_cond_init(AhoyGoCond* c) {
+#if defined(_WIN32)
+    InitializeConditionVariable(c);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
+static void ahoy_go_cond_destroy(AhoyGoCond* c) {
+#if defined(_WIN32)
+    (void)c;
+#else
+    pthread_cond_destroy(c);
+#endif
+}
+static void ahoy_go_cond_wait(AhoyGoCond* c, AhoyGoMutex* m) {
+#if defined(_WIN32)
+    SleepConditionVariableCS(c, m, INFINITE);
+#else
+    pthread_cond_wait(c, m);
+#endif
+}
+static void ahoy_go_cond_broadcast(AhoyGoCond* c) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(c);
+#else
+    pthread_cond_broadcast(c);
+#endif
+}
+static void ahoy_go_cond_signal(AhoyGoCond* c) {
+#if defined(_WIN32)
+    WakeConditionVariable(c);
+#else
+    pthread_cond_signal(c);
+#endif
+}
+
+/* Monotonic milliseconds. Used for bounded joins (ahoy_wait(ms)) only. */
+static double ahoy_go_now_ms(void) {
+#if defined(_WIN32)
+    return (double)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+#endif
+}
+
+/* Wait on the work condvar for at most ms milliseconds. */
+static void ahoy_go_cond_timedwait(AhoyGoCond* c, AhoyGoMutex* m, double ms) {
+#if defined(_WIN32)
+    if (ms < 1.0) ms = 1.0;
+    SleepConditionVariableCS(c, m, (DWORD)ms);
+#else
+    struct timespec ts;
+    long long nsec;
+    if (ms < 1.0) ms = 1.0;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    nsec = (long long)ts.tv_nsec + (long long)(ms * 1000000.0);
+    ts.tv_sec += (long)(nsec / 1000000000LL);
+    ts.tv_nsec = (long)(nsec % 1000000000LL);
+    pthread_cond_timedwait(c, m, &ts);
+#endif
+}
+
+static struct AhoyGoGroup* ahoy_go_tls_get(void) {
+#if defined(_WIN32)
+    if (__ahoy_go_tls == TLS_OUT_OF_INDEXES) return NULL;
+    return (struct AhoyGoGroup*)TlsGetValue(__ahoy_go_tls);
+#else
+    if (!__ahoy_go_tls_ready) return NULL;
+    return (struct AhoyGoGroup*)pthread_getspecific(__ahoy_go_tls);
+#endif
+}
+static void ahoy_go_tls_set(struct AhoyGoGroup* g) {
+#if defined(_WIN32)
+    if (__ahoy_go_tls == TLS_OUT_OF_INDEXES) return;
+    TlsSetValue(__ahoy_go_tls, (LPVOID)g);
+#else
+    if (!__ahoy_go_tls_ready) return;
+    pthread_setspecific(__ahoy_go_tls, g);
+#endif
+}
+
+/* The task currently executing on this thread. Separate from the group slot
+ * because ahoy_go_run deliberately hides the spawner's group while a task
+ * body runs; attribution still needs to know which task is running. */
+static AhoyGoTask* ahoy_go_cur_task_get(void) {
+#if defined(_WIN32)
+    if (__ahoy_go_cur_tls == TLS_OUT_OF_INDEXES) return NULL;
+    return (AhoyGoTask*)TlsGetValue(__ahoy_go_cur_tls);
+#else
+    if (!__ahoy_go_cur_tls_ready) return NULL;
+    return (AhoyGoTask*)pthread_getspecific(__ahoy_go_cur_tls);
+#endif
+}
+static void ahoy_go_cur_task_set(AhoyGoTask* t) {
+#if defined(_WIN32)
+    if (__ahoy_go_cur_tls == TLS_OUT_OF_INDEXES) return;
+    TlsSetValue(__ahoy_go_cur_tls, (LPVOID)t);
+#else
+    if (!__ahoy_go_cur_tls_ready) return;
+    pthread_setspecific(__ahoy_go_cur_tls, t);
+#endif
+}
+
+static const char* ahoy_go_base_name(const char* path) {
+    const char* base = path;
+    const char* p;
+    if (path == NULL) return "?";
+    for (p = path; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    return base;
+}
+
+/* Stop a group from starting more work. Running tasks cannot be interrupted
+ * (generated C has no unwind), which is why failure and timeout paths abort
+ * with a diagnostic instead of waiting; the flag stops queued tasks from
+ * starting in the window before the process exits. Caller holds the pool
+ * lock. */
+static void ahoy_go_cancel_group(AhoyGoGroup* g) {
+    if (g == NULL) return;
+    g->cancelled = 1;
+}
+
+/* A bounded snapshot of a group's live tasks, taken under the pool lock so the
+ * report can be printed without holding it (a blocked stderr must never
+ * deadlock the failure path). String members point at static literals. */
+#define AHOY_GO_SNAP_MAX 32
+typedef struct {
+    const char* name;
+    const char* file;
+    int line;
+    int state;
+} AhoyGoTaskSnap;
+
+/* Fatal-report hook installed at ahoy_go_init. A panic or bounds failure in a
+ * spawned task reports the task, its spawn site and the failing line, marks
+ * the group failed/cancelled, then the caller exits. */
+static void ahoy_go_task_fatal(const char* file, int line) {
+    AhoyGoTask* task = ahoy_go_cur_task_get();
+    AhoyGoGroup* g;
+    AhoyGoTask* t;
+    AhoyGoTaskSnap snap[AHOY_GO_SNAP_MAX];
+    int ns = 0;
+    int outstanding = 0;
+    int i;
+    if (task == NULL) {
+        if (file != NULL) fprintf(stderr, "\nFATAL: runtime error at %s:%d\n", ahoy_go_base_name(file), line);
+        fflush(stderr);
+        return;
+    }
+    g = task->group;
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    if (g != NULL) {
+        g->failed = 1;
+        if (g->failure_task == NULL) g->failure_task = task;
+        ahoy_go_cancel_group(g);
+        outstanding = (int)g->count;
+        for (t = g->all_tasks; t != NULL && ns < AHOY_GO_SNAP_MAX; t = t->all_next) {
+            if (t == task || t->done) continue;
+            snap[ns].name = t->name;
+            snap[ns].file = t->spawn_file;
+            snap[ns].line = t->spawn_line;
+            snap[ns].state = t->state;
+            ns++;
+        }
+    }
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    fprintf(stderr, "\nFATAL: task '%s' failed\n", task->name != NULL ? task->name : "?");
+    fprintf(stderr, "  spawned at %s:%d\n", ahoy_go_base_name(task->spawn_file), task->spawn_line);
+    if (file != NULL) fprintf(stderr, "  failed at  %s:%d\n", ahoy_go_base_name(file), line);
+    if (g != NULL) {
+        fprintf(stderr, "  group aborted; %d other task(s) cancelled\n", outstanding > 0 ? outstanding - 1 : 0);
+        for (i = 0; i < ns; i++) {
+            fprintf(stderr, "    %-7s '%s' (spawned at %s:%d)\n",
+                    snap[i].state == 1 ? "running" : "queued",
+                    snap[i].name != NULL ? snap[i].name : "?",
+                    ahoy_go_base_name(snap[i].file), snap[i].line);
+        }
+    }
+    fflush(stderr);
+}
+
+/* Safety net for a group marked failed by a path that did not abort. */
+static void ahoy_go_report_group_failure(AhoyGoGroup* g) {
+    AhoyGoTask* t = g != NULL ? g->failure_task : NULL;
+    if (t != NULL) {
+        fprintf(stderr, "\nFATAL: task group failed: '%s' spawned at %s:%d\n",
+                t->name != NULL ? t->name : "?", ahoy_go_base_name(t->spawn_file), t->spawn_line);
+    } else {
+        fprintf(stderr, "\nFATAL: task group failed\n");
+    }
+    fflush(stderr);
+    exit(1);
+}
+
+char* ahoy_go_strdup(const char* s) {
+    if (s == NULL) return NULL;
+#if defined(_WIN32)
+    return _strdup(s);
+#else
+    return strdup(s);
+#endif
+}
+
+static int ahoy_go_cpu_count(void) {
+    const char* env = getenv("AHOY_GO_WORKERS");
+    if (env != NULL) {
+        int n = atoi(env);
+        if (n > 0) return n;
+    }
+#if defined(_WIN32)
+    {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        if (si.dwNumberOfProcessors > 0) return (int)si.dwNumberOfProcessors;
+    }
+#else
+    {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n > 0) return (int)n;
+    }
+#endif
+    return 4;
+}
+
+/* Queue a ready task. The caller holds __ahoy_go_mutex. */
+static void ahoy_go_enqueue_locked(AhoyGoTask* task) {
+    task->next = NULL;
+    if (__ahoy_go_tail != NULL) __ahoy_go_tail->next = task; else __ahoy_go_head = task;
+    __ahoy_go_tail = task;
+}
+
+/* Mark a task complete and release its dependents. Caller holds the pool
+ * lock. A task skipped because the group was cancelled releases dependents
+ * the same way, so a long hand-off chain cannot keep the count alive. */
+static void ahoy_go_complete_locked(AhoyGoTask* task) {
+    struct AhoyGoGroup* group = task->group;
+    AhoyGoTask* other;
+    if (task->done) return;
+    task->done = 1;
+    task->state = 2;
+    if (group == NULL) return;
+    for (other = group->all_tasks; other != NULL; other = other->all_next) {
+        int j;
+        if (other == task || other->done || other->deps_left <= 0) continue;
+        for (j = 0; j < other->ndeps; j++) {
+            if (other->deps[j] == task) {
+                other->deps_left--;
+                break;
+            }
+        }
+        if (other->deps_left == 0) {
+            if (group->cancelled) ahoy_go_complete_locked(other);
+            else ahoy_go_enqueue_locked(other);
+        }
+    }
+    group->count--;
+    ahoy_go_cond_broadcast(&__ahoy_go_work);
+}
+
+static void ahoy_go_run(AhoyGoTask* task) {
+    struct AhoyGoGroup* group = task->group;
+    AhoyArena* arena = __ahoy_frame_arena;
+    AhoyArenaMark mark;
+    AhoyGoTask* saved_task = ahoy_go_cur_task_get();
+    struct AhoyGoGroup* saved_group;
+    int skipped = 0;
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    if (group != NULL && group->cancelled) skipped = 1;
+    else task->state = 1;
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    if (!skipped) {
+        if (arena != NULL) mark = ahoy_arena_mark(arena);
+        // A task is a fresh top-level call. Hide the spawner's group while it
+        // runs so a nested spawn belongs to the task's own function group,
+        // then restore the joining thread's group.
+        saved_group = ahoy_go_tls_get();
+        ahoy_go_tls_set(NULL);
+        ahoy_go_cur_task_set(task);
+        task->fn(task->env);
+        ahoy_go_cur_task_set(saved_task);
+        ahoy_go_tls_set(saved_group);
+        // Reclaim task-local arena temporaries. Anything that escapes does so
+        // as owned heap storage, per the return/storage contract.
+        if (arena != NULL) ahoy_arena_rewind(arena, mark);
+    }
+    if (group != NULL) {
+        ahoy_go_mutex_lock(&__ahoy_go_mutex);
+        ahoy_go_complete_locked(task);
+        ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    }
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI ahoy_go_worker(void* arg) {
+    (void)arg;
+    int created_arena = 0;
+    if (__ahoy_frame_arena == NULL) {
+        __ahoy_frame_arena = ahoy_arena_new(1 << 16);
+        created_arena = 1;
+    }
+    for (;;) {
+        AhoyGoTask* task;
+        ahoy_go_mutex_lock(&__ahoy_go_mutex);
+        while (!__ahoy_go_stop && __ahoy_go_head == NULL) {
+            ahoy_go_cond_wait(&__ahoy_go_work, &__ahoy_go_mutex);
+        }
+        if (__ahoy_go_stop && __ahoy_go_head == NULL) {
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+            break;
+        }
+        task = __ahoy_go_head;
+        __ahoy_go_head = task->next;
+        if (__ahoy_go_head == NULL) __ahoy_go_tail = NULL;
+        ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+        ahoy_go_run(task);
+    }
+    if (created_arena) {
+        ahoy_arena_destroy(__ahoy_frame_arena);
+        __ahoy_frame_arena = NULL;
+    }
+    return 0;
+}
+#else
+static void* ahoy_go_worker(void* arg) {
+    (void)arg;
+    int created_arena = 0;
+    if (__ahoy_frame_arena == NULL) {
+        __ahoy_frame_arena = ahoy_arena_new(1 << 16);
+        created_arena = 1;
+    }
+    for (;;) {
+        AhoyGoTask* task;
+        ahoy_go_mutex_lock(&__ahoy_go_mutex);
+        while (!__ahoy_go_stop && __ahoy_go_head == NULL) {
+            ahoy_go_cond_wait(&__ahoy_go_work, &__ahoy_go_mutex);
+        }
+        if (__ahoy_go_stop && __ahoy_go_head == NULL) {
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+            break;
+        }
+        task = __ahoy_go_head;
+        __ahoy_go_head = task->next;
+        if (__ahoy_go_head == NULL) __ahoy_go_tail = NULL;
+        ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+        ahoy_go_run(task);
+    }
+    if (created_arena) {
+        ahoy_arena_destroy(__ahoy_frame_arena);
+        __ahoy_frame_arena = NULL;
+    }
+    return NULL;
+}
+#endif
+
+void ahoy_go_init(void) {
+    int i;
+    int n;
+    if (__ahoy_go_started) return;
+    __ahoy_go_started = 1;
+    ahoy_go_mutex_init(&__ahoy_go_mutex);
+    ahoy_go_cond_init(&__ahoy_go_work);
+#if defined(_WIN32)
+    __ahoy_go_tls = TlsAlloc();
+    __ahoy_go_cur_tls = TlsAlloc();
+#else
+    pthread_key_create(&__ahoy_go_tls, NULL);
+    __ahoy_go_tls_ready = 1;
+    pthread_key_create(&__ahoy_go_cur_tls, NULL);
+    __ahoy_go_cur_tls_ready = 1;
+#endif
+    __ahoy_fatal_task_hook = ahoy_go_task_fatal;
+    n = ahoy_go_cpu_count();
+    if (n < 1) n = 1;
+    if (n > 256) n = 256;
+    __ahoy_go_workers = n;
+    __ahoy_go_threads = (AhoyGoThread*)calloc((size_t)n, sizeof(AhoyGoThread));
+    if (__ahoy_go_threads == NULL) {
+        fprintf(stderr, "ahoy: out of memory creating task workers\n");
+        abort();
+    }
+    for (i = 0; i < n; i++) {
+#if defined(_WIN32)
+        __ahoy_go_threads[i] = CreateThread(NULL, 0, ahoy_go_worker, NULL, 0, NULL);
+        if (__ahoy_go_threads[i] == NULL) {
+            fprintf(stderr, "ahoy: CreateThread failed for task worker\n");
+            abort();
+        }
+#else
+        if (pthread_create(&__ahoy_go_threads[i], NULL, ahoy_go_worker, NULL) != 0) {
+            fprintf(stderr, "ahoy: pthread_create failed for task worker\n");
+            abort();
+        }
+#endif
+    }
+}
+
+int ahoy_go_worker_count(void) {
+    if (!__ahoy_go_started) ahoy_go_init();
+    return __ahoy_go_workers;
+}
+
+void ahoy_go_enter(struct AhoyGoGroup* g) {
+    if (!__ahoy_go_started) ahoy_go_init();
+    g->count = 0;
+    g->parent = ahoy_go_tls_get();
+    g->all_tasks = NULL;
+    g->failed = 0;
+    g->cancelled = 0;
+    g->failure_task = NULL;
+    ahoy_go_tls_set(g);
+}
+
+/* Release every completed task record of a fully joined group. The caller
+ * has observed count == 0, so no worker can still read these records. */
+static void ahoy_go_free_group_tasks(struct AhoyGoGroup* g) {
+    AhoyGoTask* task = g->all_tasks;
+    g->all_tasks = NULL;
+    while (task != NULL) {
+        AhoyGoTask* next = task->all_next;
+        free(task->deps);
+        free(task);
+        task = next;
+    }
+}
+
+static void ahoy_go_join_group(struct AhoyGoGroup* g) {
+    if (g == NULL) return;
+    for (;;) {
+        AhoyGoTask* task = NULL;
+        ahoy_go_mutex_lock(&__ahoy_go_mutex);
+        if (g->count <= 0) {
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+            break;
+        }
+        if (__ahoy_go_head != NULL) {
+            task = __ahoy_go_head;
+            __ahoy_go_head = task->next;
+            if (__ahoy_go_head == NULL) __ahoy_go_tail = NULL;
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+            ahoy_go_run(task);
+            continue;
+        }
+        ahoy_go_cond_wait(&__ahoy_go_work, &__ahoy_go_mutex);
+        ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    }
+    if (g->failed) ahoy_go_report_group_failure(g);
+    // Every group task is done on this path. Codegen has just emitted the
+    // matching handle=NULL assignments (conditionally, on this path), so no
+    // later dependency can dereference these records.
+    ahoy_go_free_group_tasks(g);
+}
+
+/* Bounded join: ahoy_wait(ms). Waits at most ms for the current group, then
+ * reports exactly which tasks are still running and aborts. There is no
+ * "timed out, keep going" result on purpose: after a timeout the group's
+ * writes are still in flight, so reading any of its outputs would race. */
+void ahoy_go_wait_current(long long ms, const char* file, int line) {
+    struct AhoyGoGroup* g = ahoy_go_tls_get();
+    double deadline;
+    if (g == NULL) return;
+    if (ms < 0) {
+        ahoy_go_join_group(g);
+        return;
+    }
+    deadline = ahoy_go_now_ms() + (double)ms;
+    for (;;) {
+        AhoyGoTask* task = NULL;
+        double remaining;
+        ahoy_go_mutex_lock(&__ahoy_go_mutex);
+        if (g->count <= 0) {
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+            break;
+        }
+        remaining = deadline - ahoy_go_now_ms();
+        if (remaining <= 0.0) {
+            AhoyGoTaskSnap snap[AHOY_GO_SNAP_MAX];
+            int ns = 0;
+            int outstanding = (int)g->count;
+            int i;
+            ahoy_go_cancel_group(g);
+            for (task = g->all_tasks; task != NULL && ns < AHOY_GO_SNAP_MAX; task = task->all_next) {
+                if (task->done) continue;
+                snap[ns].name = task->name;
+                snap[ns].file = task->spawn_file;
+                snap[ns].line = task->spawn_line;
+                snap[ns].state = task->state;
+                ns++;
+            }
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+            fprintf(stderr, "\nFATAL: task group timed out after %ld ms", (long)ms);
+            if (file != NULL) fprintf(stderr, " (ahoy_wait at %s:%d)", ahoy_go_base_name(file), line);
+            fprintf(stderr, "\n  %d task(s) still outstanding; group cancelled\n", outstanding);
+            for (i = 0; i < ns; i++) {
+                fprintf(stderr, "    %-7s '%s' (spawned at %s:%d)\n",
+                        snap[i].state == 1 ? "running" : "queued",
+                        snap[i].name != NULL ? snap[i].name : "?",
+                        ahoy_go_base_name(snap[i].file), snap[i].line);
+            }
+            fflush(stderr);
+            exit(1);
+        }
+        // No helping here: running a queued task could take arbitrarily
+        // longer than the deadline (a 5 s task would defeat a 50 ms bound).
+        // Workers drain the queue; an unbounded join still helps, which is
+        // what keeps nested joins deadlock-free.
+        ahoy_go_cond_timedwait(&__ahoy_go_work, &__ahoy_go_mutex, remaining);
+        ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    }
+    if (g->failed) ahoy_go_report_group_failure(g);
+    ahoy_go_free_group_tasks(g);
+}
+
+/* Cancel the current group and drain its queued tasks, so a later join can
+ * still complete. Running tasks finish normally. Not reachable from Ahoy yet;
+ * this is the entry point a future recoverable-failure policy uses. */
+void ahoy_go_cancel_current(void) {
+    struct AhoyGoGroup* g = ahoy_go_tls_get();
+    AhoyGoTask* t;
+    if (g == NULL) return;
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    if (!g->cancelled) {
+        ahoy_go_cancel_group(g);
+        for (t = g->all_tasks; t != NULL; t = t->all_next) {
+            if (!t->done && t->state == 0) ahoy_go_complete_locked(t);
+        }
+    }
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+}
+
+int ahoy_go_task_count(void) {
+    struct AhoyGoGroup* g;
+    int n;
+    if (!__ahoy_go_started) return 0;
+    g = ahoy_go_tls_get();
+    if (g == NULL) return 0;
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    n = (int)g->count;
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    return n;
+}
+
+static void ahoy_go_report_append(char** buf, size_t* cap, size_t* used, const char* text) {
+    size_t n = strlen(text);
+    if (*used + n + 1 > *cap) {
+        size_t ncap = *cap * 2;
+        char* nb;
+        while (ncap < *used + n + 1) ncap *= 2;
+        nb = (char*)realloc(*buf, ncap);
+        if (nb == NULL) return;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *used, text, n);
+    *used += n;
+    (*buf)[*used] = '\0';
+}
+
+/* ahoy_tasks(): a human-readable snapshot of the current group. Used for
+ * debugging long-running task groups (the Erlang process_info analogue). */
+char* ahoy_go_tasks_report(void) {
+    struct AhoyGoGroup* g;
+    AhoyGoTask* t;
+    char* out;
+    size_t cap = 256;
+    size_t used = 0;
+    char line[384];
+    out = (char*)malloc(cap);
+    if (out == NULL) return NULL;
+    out[0] = '\0';
+    if (!__ahoy_go_started) {
+        snprintf(out, cap, "group: no tasks\n");
+        return out;
+    }
+    g = ahoy_go_tls_get();
+    if (g == NULL) {
+        snprintf(out, cap, "group: no tasks\n");
+        return out;
+    }
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    snprintf(line, sizeof(line), "group: %ld outstanding, failed=%d cancelled=%d\n",
+             g->count, g->failed, g->cancelled);
+    ahoy_go_report_append(&out, &cap, &used, line);
+    for (t = g->all_tasks; t != NULL; t = t->all_next) {
+        if (t->done) continue;
+        snprintf(line, sizeof(line), "  %-7s '%s' (spawned at %s:%d)\n",
+                 t->state == 1 ? "running" : "queued",
+                 t->name != NULL ? t->name : "?",
+                 ahoy_go_base_name(t->spawn_file), t->spawn_line);
+        ahoy_go_report_append(&out, &cap, &used, line);
+    }
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    // No trailing newline: print(t) should add exactly one.
+    if (used > 0 && out[used - 1] == '\n') out[used - 1] = '\0';
+    return out;
+}
+
+void ahoy_go_join_current(void) {
+    ahoy_go_join_group(ahoy_go_tls_get());
+}
+
+/* Wait for specific task handles, helping the queue while blocked. This is
+ * the per-root auto-join the checker uses for parent reads: independent
+ * tasks the parent did not touch keep running. Handles point at records kept
+ * alive until the group leaves; NULL/stale entries (a spawn in a non-taken
+ * branch) are skipped. */
+void ahoy_go_wait_handles(void** handles, int n) {
+    int i;
+    // A thread running inside a task may be the pool's last worker (a nested
+    // spawn), so it must run queued work instead of sleeping or it could
+    // deadlock. The main thread never helps here: workers drain the queue,
+    // and running an unrelated long task would delay the very value this
+    // wait was asked for (that is the difference between a per-value wait and
+    // a full join).
+    int may_help = ahoy_go_cur_task_get() != NULL;
+    for (i = 0; i < n; i++) {
+        AhoyGoTask* task = (AhoyGoTask*)handles[i];
+        if (task == NULL) continue;
+        for (;;) {
+            AhoyGoTask* next;
+            ahoy_go_mutex_lock(&__ahoy_go_mutex);
+            if (task->done) {
+                ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+                break;
+            }
+            if (may_help && __ahoy_go_head != NULL) {
+                next = __ahoy_go_head;
+                __ahoy_go_head = next->next;
+                if (__ahoy_go_head == NULL) __ahoy_go_tail = NULL;
+                ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+                ahoy_go_run(next);
+                continue;
+            }
+            ahoy_go_cond_wait(&__ahoy_go_work, &__ahoy_go_mutex);
+            ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+        }
+    }
+}
+
+void ahoy_go_leave(void) {
+    struct AhoyGoGroup* g = ahoy_go_tls_get();
+    struct AhoyGoGroup* parent;
+    if (g == NULL) return;
+    parent = g->parent;
+    ahoy_go_join_group(g);
+    ahoy_go_free_group_tasks(g);
+    ahoy_go_tls_set(parent);
+}
+
+/* Submit a task, optionally waiting for earlier producer tasks. This is the
+ * internal hand-off channel behind read-after-write spawns: the dependent is
+ * counted in the group immediately, but is only queued when every producer
+ * has finished. No user channel syntax is involved. */
+void* ahoy_go_submit_deps(AhoyGoFn fn, void* env, void** deps, int ndeps,
+                          const char* name, const char* file, int line) {
+    AhoyGoTask* task;
+    struct AhoyGoGroup* group;
+    int i;
+    if (!__ahoy_go_started) ahoy_go_init();
+    group = ahoy_go_tls_get();
+    if (group == NULL) {
+        // No active function group: run now. This should be unreachable in
+        // generated code (every spawning function has a prologue), but it
+        // turns a codegen bug into correct sequential behavior instead of a
+        // detached task with no owner.
+        fn(env);
+        return NULL;
+    }
+    task = (AhoyGoTask*)calloc(1, sizeof(AhoyGoTask));
+    if (task == NULL) {
+        fprintf(stderr, "ahoy: out of memory submitting task\n");
+        abort();
+    }
+    task->fn = fn;
+    task->env = env;
+    task->group = group;
+    task->name = name;
+    task->spawn_file = file;
+    task->spawn_line = line;
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    task->all_next = group->all_tasks;
+    group->all_tasks = task;
+    if (group->cancelled) {
+        // The group is already failing/timed out; record the task so later
+        // waits skip it, but never start it.
+        task->done = 1;
+        task->state = 2;
+        ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+        return task;
+    }
+    group->count++;
+    if (ndeps > 0) {
+        task->deps = (AhoyGoTask**)calloc((size_t)ndeps, sizeof(AhoyGoTask*));
+        task->ndeps = ndeps;
+    }
+    for (i = 0; i < ndeps; i++) {
+        AhoyGoTask* producer = (AhoyGoTask*)deps[i];
+        if (producer == NULL || producer->done) continue;
+        task->deps[task->deps_left++] = producer;
+    }
+    if (task->deps_left == 0) {
+        ahoy_go_enqueue_locked(task);
+        ahoy_go_cond_signal(&__ahoy_go_work);
+    }
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    return task;
+}
+
+void* ahoy_go_submit(AhoyGoFn fn, void* env, const char* name, const char* file, int line) {
+    return ahoy_go_submit_deps(fn, env, NULL, 0, name, file, line);
+}
+
+void ahoy_go_shutdown(void) {
+    int i;
+    if (!__ahoy_go_started) return;
+    ahoy_go_mutex_lock(&__ahoy_go_mutex);
+    __ahoy_go_stop = 1;
+    ahoy_go_cond_broadcast(&__ahoy_go_work);
+    ahoy_go_mutex_unlock(&__ahoy_go_mutex);
+    for (i = 0; i < __ahoy_go_workers; i++) {
+#if defined(_WIN32)
+        WaitForSingleObject(__ahoy_go_threads[i], INFINITE);
+        CloseHandle(__ahoy_go_threads[i]);
+#else
+        pthread_join(__ahoy_go_threads[i], NULL);
+#endif
+    }
+    free(__ahoy_go_threads);
+    __ahoy_go_threads = NULL;
+    ahoy_go_cond_destroy(&__ahoy_go_work);
+    ahoy_go_mutex_destroy(&__ahoy_go_mutex);
+#if defined(_WIN32)
+    if (__ahoy_go_tls != TLS_OUT_OF_INDEXES) {
+        TlsFree(__ahoy_go_tls);
+        __ahoy_go_tls = TLS_OUT_OF_INDEXES;
+    }
+    if (__ahoy_go_cur_tls != TLS_OUT_OF_INDEXES) {
+        TlsFree(__ahoy_go_cur_tls);
+        __ahoy_go_cur_tls = TLS_OUT_OF_INDEXES;
+    }
+#else
+    if (__ahoy_go_tls_ready) {
+        pthread_key_delete(__ahoy_go_tls);
+        __ahoy_go_tls_ready = 0;
+    }
+    if (__ahoy_go_cur_tls_ready) {
+        pthread_key_delete(__ahoy_go_cur_tls);
+        __ahoy_go_cur_tls_ready = 0;
+    }
+#endif
+    __ahoy_go_started = 0;
+    __ahoy_go_stop = 0;
 }
 `
 }

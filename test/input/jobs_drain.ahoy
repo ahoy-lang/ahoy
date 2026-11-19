@@ -24,7 +24,7 @@ $
 	loop while got is not 5 do
 		got = got + pool.drain(&collect, acc)
 	$
-	total: acc.sum()
+	total: acc.total()
 	print(total)
 	expected.push("55")
 
