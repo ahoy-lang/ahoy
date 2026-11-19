@@ -224,6 +224,8 @@ type CodeGenerator struct {
 	currentFunctionReturnType     string                                  // Return type of current function
 	currentFunctionHasMultiReturn bool                                    // Whether current function has multiple returns
 	hasMainFunc                   bool                                    // Whether there's an Ahoy main function
+	pendingGlobals                []*ahoy.ASTNode                         // top-level variables to initialize at main entry
+	globalExterns                 strings.Builder                         // extern declarations appended inside main.h
 	arrayElementTypes             map[string]string                       // array variable name -> element type
 	distinctTypes                 map[string]string                       // distinct newtype name -> base Ahoy type
 	reportedElemMismatch          map[string]bool                         // arrays already flagged for tracked-vs-declared element disagreement (dedupes the internal error)
@@ -599,6 +601,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 			gen.output.WriteString(" = NULL;\n")
 		}
 	}
+
+	// Top-level variables become persistent package globals. They are
+	// declared at file scope and initialized once at the start of ahoy_main.
+	gen.collectGlobalVariables(ast)
 
 	// Generate main code (skipping type declarations since they're already generated)
 	gen.generateNode(ast)
@@ -1190,6 +1196,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("}\n")
 	}
 
+	if gen.globalExterns.Len() > 0 {
+		gen.header.WriteString("\n// package globals\n")
+		gen.header.WriteString(gen.globalExterns.String())
+	}
 	gen.header.WriteString("#endif // AHOY_MAIN_H\n")
 
 	files := make(map[string]string)
@@ -1929,6 +1939,99 @@ func (gen *CodeGenerator) checkForMainFunction(node *ahoy.ASTNode) {
 	for _, child := range node.Children {
 		gen.checkForMainFunction(child)
 	}
+}
+
+// collectGlobalVariables turns top-level variable declarations into package
+// globals. They are defined once at file scope (with an extern in main.h for
+// multi-TU builds) and initialized at the start of ahoy_main.
+func (gen *CodeGenerator) collectGlobalVariables(node *ahoy.ASTNode) {
+	if !gen.hasMainFunc || node == nil || node.Type != ahoy.NODE_PROGRAM {
+		return
+	}
+	for _, child := range node.Children {
+		if child == nil || child.Type != ahoy.NODE_VARIABLE_DECLARATION {
+			continue
+		}
+		gen.emitGlobalStorage(child)
+		gen.pendingGlobals = append(gen.pendingGlobals, child)
+	}
+}
+
+func (gen *CodeGenerator) emitGlobalStorage(node *ahoy.ASTNode) {
+	if node == nil || node.Value == "" || len(node.Children) == 0 {
+		return
+	}
+	varType := node.DataType
+	if varType == "" || varType == "unknown" {
+		varType = gen.inferType(node.Children[0])
+	}
+	if varType == "" || varType == "unknown" {
+		varType = "int"
+	}
+	cType := gen.mapType(varType)
+	gen.variables[node.Value] = varType
+	gen.declaredGlobalVars[node.Value] = true
+	if strings.HasPrefix(varType, "array[") && strings.HasSuffix(varType, "]") {
+		elem := strings.TrimSuffix(strings.TrimPrefix(varType, "array["), "]")
+		gen.arrayElementTypes[node.Value] = elem
+		if strings.HasPrefix(elem, "array[") {
+			inner := strings.TrimSuffix(strings.TrimPrefix(elem, "array["), "]")
+			gen.array2DElementTypes[node.Value] = inner
+		}
+	}
+	gen.globalExterns.WriteString("extern ")
+	gen.globalExterns.WriteString(cType)
+	gen.globalExterns.WriteString(" ")
+	gen.globalExterns.WriteString(node.Value)
+	gen.globalExterns.WriteString(";\n")
+	gen.globalExterns.WriteString("extern int ")
+	gen.globalExterns.WriteString(node.Value)
+	gen.globalExterns.WriteString("__ahoy_global_ready;\n")
+	if node.File != "" {
+		gen.funcDecls.WriteString("#line ")
+		gen.funcDecls.WriteString(strconv.Itoa(node.Line))
+		gen.funcDecls.WriteString(" \"")
+		gen.funcDecls.WriteString(gen.escapedFile(node.File))
+		gen.funcDecls.WriteString("\"\n")
+	}
+	gen.funcDecls.WriteString(cType)
+	gen.funcDecls.WriteString(" ")
+	gen.funcDecls.WriteString(node.Value)
+	gen.funcDecls.WriteString(";\n")
+	gen.funcDecls.WriteString("int ")
+	gen.funcDecls.WriteString(node.Value)
+	gen.funcDecls.WriteString("__ahoy_global_ready = 0;\n")
+}
+
+// emitGlobalInits runs at the top of ahoy_main, after the frame arena and
+// mark stack exist. Initializers are heap-routed (never the frame arena), so
+// a global array/string survives the frame rewind.
+func (gen *CodeGenerator) emitGlobalInits() {
+	savedArena := gen.arenaRouting
+	savedCtx := gen.currentTypeContext
+	gen.arenaRouting = false
+	for _, g := range gen.pendingGlobals {
+		name := g.Value
+		gen.writeIndent()
+		gen.output.WriteString("if (!")
+		gen.output.WriteString(name)
+		gen.output.WriteString("__ahoy_global_ready) {\n")
+		gen.indent++
+		gen.writeIndent()
+		gen.output.WriteString(name)
+		gen.output.WriteString("__ahoy_global_ready = 1;\n")
+		gen.writeIndent()
+		gen.output.WriteString(name)
+		gen.output.WriteString(" = ")
+		gen.currentTypeContext = gen.variables[name]
+		gen.generateNode(g.Children[0])
+		gen.output.WriteString(";\n")
+		gen.currentTypeContext = savedCtx
+		gen.indent--
+		gen.writeIndent()
+		gen.output.WriteString("}\n")
+	}
+	gen.arenaRouting = savedArena
 }
 
 // scanVariableTypes scans all variable declarations to populate type information
@@ -2946,6 +3049,9 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 			if child.File != "" {
 				gen.currentFile = child.File
 			}
+			if child.Type == ahoy.NODE_VARIABLE_DECLARATION && gen.hasMainFunc {
+				continue // emitted as a package global + init at main entry
+			}
 			gen.generateNodeInternal(child, true)
 		}
 
@@ -3762,6 +3868,10 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		gen.output.WriteString("AhoyArenaMark __ahoy_marks[64];\n")
 		gen.writeIndent()
 		gen.output.WriteString("__ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
+	}
+
+	if funcName == "main" && len(gen.pendingGlobals) > 0 {
+		gen.emitGlobalInits()
 	}
 
 	// Implicit wait group for every function that spawns tasks. The group
@@ -4615,7 +4725,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				aliasVarType = gen.functionVars[varName]
 			}
 			ct := gen.mapType(aliasVarType)
-			aliasGuard = !gen.isStaticVar(varName) && gen.heapAllocatedVars[varName] &&
+			aliasGuard = !gen.isStaticVar(varName) && !gen.declaredGlobalVars[varName] && gen.heapAllocatedVars[varName] &&
 				!gen.functionParameters[varName] && !gen.escapingVars[varName] &&
 				len(gen.aliasEdges[varName]) == 0 && aliasVarType != "" &&
 				strings.HasSuffix(ct, "*")
@@ -4633,7 +4743,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 		// either before RHS evaluation (legacy order) or after it (temp
 		// order, see below) — never both.
 		eagerCode := ""
-		if gen.currentFunction != "" && !aliasRebind && !gen.isStaticVar(varName) && gen.heapAllocatedVars[varName] && !gen.functionParameters[varName] && !gen.escapingVars[varName] && len(gen.aliasEdges[varName]) == 0 && (valueNode.Type != ahoy.NODE_IDENTIFIER || valueNode.Value != varName) {
+		if gen.currentFunction != "" && !aliasRebind && !gen.isStaticVar(varName) && !gen.declaredGlobalVars[varName] && gen.heapAllocatedVars[varName] && !gen.functionParameters[varName] && !gen.escapingVars[varName] && len(gen.aliasEdges[varName]) == 0 && (valueNode.Type != ahoy.NODE_IDENTIFIER || valueNode.Value != varName) {
 			// Get the variable type
 			varType := gen.heapVarTypes[varName]
 			if varType == "" {
@@ -4900,7 +5010,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 					delete(gen.heapVarTypes, varName)
 					delete(gen.heapArrayOwnsStrings, varName)
 				}
-			} else if gen.valueAllocatesString(valueNode) || valueNode.Type == ahoy.NODE_F_STRING || gen.ownedReadNeedsDup(valueNode) || gen.isOwnedStringReturningCall(valueNode) {
+			} else if !gen.declaredGlobalVars[varName] && (gen.valueAllocatesString(valueNode) || valueNode.Type == ahoy.NODE_F_STRING || gen.ownedReadNeedsDup(valueNode) || gen.isOwnedStringReturningCall(valueNode)) {
 				// Fresh string assigned (concatenation, sprintf, methods,
 				// user-function string returns per the v1 return contract —
 				// or a bound f-string, duplicated at emission above — or an
@@ -8735,7 +8845,7 @@ func (gen *CodeGenerator) registerHeapAllocation(varName string, varType string)
 	// Function-local `static` storage persists across calls: never auto-free
 	// it (scope exit would dangle the next call). Reassignments leak the old
 	// value, soundly.
-	if gen.isStaticVar(varName) {
+	if gen.isStaticVar(varName) || gen.declaredGlobalVars[varName] {
 		return
 	}
 
@@ -18259,6 +18369,13 @@ static void ahoy_crash_write_hex(uintptr_t v) {
 // have_addr: si_addr available. rw: 1 = write fault, 0 = read fault,
 // 2 = permission fault (SEGV_ACCERR, often a write to read-only memory),
 // -1 = unknown. fpe: si_code for SIGFPE (FPE_INTDIV etc.), 0 otherwise.
+#if defined(__linux__)
+/* Debug-only C backtrace (AHOY_CRASH_BACKTRACE=1). Declared here so the
+ * generated TU does not need execinfo.h on older toolchains. */
+extern int backtrace(void**, int);
+extern void backtrace_symbols_fd(void* const*, int, int);
+#endif
+
 static void ahoy_report_crash(int sig, int have_addr, uintptr_t addr, int rw, int fpe) {
     const char* file = (const char*)__ahoy_file;
     int line = __ahoy_line;
@@ -18331,6 +18448,14 @@ static void ahoy_report_crash(int sig, int have_addr, uintptr_t addr, int rw, in
     ahoy_crash_write("  - Check array accesses are within bounds\n");
     ahoy_crash_write("  - Ensure variables are initialized before use\n");
     ahoy_crash_write("  - Verify pointers are not null\n");
+#if defined(__linux__)
+    if (getenv("AHOY_CRASH_BACKTRACE") != NULL) {
+        void* bt[32];
+        int n = backtrace(bt, 32);
+        ahoy_crash_write("\n  C backtrace:\n");
+        backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    }
+#endif
     ahoy_crash_write("\n========================================\n");
 }
 
@@ -22718,6 +22843,27 @@ static void ahoy_jobs_free(struct AhoyPool* pool, struct AhoyJob* job) {
     free(job);
 }
 
+static void ahoy_job_execute(struct AhoyPool* pool, struct AhoyJob* job) {
+    AhoyArenaMark job_mark = ahoy_arena_mark(__ahoy_frame_arena);
+    if (job->kind == 1) {
+        ((void(*)(void*, intptr_t, intptr_t, intptr_t, intptr_t, void*))job->fn.fn)(
+            job->fn.env, job->a0, job->a1, job->a2, job->a3, (void*)job);
+    } else {
+        job->result = ((intptr_t(*)(void*, intptr_t))job->fn.fn)(job->fn.env, job->arg);
+    }
+    ahoy_arena_rewind(__ahoy_frame_arena, job_mark);
+    pthread_mutex_lock(&pool->mutex);
+    job->in_completed = 1;
+    job->next_completed = NULL;
+    if (pool->completed_tail) pool->completed_tail->next_completed = job; else pool->completed = job;
+    pool->completed_tail = job;
+    pthread_mutex_unlock(&pool->mutex);
+    pthread_mutex_lock(&job->mutex);
+    job->done = 1;
+    pthread_cond_broadcast(&job->cond);
+    pthread_mutex_unlock(&job->mutex);
+}
+
 static void* ahoy_job_worker(void* data) {
     struct AhoyPool* pool = (struct AhoyPool*)data;
     /* Per-worker arena (phase 6): each worker owns a private frame arena
@@ -22745,35 +22891,9 @@ static void* ahoy_job_worker(void* data) {
         if (pool->head == NULL) pool->tail = NULL;
         pthread_mutex_unlock(&pool->mutex);
 
-        /* Rewind per job so worker temps do not accumulate across jobs. */
-        AhoyArenaMark __job_mark = ahoy_arena_mark(__ahoy_frame_arena);
-
-        if (job->kind == 1) {
-            /* v2: the task writes its result back through the job slot it
-               was handed, so nothing travels on the return value. */
-            ((void(*)(void*, intptr_t, intptr_t, intptr_t, intptr_t, void*))job->fn.fn)(
-                job->fn.env, job->a0, job->a1, job->a2, job->a3, (void*)job);
-        } else {
-            job->result = ((intptr_t(*)(void*, intptr_t))job->fn.fn)(job->fn.env, job->arg);
-        }
-
-        /* Reclaim worker temps; returned results are Owned (return contract)
-           so they survive the rewind. */
-        ahoy_arena_rewind(__ahoy_frame_arena, __job_mark);
-
-        /* queue it for drain() before signalling done, so a waiter that sees
-           done is guaranteed the queue entry already exists (or was skipped) */
-        pthread_mutex_lock(&pool->mutex);
-        job->in_completed = 1;
-        job->next_completed = NULL;
-        if (pool->completed_tail) pool->completed_tail->next_completed = job; else pool->completed = job;
-        pool->completed_tail = job;
-        pthread_mutex_unlock(&pool->mutex);
-
-        pthread_mutex_lock(&job->mutex);
-        job->done = 1;
-        pthread_cond_broadcast(&job->cond);
-        pthread_mutex_unlock(&job->mutex);
+        /* Rewind per job so worker temps do not accumulate across jobs;
+           ahoy_job_execute also queues the completed job and publishes done. */
+        ahoy_job_execute(pool, job);
     }
     ahoy_arena_destroy(__ahoy_frame_arena);
     __ahoy_frame_arena = __prev_arena;
@@ -22783,13 +22903,22 @@ static void* ahoy_job_worker(void* data) {
 AhoyPool* ahoy_jobs_new(int count) {
     if (count < 1) count = 1;
     AhoyPool* pool = (AhoyPool*)calloc(1, sizeof(AhoyPool));
+#ifdef __TINYC__
+    /* TCC has no TLS: the worker arena pointer is process-wide, so a worker
+       and the main thread would race on __ahoy_frame_arena. Run jobs inline
+       on the submitting thread instead (correct, just serial). */
+    (void)count;
+    pool->thread_count = 0;
+    pool->threads = NULL;
+#else
     pool->thread_count = count;
     pool->threads = (pthread_t*)calloc(count, sizeof(pthread_t));
-    pthread_mutex_init(&pool->mutex, NULL);
-    pthread_cond_init(&pool->work, NULL);
     for (int i = 0; i < count; i++) {
         pthread_create(&pool->threads[i], NULL, ahoy_job_worker, pool);
     }
+#endif
+    pthread_mutex_init(&pool->mutex, NULL);
+    pthread_cond_init(&pool->work, NULL);
     return pool;
 }
 
@@ -22801,12 +22930,15 @@ AhoyJob* ahoy_jobs_submit(AhoyPool* pool, AhoyFn fn, intptr_t arg) {
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
     pthread_mutex_lock(&pool->mutex);
-    if (pool->tail) pool->tail->next = job; else pool->head = job;
-    pool->tail = job;
+    if (pool->thread_count != 0) {
+        if (pool->tail) pool->tail->next = job; else pool->head = job;
+        pool->tail = job;
+        pthread_cond_signal(&pool->work);
+    }
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
-    pthread_cond_signal(&pool->work);
     pthread_mutex_unlock(&pool->mutex);
+    if (pool->thread_count == 0) ahoy_job_execute(pool, job);
     return job;
 }
 
@@ -22923,16 +23055,17 @@ void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
     pthread_mutex_lock(&pool->mutex);
-    if (pool->tail) pool->tail->next = job; else pool->head = job;
-    pool->tail = job;
+    if (pool->thread_count != 0) {
+        if (pool->tail) pool->tail->next = job; else pool->head = job;
+        pool->tail = job;
+        /* Broadcast, not signal: parloop stages N jobs back to back, and a
+           signal wakes one waiter while the others may not be waiting yet. */
+        pthread_cond_broadcast(&pool->work);
+    }
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
-    /* Broadcast, not signal: parloop stages N jobs back to back, and a signal
-       wakes one waiter while the others may not be waiting yet -- the rest
-       then sleep through their jobs and one worker runs them serially
-       (measured 4x slowdown). */
-    pthread_cond_broadcast(&pool->work);
     pthread_mutex_unlock(&pool->mutex);
+    if (pool->thread_count == 0) ahoy_job_execute(pool, job);
     {
         /* capture before wait() frees the job */
         AhoyJob* j = job;
@@ -22964,12 +23097,15 @@ void* ahoy_jobs_go(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
     pthread_mutex_lock(&pool->mutex);
-    if (pool->tail) pool->tail->next = job; else pool->head = job;
-    pool->tail = job;
+    if (pool->thread_count != 0) {
+        if (pool->tail) pool->tail->next = job; else pool->head = job;
+        pool->tail = job;
+        pthread_cond_signal(&pool->work);
+    }
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
-    pthread_cond_signal(&pool->work);
     pthread_mutex_unlock(&pool->mutex);
+    if (pool->thread_count == 0) ahoy_job_execute(pool, job);
     (void)kind;
     return job;
 }

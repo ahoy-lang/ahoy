@@ -573,8 +573,12 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 		if opToken.Type == TOKEN_EQUALS {
 			if p.LintMode {
 				_, existsInFunc := p.functionScope[varName]
-				_, existsGlobal := p.declaredVars[varName]
-				alreadyDeclared := existsInFunc || existsGlobal
+				_, existsLocal := p.declaredVars[varName]
+				_, existsGlobal := p.globalVars[varName]
+				if !existsGlobal && p.programNames != nil {
+					existsGlobal = p.programNames[varName]
+				}
+				alreadyDeclared := existsInFunc || existsLocal || existsGlobal
 
 				if !alreadyDeclared && varName != "_" {
 					errMsg := fmt.Sprintf("Cannot assign to undeclared variable '%s'. Use ':' or '%s:type=' for an explicit type", varName, varName)
@@ -635,6 +639,9 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 
 		// Record the declaration in every mode; see nameIsKnownVariable.
 		p.recordKnownVar(name.Value)
+		if !p.inFunctionBody && name.Value != "_" {
+			p.globalVars[name.Value] = line
+		}
 
 		// In lint mode, infer and track the variable's type (but not for _ placeholder)
 		if p.LintMode && name.Value != "_" {
@@ -1129,6 +1136,9 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 		// declaration path (`name: value` and `name:type= value`), and it builds
 		// its node through nodeType rather than a literal, so it is easy to miss.
 		p.recordKnownVar(name.Value)
+		if !p.inFunctionBody && isDeclaration && name.Value != "_" {
+			p.globalVars[name.Value] = line
+		}
 
 		// Return appropriate node type based on whether this is declaration or reassignment
 		nodeType := NODE_ASSIGNMENT

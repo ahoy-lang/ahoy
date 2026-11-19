@@ -36,6 +36,24 @@ Rules:
 This is why the engine's `xform.h`, `fidx.h`, `sidx.h`, `texstate.h` and the
 profiler state could move into Ahoy.
 
+## Package globals
+
+Top-level variables are package globals, shared by every file in the same
+`program`. They are initialized once at the start of `ahoy_main` and are never
+auto-freed:
+
+```ahoy
+counter: int = 10
+names: array[string] = []
+greeting: string = "hi"
+scores: dict<string,int> = {"a": 1}
+```
+
+Use them for state that has to be shared between files or functions. Use
+function-local `static` when the storage should stay private to one function.
+Globals are emitted as file-scope definitions plus `extern` declarations in
+`main.h`, so multi-TU gcc/clang builds see one shared copy.
+
 ## Growable text builders
 
 ```ahoy

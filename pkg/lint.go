@@ -24,6 +24,7 @@ func newParser(tokens []Token, sourceFilePath string, lintMode bool) *Parser {
 		constantsInMain:     make(map[string]bool),
 		constantUsages:      make(map[string][]int),
 		declaredVars:        make(map[string]int),
+		globalVars:          make(map[string]int),
 		functionScopeStack:  make([]map[string]string, 0),
 		structs:             make(map[string]*StructDefinition),
 		sums:                make(map[string]bool),
@@ -111,6 +112,12 @@ func parseLint(tokens []Token, sourceFilePath string, programNames []string, pro
 
 func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
 	parser := newParser(tokens, sourceFilePath, true)
+	if len(programNames) > 0 {
+		parser.programNames = make(map[string]bool, len(programNames))
+		for _, name := range programNames {
+			parser.programNames[name] = true
+		}
+	}
 	ast := parser.parseProgram()
 	// Seed the sibling files' type tables. Local declarations win so a file's
 	// own diagnostics still point at the right definition.

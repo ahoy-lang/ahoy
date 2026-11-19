@@ -88,3 +88,49 @@ $
 		t.Error("sb_text returns the builder's live buffer and must not be freed")
 	}
 }
+
+// Top-level variables are package globals: declared at file scope, exposed
+// through main.h for multi-TU builds, initialized once at ahoy_main entry,
+// and never auto-freed by a function that assigns them.
+func TestPackageGlobalsEmitFileScopeAndSurviveFunctions(t *testing.T) {
+	src := `program p
+
+counter: int = 10
+names: array[string] = []
+greeting: string = "hi"
+scores: dict<string,int> = {"a": 1}
+
+@ bump || int:
+	counter = counter + 1
+	greeting = greeting + "!"
+	names.push("x")
+	scores["b"] = 2
+	return counter
+$
+
+@ main ||:
+	n: bump()
+	print(n, greeting, names.length, scores["b"])
+$
+`
+	if _, errs := ahoy.ParseLint(ahoy.Tokenize(src)); len(errs) > 0 {
+		for _, e := range errs {
+			if e.Severity != "warning" {
+				t.Fatalf("global lint error: %s (%d:%d)", e.Message, e.Line, e.Column)
+			}
+		}
+	}
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
+	out := GenerateCWithFilename(ast, "test.ahoy")
+	for _, want := range []string{
+		"int counter;",
+		"counter__ahoy_global_ready",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("generated C missing %q", want)
+		}
+	}
+	if strings.Contains(out, "free(names)") || strings.Contains(out, "free(greeting)") {
+		t.Error("a function assigning a package global must not free it")
+	}
+}

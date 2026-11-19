@@ -228,6 +228,8 @@ type Parser struct {
 	constantsInMain     map[string]bool               // Track constants declared in main function
 	constantUsages      map[string][]int              // Track where identifiers are used (name -> list of line numbers)
 	declaredVars        map[string]int                // Track variable declarations (name -> line number) for error reporting
+	globalVars          map[string]int                // Top-level declarations, visible inside function bodies
+	programNames        map[string]bool               // names declared by sibling files (program lint)
 	functionScopeStack  []map[string]string           // Stack of function scopes for conditional blocks
 	structs             map[string]*StructDefinition  // Track struct definitions
 	sums                map[string]bool               // Sum type payload structs (name -> true)
