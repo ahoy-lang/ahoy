@@ -134,3 +134,19 @@ $
 		t.Error("a function assigning a package global must not free it")
 	}
 }
+
+// Byte/string round-trip builtins keep pak-style binary work in Ahoy.
+func TestBytesToStringBuiltinsEmit(t *testing.T) {
+	src := `program p
+@ main ||:
+	b: array[int] = string_to_bytes("hi")
+	s: string = bytes_to_string(b)
+	print(s)
+$
+`
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
+	out := GenerateCWithFilename(ast, "test.ahoy")
+	if !strings.Contains(out, "ahoy_std_string_to_bytes") || !strings.Contains(out, "ahoy_std_bytes_to_string") {
+		t.Fatal("byte/string helpers not emitted")
+	}
+}

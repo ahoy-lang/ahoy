@@ -81,6 +81,17 @@ ok: fs_write_bytes("out.bin", bytes)
 
 Each element is one byte (0..255). There is a 64 MiB read cap.
 
+## Byte/string conversion
+
+```ahoy
+bytes: array[int] = string_to_bytes("héllo")
+text: string = bytes_to_string(bytes)
+```
+
+`bytes_to_string` builds a fresh string from raw bytes; `string_to_bytes`
+returns the raw UTF-8 bytes as `array[int]`. These complement
+`fs_read_bytes`/`fs_write_bytes` for pak records and binary formats.
+
 ## Environment
 
 ```ahoy

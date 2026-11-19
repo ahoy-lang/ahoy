@@ -361,8 +361,10 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	// Binary file I/O: byte arrays in, byte arrays out. The array is a
 	// fresh heap allocation (caller-owned like fs_list); missing files
 	// yield an empty array / false.
-	"fs_read_bytes":  {Name: "fs_read_bytes", Category: "builtin", MethodName: "fs_read_bytes", ReturnType: "array[int]", Params: "path:string", Doc: "Reads a whole file as bytes (array[int]); empty when missing/unreadable"},
-	"fs_write_bytes": {Name: "fs_write_bytes", Category: "builtin", MethodName: "fs_write_bytes", ReturnType: "bool", Params: "path:string, bytes:array[int]", Doc: "Writes bytes (array[int]) to a file, truncating; false on failure"},
+	"fs_read_bytes":   {Name: "fs_read_bytes", Category: "builtin", MethodName: "fs_read_bytes", ReturnType: "array[int]", Params: "path:string", Doc: "Reads a whole file as bytes (array[int]); empty when missing/unreadable"},
+	"fs_write_bytes":  {Name: "fs_write_bytes", Category: "builtin", MethodName: "fs_write_bytes", ReturnType: "bool", Params: "path:string, bytes:array[int]", Doc: "Writes bytes (array[int]) to a file, truncating; false on failure"},
+	"bytes_to_string": {Name: "bytes_to_string", Category: "builtin", MethodName: "bytes_to_string", ReturnType: "string", Params: "bytes:array[int]", Doc: "Builds a string from raw bytes (each element 0..255); fresh copy"},
+	"string_to_bytes": {Name: "string_to_bytes", Category: "builtin", MethodName: "string_to_bytes", ReturnType: "array[int]", Params: "text:string", Doc: "Raw UTF-8 bytes of a string as array[int]"},
 	// Synchronous command capture for tools (lint output, version probes).
 	// Unlike spawn_detached this waits for EOF before returning.
 	"exec_capture":  {Name: "exec_capture", Category: "builtin", MethodName: "exec_capture", ReturnType: "string", Params: "cmd:string", Doc: "Runs cmd through sh and returns merged stdout+stderr (capped 1 MiB); '' on failure"},

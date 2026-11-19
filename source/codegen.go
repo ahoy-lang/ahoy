@@ -1020,6 +1020,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	if gen.fsBuiltins["fs_write_bytes"] {
 		gen.header.WriteString("int ahoy_std_fs_write_bytes(const char* path, AhoyArray* bytes);\n")
 	}
+	if gen.fsBuiltins["bytes_to_string"] {
+		gen.header.WriteString("char* ahoy_std_bytes_to_string(AhoyArray* bytes);\n")
+	}
+	if gen.fsBuiltins["string_to_bytes"] {
+		gen.header.WriteString("AhoyArray* ahoy_std_string_to_bytes(const char* text);\n")
+	}
 	if gen.fsBuiltins["exec_capture"] {
 		gen.header.WriteString("char* ahoy_std_exec_capture(const char* cmd);\n")
 	}
@@ -11368,6 +11374,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
 		"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
 		"fs_read_text", "fs_read_bytes", "fs_write_bytes", "exec_capture",
+		"bytes_to_string", "string_to_bytes",
 		"shell_quote", "clipboard_set", "env_get",
 		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
 		"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
@@ -11378,7 +11385,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// use the ahoy_std_ prefix so they never collide with bell's
 		// glue.h (ahoy_fs_list et al. are static there).
 		gen.fsBuiltins[node.Value] = true
-		if node.Value == "fs_list" || node.Value == "fs_read_bytes" {
+		if node.Value == "fs_list" || node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" {
 			gen.arrayImpls = true
 		}
 		gen.output.WriteString("ahoy_std_")
@@ -15227,8 +15234,11 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		if node.Value == "fs_list" {
 			return "array[string]"
 		}
-		if node.Value == "fs_read_bytes" {
+		if node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" {
 			return "array[int]"
+		}
+		if node.Value == "bytes_to_string" {
+			return "string"
 		}
 		if node.Value == "sb_new" || node.Value == "sb_length" {
 			return "int"
@@ -20607,6 +20617,29 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 	}
 	if use("ptr_str_at") {
 		gen.funcDecls.WriteString("char* ahoy_std_ptr_str_at(void* p, int i) { if (!p) return \"\"; { char* s = ((char**)p)[i]; return s ? s : \"\"; } }\n\n")
+	}
+
+	// ---- raw byte <-> string conversion ----
+	if use("bytes_to_string") {
+		gen.funcDecls.WriteString("char* ahoy_std_bytes_to_string(AhoyArray* bytes) {\n")
+		gen.funcDecls.WriteString("    char* out; int i, n;\n")
+		gen.funcDecls.WriteString("    if (!bytes) return strdup(\"\");\n")
+		gen.funcDecls.WriteString("    n = bytes->length; out = (char*)malloc((size_t)n + 1);\n")
+		gen.funcDecls.WriteString("    if (!out) return strdup(\"\");\n")
+		gen.funcDecls.WriteString("    for (i = 0; i < n; i++) out[i] = (char)(bytes->data[i] & 255);\n")
+		gen.funcDecls.WriteString("    out[n] = 0; return out;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("string_to_bytes") {
+		gen.funcDecls.WriteString("AhoyArray* ahoy_std_string_to_bytes(const char* text) {\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    const char* s = text ? text : \"\"; int i, n = (int)strlen(s);\n")
+		gen.funcDecls.WriteString("    arr->length = n; arr->capacity = n > 0 ? n : 1; arr->is_typed = 1; arr->element_type = AHOY_TYPE_INT;\n")
+		gen.funcDecls.WriteString("    arr->data = (intptr_t*)malloc((size_t)arr->capacity * sizeof(intptr_t));\n")
+		gen.funcDecls.WriteString("    arr->types = (AhoyValueType*)malloc((size_t)arr->capacity * sizeof(AhoyValueType));\n")
+		gen.funcDecls.WriteString("    for (i = 0; i < n; i++) { arr->data[i] = (intptr_t)(unsigned char)s[i]; arr->types[i] = AHOY_TYPE_INT; }\n")
+		gen.funcDecls.WriteString("    return arr;\n")
+		gen.funcDecls.WriteString("}\n\n")
 	}
 
 	// ---- binary file I/O: array[int] byte images ----

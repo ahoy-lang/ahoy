@@ -44,6 +44,7 @@ func init() {
 		"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
 		"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
 		"fs_read_text", "fs_read_bytes", "fs_write_bytes",
+		"bytes_to_string", "string_to_bytes",
 		"exec_capture", "shell_quote", "clipboard_set",
 		"env_get",
 		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
