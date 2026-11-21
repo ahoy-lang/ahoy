@@ -1382,6 +1382,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 						for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
 							p.advance()
 						}
+					} else if p.peek(1).Type == TOKEN_COMMA {
+						// Tuple assignment/reassignment inside a switch arm:
+						// r, g, b = v, t, p
+						stmt = p.parseTupleAssignment()
 					} else {
 						stmt = p.parseAssignmentOrExpression()
 					}
