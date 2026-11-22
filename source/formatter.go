@@ -95,6 +95,9 @@ func normaliseSpacing(line string) string {
 
 	// A loop counter is written without a space after its colon: loop i:0 to 9.
 	counterColon := strings.HasPrefix(strings.TrimSpace(code), "loop ")
+	// struct:soa / struct:json / enum:int keep the mode colon tight.
+	tightModeColon := strings.HasPrefix(strings.TrimSpace(code), "struct:") ||
+		strings.HasPrefix(strings.TrimSpace(code), "enum:")
 
 	var b strings.Builder
 	b.Grow(len(line) + 8)
@@ -157,6 +160,13 @@ func normaliseSpacing(line string) string {
 			}
 			trimTrailingSpace(&b)
 			b.WriteString(":")
+			if tightModeColon {
+				for i+1 < len(runes) && runes[i+1] == ' ' {
+					i++
+				}
+				pendingSpace = false
+				continue
+			}
 			inTypeAnnotation = !counterColon && isTypeAnnotationStart(runes[i+1:])
 			if !inTypeAnnotation && !counterColon {
 				b.WriteString(" ")
@@ -472,7 +482,7 @@ func opensBlock(text string) bool {
 	if strings.HasPrefix(trimmed, "@") {
 		return endsWithSignatureColon(trimmed)
 	}
-	for _, keyword := range []string{"struct ", "enum ", "type ", "when "} {
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "type ", "when ", "contract ", "impl "} {
 		if strings.HasPrefix(trimmed, keyword) {
 			return true
 		}
@@ -700,6 +710,7 @@ func collapseBlocks(lines []*fLine) []*fLine {
 			if bodyIdx < len(lines) && !lines[bodyIdx].blank && !lines[bodyIdx].closer {
 				closeIdx := bodyIdx + 1
 				if closeIdx < len(lines) && lines[closeIdx].closer &&
+					!lines[bodyIdx].selfClosing &&
 					lines[bodyIdx].indent == line.indent+1 &&
 					!opensBlock(lines[bodyIdx].text) {
 					header, inlineBody := splitHeaderBody(line.text)
@@ -741,7 +752,7 @@ func canCollapse(header string) bool {
 	if strings.HasPrefix(trimmed, "@") {
 		return isConcreteReturnType(functionReturnType(trimmed))
 	}
-	for _, keyword := range []string{"struct ", "enum ", "type ", "switch ", "on ", "when ", "loop ", "while ", "until "} {
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "type ", "switch ", "on ", "when ", "loop ", "while ", "until ", "contract ", "impl "} {
 		if strings.HasPrefix(trimmed, keyword) {
 			return false
 		}

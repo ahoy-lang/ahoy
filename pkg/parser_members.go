@@ -1234,6 +1234,17 @@ func (p *Parser) parseComplexReturnType() string {
 		return "any"
 	}
 
+	// Check for view[type] syntax - a non-owning window into an array.
+	// `view` stays a contextual type name (it is also a common variable
+	// name), so only `view[` in type position is consumed here.
+	if baseType == "view" && p.current().Type == TOKEN_LBRACKET {
+		p.advance() // consume [
+		elementType := p.current().Value
+		p.advance() // consume element type
+		p.expect(TOKEN_RBRACKET)
+		return fmt.Sprintf("view[%s]", elementType)
+	}
+
 	// Check for array[type] syntax - supports nested arrays like array[array[int]]
 	if baseType == "array" && p.current().Type == TOKEN_LBRACKET {
 		p.advance() // consume [

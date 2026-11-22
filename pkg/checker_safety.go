@@ -365,6 +365,7 @@ func validArrayMethods() map[string]bool {
 		"fill": true, "shuffle": true, "pick": true, "index_of": true, "reduce": true, "insert": true,
 		"append": true, "erase": true, "dup": true, "dupe": true, "clear": true, "size": true,
 		"any": true, "all": true, "count_if": true, "find_index": true, "remove": true,
+		"view": true,
 	}
 }
 
@@ -395,6 +396,9 @@ func isValidBuiltinMethod(recvType, method string) bool {
 	}
 	if len(base) >= 7 && base[:7] == "buffer[" {
 		return method == "len" || method == "length"
+	}
+	if len(base) >= 5 && base[:5] == "view[" {
+		return method == "view" || method == "len" || method == "length"
 	}
 	return true // unknown types skip (lenient)
 }

@@ -52,6 +52,7 @@ A language designed for games.
   - [Importing C Headers](#importing-c-headers)
   - [Built-in Functions](#built-in-functions)
   - [LSP Features](#lsp-features)
+  - [CPU profiling](#cpu-profiling)
 - [CLI Reference](#cli-reference)
 - [File Extension](#file-extension)
 - [Language Reference Card](#language-reference-card)
@@ -68,7 +69,7 @@ A language designed for games.
 
 - **Clean Syntax**: Python-inspired with whitespace indentation
 - **Type System**: Optional type annotations with inference
-- **Default Arguments**: Flexible function parameters
+- **Default Arguments**: Flexible function parameters, plus shared-type groups like `|(p0, p1, p2: float), tint: int|`
 - **Assert & Defer**: Runtime validation and guaranteed cleanup
 - **Call Syntax**: Function and method calls use `(args)` — `print(name)`, `r.clear(0, 0, 0)`
 - **Definitions Keep Pipes**: Function headers still use `|params|` — `@ render_frame :: |r:Renderer|:`
@@ -79,6 +80,10 @@ A language designed for games.
 - **F-Strings**: String interpolation with `f"...{var}..."`
 - **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `when` accepts constant expressions
 - **Sum types**: `sum Name:` declares tagged variants with generated constructors and exhaustive `switch` checking (Rust/Swift-style enums with associated data)
+- **Contracts**: `contract Name:` declares a method set; ordinary `@ (recv Type)` receiver methods satisfy it, checked at `Name.from(value)`; the callback table and constructor are generated behind the scenes
+- **Non-owning views**: `view[T]` is a borrowed window into an `array[T]`; `xs.view(lo, hi)` is O(1), bounds-checked, and never copies or frees
+- **Struct-of-arrays**: `struct:soa Particle:` turns every scalar field into a flat growable column (`double*`/`float*`/`int32_t*`/`char**`/struct values) and generates `Particle.new()`, `.push(...)`, `.length()`, `.clear()` and `.destroy()`
+- **Opt-in CPU profiler**: `-profile` builds with gcc `-pg` and prints a gprof top breakdown after the run; normal builds pay nothing
 - **LSP Support**: Real-time linting and validation
 - **Single-Line Statements**: Use `;` to combine statements
 - **`ahoy` Keyword**: Print shorthand (`ahoy("hi")`) and task spawn (`ahoy fn(args)`) with implicit wait groups
@@ -343,6 +348,23 @@ $
 @ log :: |message:string| void:          ? No return value
     ahoy (message)
 $
+
+### Shared-type parameter groups
+
+Parenthesize parameters that share one type, with the type after the last name:
+
+```ahoy
+@ draw |(p0, p1, p2, p3: float), tint: int| void:
+    ? four float args, then an int
+$
+
+@ sum3 |(a, b, c: int)| int:
+    return a + b + c
+$
+```
+
+Each name is an ordinary positional parameter. Groups also work in contracts
+and receiver methods, which keeps long generated signatures readable.
 
 @ log2 :: |message:string|:              ? Implicit void
     ahoy (message)
@@ -1099,6 +1121,54 @@ constructed with call syntax (`Message.TEXT("hello")`). Arrays of sums support
 
 See [docs/COMPILETIME.md](docs/COMPILETIME.md) for the full reference.
 
+### Contracts, views and struct-of-arrays
+
+```ahoy
+contract Greeter:
+    greet |name: string| string
+$
+
+struct English:
+    prefix: string
+$
+
+@ (e English) greet |name: string| string:
+    return e.prefix + name
+$
+
+g: Greeter = Greeter.from(English{prefix: "hi "})   ? table generated
+```
+
+Receiver methods are checked against the contract at the `from` call; the
+callback table and constructor are generated, not hand-written. Methods can be
+grouped by backend or by operation — there is no impl block.
+
+`view[T]` is a borrowed window into an `array[T]` or a flat SoA column:
+`v: view[int] = xs.view(1, 4)`, `ps.x.view(0, n)`; reads/writes are
+bounds-checked and no elements are copied.
+`struct:soa Particle:` makes every scalar field a flat growable column
+(numeric, string and struct) and generates `.new()`, `.push(...)`,
+`.length()`, `.clear()` and `.destroy()`; `ps.x[i]` is a direct contiguous
+read, not a boxed-array lookup.
+
+See [docs/CONTRACTS_VIEWS_SOA.md](docs/CONTRACTS_VIEWS_SOA.md) for the full
+reference and ownership rules.
+
+### CPU profiling
+
+`-profile` is the opt-in benchmark profiler. It implies `-r`, forces a
+gcc/clang `-pg -O0 -fno-inline` build, and prints a flat gprof top list after
+the program exits. Normal builds do not link or run any profiler:
+
+```bash
+./ahoy-bin -f game.ahoy -profile          # top 25, full report in output/game.gprof.txt
+./ahoy-bin -f game.ahoy -profile -profile-top 50
+```
+
+`-O0 -fno-inline` is deliberate: it keeps ordinary functions visible instead
+of folding everything into `main`. It is a relative breakdown, not an absolute
+release benchmark. See [docs/PROFILING.md](docs/PROFILING.md).
+
 ### Type System
 
 **Supported Types:**
@@ -1111,6 +1181,7 @@ See [docs/COMPILETIME.md](docs/COMPILETIME.md) for the full reference.
 - `bool` - Booleans (true/false)
 - `char` - Single characters
 - `array` - Arrays/lists
+- `view[T]` - Non-owning window into an `array[T]`
 - `dict` - Dictionaries/maps
 - `buffer[f32]` / `buffer[int]` - Flat contiguous POD buffers (see `docs/BUILTINS.md`)
 - `null` - The nil reference: the zero value of every pointer field,
@@ -1249,6 +1320,8 @@ Options:
   -no_semantics    Skip semantic validation (type errors, undeclared names, duplicate definitions)
   -format          Format the source file
   -release         Use optimizing compiler (gcc/clang) for release build
+  -profile         Profile the program with gprof (implies -r; gcc/clang -pg)
+  -profile-top N   Functions shown in the -profile report (default 25; 0 = full)
   -race            Build with ThreadSanitizer (gcc/clang) to report data races
   -fast            Disable runtime array bounds checks (expert opt-in)
   -show_leaks      Enable memory leak detection with AddressSanitizer
@@ -1313,6 +1386,11 @@ All Ahoy source files use the `.ahoy` extension.
 | Method | `@ (recv T) name \|…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point:` / `p.move(1.0)` |
 | Associated | `@ T.name \|…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point:` / `Point.make(1.0, 2.0)` |
 | Switch value | `out: T = switch x: ...` | `out: string = switch day: on 1: "Mon" _: "?" $` |
+| Contract | `contract Name:` + method signatures | `contract Renderer:` / `draw_rect \|x:float\| void` / `$` |
+| Contract method | `@ (recv Type) name \|…\|` | `@ (g GlRenderer) draw_rect \|x\| void: ... $` |
+| Contract value | `Contract.from(value)` | `r: Renderer = Renderer.from(gl)` |
+| View | `view[T]` + `xs.view(lo, hi)` | `v: view[int] = xs.view(1, 4)` / `v[0]` |
+| SoA | `struct:soa Name:` + `.new()/.push/.length` | `struct:soa Particle:` / `x: float` / `$` |
 
 ## Project Structure
 
@@ -1361,6 +1439,9 @@ ahoy-lang/
 - ✅ **LSP support**: Real-time linting and diagnostics
 - ✅ **Multiple return values**: `return x, y`
 - ✅ **Struct/object syntax**: `<name: "Alice", age: 30>`
+- ✅ **Contracts**: receiver-method conformance checked at `Contract.from(value)`, with a generated callback table
+- ✅ **Non-owning views**: `view[T]` + `xs.view(lo, hi)`
+- ✅ **Struct-of-arrays**: `struct:soa Name:` with `.new()`, `.push()`, `.length()`, `.clear()`, `.destroy()` and flat column views
 
 ## Examples in Repository
 

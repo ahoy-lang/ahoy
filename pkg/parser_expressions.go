@@ -818,7 +818,8 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				// like dict, so no keyword is reserved for it)
 				if (p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE ||
 					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "dict") ||
-					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "buffer")) &&
+					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "buffer") ||
+					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "view")) &&
 					(p.peek(1).Type == TOKEN_LBRACKET || p.peek(1).Type == TOKEN_LANGLE) {
 					baseType := possibleType
 					isDict := p.current().Type == TOKEN_DICT_TYPE || p.current().Value == "dict"

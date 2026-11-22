@@ -3,6 +3,11 @@
 *2026-11-22. Research note on Bend 2 (BendTT + BendRT) and what, if anything,
 Ahoy should borrow. Sources at the end.*
 
+> **Implementation status (2026-11-22):** the practical pieces from this memo
+> are now in the language: `contract` + receiver methods (with generated callback tables),
+> non-owning `view[T]` slices, and `struct:soa` containers. See
+> `docs/CONTRACTS_VIEWS_SOA.md` for the shipped syntax, semantics and tests.
+
 ## Bottom line
 
 Bend's two headline features are not independent features. They are

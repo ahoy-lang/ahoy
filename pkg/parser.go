@@ -58,6 +58,8 @@ const (
 	NODE_STRUCT_DECLARATION
 	NODE_ALIAS_DECLARATION
 	NODE_DISTINCT_DECLARATION
+	NODE_CONTRACT_DECLARATION // contract Name: method signatures $
+	NODE_IMPL_DECLARATION     // impl Contract for Type: @ methods $
 	NODE_METHOD_CALL
 	NODE_MEMBER_ACCESS
 	NODE_STATIC_MEMBER_ACCESS // StructType.#static_field access
@@ -109,10 +111,11 @@ type StructField struct {
 }
 
 type StructDefinition struct {
-	Name   string
-	Fields []StructField
-	Parent string // For nested types like smoke_particle extends particle
-	Line   int    // Line where struct is declared
+	Name       string
+	Fields     []StructField
+	Parent     string // For nested types like smoke_particle extends particle
+	Line       int    // Line where struct is declared
+	IsContract bool   // generated contract table (fields are method signatures)
 }
 
 // EnumDefinition stores information about an enum
@@ -120,6 +123,31 @@ type EnumDefinition struct {
 	Name    string
 	Members []*ASTNode
 	Line    int // Line where enum is declared
+}
+
+// ContractMethod is one method signature in a contract declaration.
+type ContractMethod struct {
+	Name       string
+	Params     []ParameterInfo
+	ReturnType string
+	Line       int
+}
+
+// ContractDefinition is a parsed contract: a named method set. The code
+// generator also emits a matching table struct, so a contract can be used
+// both as a compile-time conformance constraint and as a runtime value.
+type ContractDefinition struct {
+	Name    string
+	Methods []ContractMethod
+	Line    int
+}
+
+// ImplDefinition is one `impl Contract for Type` block.
+type ImplDefinition struct {
+	Contract string
+	Target   string
+	Node     *ASTNode
+	Line     int
 }
 
 // FunctionSignature stores information about a function
@@ -223,32 +251,35 @@ type Parser struct {
 	inDictLiteral       bool
 	LintMode            bool
 	Errors              []ParseError
-	variableTypes       map[string]string             // Track variable types
-	constants           map[string]int                // Track constant declarations (name -> line number)
-	constantsInMain     map[string]bool               // Track constants declared in main function
-	constantUsages      map[string][]int              // Track where identifiers are used (name -> list of line numbers)
-	declaredVars        map[string]int                // Track variable declarations (name -> line number) for error reporting
-	globalVars          map[string]int                // Top-level declarations, visible inside function bodies
-	programNames        map[string]bool               // names declared by sibling files (program lint)
-	functionScopeStack  []map[string]string           // Stack of function scopes for conditional blocks
-	structs             map[string]*StructDefinition  // Track struct definitions
-	sums                map[string]bool               // Sum type payload structs (name -> true)
-	enums               map[string]*EnumDefinition    // Track enum definitions
-	typeAliases         map[string]string             // Track type aliases
-	distinctTypes       map[string]string             // Distinct newtypes: name -> base type
-	objectLiterals      map[string]map[string]bool    // Track object literal properties by variable name
-	dictKeys            map[string]map[string]bool    // Track known dict keys by variable name (var -> key -> true)
-	globalDictKeys      map[string]bool               // Union of all string keys seen in any dict literal
-	currentFunctionRet  string                        // Track current function return type
-	currentFunctionName string                        // Track current function being defined (for recursion detection)
-	functionScope       map[string]string             // Track function-local variables
-	seenNonImport       bool                          // Track if we've seen non-import statements
-	functions           map[string]*FunctionSignature // Track function signatures
-	arrayLengths        map[string]ArrayInfo          // Track array lengths
-	cHeaders            map[string]*CHeaderInfo       // Track imported C headers (namespace -> header info)
-	cHeaderGlobal       *CHeaderInfo                  // Global C header imports (no namespace)
-	preParsedHeaders    map[string]*CHeaderInfo       // Pre-parsed C headers (path -> header info) for parallel parsing
-	blockDepth          int                           // Track nesting depth of multi-line blocks
+	variableTypes       map[string]string              // Track variable types
+	constants           map[string]int                 // Track constant declarations (name -> line number)
+	constantsInMain     map[string]bool                // Track constants declared in main function
+	constantUsages      map[string][]int               // Track where identifiers are used (name -> list of line numbers)
+	declaredVars        map[string]int                 // Track variable declarations (name -> line number) for error reporting
+	globalVars          map[string]int                 // Top-level declarations, visible inside function bodies
+	programNames        map[string]bool                // names declared by sibling files (program lint)
+	functionScopeStack  []map[string]string            // Stack of function scopes for conditional blocks
+	structs             map[string]*StructDefinition   // Track struct definitions
+	soaStructs          map[string]bool                // struct:soa containers (name -> true)
+	contracts           map[string]*ContractDefinition // contract name -> method set
+	impls               []*ImplDefinition              // impl blocks in source order
+	sums                map[string]bool                // Sum type payload structs (name -> true)
+	enums               map[string]*EnumDefinition     // Track enum definitions
+	typeAliases         map[string]string              // Track type aliases
+	distinctTypes       map[string]string              // Distinct newtypes: name -> base type
+	objectLiterals      map[string]map[string]bool     // Track object literal properties by variable name
+	dictKeys            map[string]map[string]bool     // Track known dict keys by variable name (var -> key -> true)
+	globalDictKeys      map[string]bool                // Union of all string keys seen in any dict literal
+	currentFunctionRet  string                         // Track current function return type
+	currentFunctionName string                         // Track current function being defined (for recursion detection)
+	functionScope       map[string]string              // Track function-local variables
+	seenNonImport       bool                           // Track if we've seen non-import statements
+	functions           map[string]*FunctionSignature  // Track function signatures
+	arrayLengths        map[string]ArrayInfo           // Track array lengths
+	cHeaders            map[string]*CHeaderInfo        // Track imported C headers (namespace -> header info)
+	cHeaderGlobal       *CHeaderInfo                   // Global C header imports (no namespace)
+	preParsedHeaders    map[string]*CHeaderInfo        // Pre-parsed C headers (path -> header info) for parallel parsing
+	blockDepth          int                            // Track nesting depth of multi-line blocks
 	// unclosedBlockErrors counts "Expected '$' to close ..." diagnostics
 	// recorded so far. When a block hits EOF with this counter higher
 	// than at its entry, an inner block already reported the unclosed
@@ -738,6 +769,27 @@ func (p *Parser) inferType(node *ASTNode) string {
 		// An element takes its array's element type: array[Node] -> Node.
 		// (Single-level strip handles nesting: array[array[int]] -> array[int].)
 		if node.Value == "" {
+			if len(node.Children) > 0 {
+				inner := p.inferType(node.Children[0])
+				if strings.HasPrefix(inner, "soa_col[") && strings.HasSuffix(inner, "]") {
+					elem := strings.TrimSuffix(strings.TrimPrefix(inner, "soa_col["), "]")
+					switch elem {
+					case "f64":
+						return "float"
+					case "f32":
+						return "f32"
+					case "i32", "u32":
+						return "int"
+					}
+					return elem
+				}
+				if strings.HasPrefix(inner, "array[") && strings.HasSuffix(inner, "]") {
+					return strings.TrimSuffix(strings.TrimPrefix(inner, "array["), "]")
+				}
+				if strings.HasPrefix(inner, "view[") && strings.HasSuffix(inner, "]") {
+					return strings.TrimSuffix(strings.TrimPrefix(inner, "view["), "]")
+				}
+			}
 			return "unknown"
 		}
 		arrayType := ""
@@ -757,11 +809,74 @@ func (p *Parser) inferType(node *ASTNode) string {
 				arrayType = varType
 			}
 		}
+		if strings.HasPrefix(arrayType, "view[") && strings.HasSuffix(arrayType, "]") {
+			return strings.TrimSuffix(strings.TrimPrefix(arrayType, "view["), "]")
+		}
 		if strings.HasPrefix(arrayType, "array[") && strings.HasSuffix(arrayType, "]") {
 			return strings.TrimSuffix(strings.TrimPrefix(arrayType, "array["), "]")
 		}
 		if strings.HasPrefix(arrayType, "buffer[") && strings.HasSuffix(arrayType, "]") {
 			return "float"
+		}
+		return "unknown"
+	case NODE_METHOD_CALL:
+		// Contract table constructor.
+		if len(node.Children) > 0 && node.Children[0].Type == NODE_IDENTIFIER && node.Value == "from" {
+			name := node.Children[0].Value
+			if p.contracts[name] != nil || (p.structs[name] != nil && p.structs[name].IsContract) {
+				return name
+			}
+		}
+		// struct:soa collection API.
+		if len(node.Children) > 0 && node.Children[0].Type == NODE_IDENTIFIER &&
+			p.soaStructs[node.Children[0].Value] && node.Value == "new" {
+			return node.Children[0].Value
+		}
+		if len(node.Children) > 0 {
+			recv := p.inferType(node.Children[0])
+			if p.soaStructs[recv] {
+				switch node.Value {
+				case "length", "len":
+					return "int"
+				case "push", "clear", "destroy":
+					return "void"
+				}
+			}
+			if strings.HasPrefix(recv, "soa_col[") && strings.HasSuffix(recv, "]") {
+				elem := strings.TrimSuffix(strings.TrimPrefix(recv, "soa_col["), "]")
+				if elem == "f64" {
+					elem = "float"
+				} else if elem == "i32" || elem == "u32" {
+					elem = "int"
+				}
+				switch node.Value {
+				case "length", "len":
+					return "int"
+				case "push", "clear":
+					return "void"
+				case "view":
+					return "view[" + elem + "]"
+				}
+			}
+		}
+		// Non-owning views: `xs.view(lo, hi)` keeps xs's element type;
+		// `.length()`/`.len()` answer int.
+		if node.Value == "view" && len(node.Children) > 0 {
+			recv := p.inferType(node.Children[0])
+			if strings.HasPrefix(recv, "view[") && strings.HasSuffix(recv, "]") {
+				return recv
+			}
+			if strings.HasPrefix(recv, "array[") && strings.HasSuffix(recv, "]") {
+				return "view[" + strings.TrimSuffix(strings.TrimPrefix(recv, "array["), "]") + "]"
+			}
+			if recv == "array" {
+				return "view[int]"
+			}
+		}
+		if (node.Value == "length" || node.Value == "len") && len(node.Children) > 0 {
+			if strings.HasPrefix(p.inferType(node.Children[0]), "view[") {
+				return "int"
+			}
 		}
 		return "unknown"
 	case NODE_SPAWN:
@@ -1362,5 +1477,44 @@ func (p *Parser) parseProgram() *ASTNode {
 		}
 	}
 
+	// struct:soa can name a struct declared later in the file. Now that
+	// every declaration is known, promote the remaining boxed columns.
+	p.finalizeSoaColumns(program)
+
 	return program
+}
+
+// finalizeSoaColumns upgrades struct:soa fields that were left as boxed
+// array[T] because T was not declared yet. A field becomes a flat column
+// when T is an Ahoy struct; unknown/C types stay boxed, which keeps the
+// old behavior for raylib and other imported structs.
+func (p *Parser) finalizeSoaColumns(node *ASTNode) {
+	if node == nil {
+		return
+	}
+	if node.Type == NODE_STRUCT_DECLARATION && node.DataType == "soa" {
+		for _, field := range node.Children {
+			if field.Type != NODE_IDENTIFIER || field.IsStatic {
+				continue
+			}
+			if !strings.HasPrefix(field.DataType, "array[") || !strings.HasSuffix(field.DataType, "]") {
+				continue
+			}
+			elem := strings.TrimSuffix(strings.TrimPrefix(field.DataType, "array["), "]")
+			if p.structs[elem] == nil {
+				continue
+			}
+			field.DataType = "soa_col[" + elem + "]"
+			if def := p.structs[node.Value]; def != nil {
+				for i := range def.Fields {
+					if def.Fields[i].Name == field.Value {
+						def.Fields[i].Type = field.DataType
+					}
+				}
+			}
+		}
+	}
+	for _, child := range node.Children {
+		p.finalizeSoaColumns(child)
+	}
 }

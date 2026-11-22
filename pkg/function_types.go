@@ -29,7 +29,7 @@ func ParseFunctionType(t string) (params []string, ret string, ok bool) {
 		paramPart := body[:closeAt]
 		ret = strings.TrimPrefix(body[closeAt+1:], "->")
 		if paramPart != "" {
-			params = strings.Split(paramPart, ",")
+			params = splitFunctionTypeParams(paramPart)
 		}
 		if ret == "" {
 			ret = "void"
@@ -47,12 +47,37 @@ func ParseFunctionType(t string) (params []string, ret string, ok bool) {
 	paramPart := body[:closeAt]
 	ret = strings.TrimPrefix(body[closeAt+1:], "->")
 	if paramPart != "" {
-		params = strings.Split(paramPart, ",")
+		params = splitFunctionTypeParams(paramPart)
 	}
 	if ret == "" {
 		ret = "void"
 	}
 	return params, ret, true
+}
+
+// splitFunctionTypeParams splits on top-level commas only, so
+// dict<string,int> / array[map<int,string>] stay one parameter.
+func splitFunctionTypeParams(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i, r := range s {
+		switch r {
+		case '[', '<', '(':
+			depth++
+		case ']', '>', ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
 }
 
 // FormatFunctionType builds the canonical function type string.

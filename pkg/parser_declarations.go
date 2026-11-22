@@ -342,6 +342,147 @@ func (p *Parser) parseFunctionDeclaration() *ASTNode {
 	return result
 }
 
+// parseGroupedParams parses a shared-type parameter group inside a function
+// or contract signature:
+//
+//	(p0, p1, p2: float)
+//
+// It consumes the closing ')', leaving the cursor at the comma, pipe, or
+// return-type colon. The group must carry a type; grouped default values are
+// not supported because one expression cannot belong to several parameters.
+// The old `(p0, p1, p2): float` spelling is rejected: grouped parameters have
+// exactly one spelling so generated tables and hand-written code stay alike.
+func (p *Parser) parseGroupedParams() ([]Token, string, bool) {
+	var names []Token
+	startLine := p.current().Line
+	p.advance() // (
+	for p.current().Type == TOKEN_NEWLINE {
+		p.advance()
+	}
+
+	sharedType := ""
+	for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
+		if p.current().Type != TOKEN_IDENTIFIER {
+			msg := fmt.Sprintf("Expected a parameter name inside the group at line %d", p.current().Line)
+			if p.LintMode {
+				p.recordErrorAtLine(msg, p.current().Line)
+				for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF && p.current().Type != TOKEN_PIPE {
+					p.advance()
+				}
+				if p.current().Type == TOKEN_RPAREN {
+					p.advance()
+				}
+				return nil, "", false
+			}
+			panic(msg)
+		}
+		names = append(names, p.current())
+		p.advance()
+		for p.current().Type == TOKEN_NEWLINE {
+			p.advance()
+		}
+		if p.current().Type == TOKEN_ASSIGN {
+			// Inside form: (a, b, c: T)
+			p.advance()
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			sharedType = p.parseGroupedParamType(startLine)
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			if p.current().Type == TOKEN_EQUALS {
+				msg := fmt.Sprintf("Grouped parameters cannot have default values at line %d", startLine)
+				if p.LintMode {
+					p.recordErrorAtLine(msg, startLine)
+					for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
+						p.advance()
+					}
+					if p.current().Type == TOKEN_RPAREN {
+						p.advance()
+					}
+					return names, sharedType, false
+				}
+				panic(msg)
+			}
+			break
+		}
+		if p.current().Type == TOKEN_COMMA {
+			p.advance()
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			continue
+		}
+		break
+	}
+	if p.current().Type != TOKEN_RPAREN {
+		msg := fmt.Sprintf("Expected ')' to close the parameter group at line %d", p.current().Line)
+		if p.LintMode {
+			p.recordErrorAtLine(msg, p.current().Line)
+		} else {
+			panic(msg)
+		}
+	} else {
+		p.advance()
+	}
+
+	// The type belongs inside the parentheses. Reject the old
+	// `(a, b, c): T` spelling with a targeted message; in lint mode parse
+	// the trailing type anyway so the rest of the signature still checks.
+	for p.current().Type == TOKEN_NEWLINE {
+		p.advance()
+	}
+	if sharedType == "" && p.current().Type == TOKEN_ASSIGN {
+		msg := fmt.Sprintf("Grouped parameter type must be inside the parentheses: (a, b: T), not (a, b): T (line %d)", startLine)
+		if p.LintMode {
+			p.recordErrorAtLine(msg, startLine)
+			p.advance()
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			return names, p.parseGroupedParamType(startLine), false
+		}
+		panic(msg)
+	}
+	if sharedType == "" {
+		msg := fmt.Sprintf("Grouped parameters need a type at line %d", startLine)
+		if p.LintMode {
+			p.recordErrorAtLine(msg, startLine)
+			return names, "any", false
+		}
+		panic(msg)
+	}
+	if p.current().Type == TOKEN_EQUALS {
+		msg := fmt.Sprintf("Grouped parameters cannot have default values at line %d", startLine)
+		if p.LintMode {
+			p.recordErrorAtLine(msg, startLine)
+			return names, sharedType, false
+		}
+		panic(msg)
+	}
+	return names, sharedType, true
+}
+
+// parseGroupedParamType parses the shared type of a grouped parameter,
+// including the optional `own` ownership prefix.
+func (p *Parser) parseGroupedParamType(line int) string {
+	ownPrefix := ""
+	if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "own" {
+		ownPrefix = "own "
+		p.advance()
+	}
+	if !p.isTypeToken(p.current().Type) {
+		msg := fmt.Sprintf("Grouped parameters need a type at line %d", line)
+		if p.LintMode {
+			p.recordErrorAtLine(msg, line)
+			return "any"
+		}
+		panic(msg)
+	}
+	return ownPrefix + p.parseComplexReturnType()
+}
+
 // Parse function with :: syntax: name :: )params( type: body
 // recvParam carries a Go-style receiver (@ (recv T) name), which becomes
 // parameter zero; method describes a method/associated definition and is
@@ -380,6 +521,55 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		// Check if we've reached the closing pipe
 		if p.current().Type == TOKEN_PIPE {
 			break
+		}
+
+		// Shared-type parameter group: (p0, p1, p2: float). Each name
+		// becomes an ordinary parameter.
+		if p.current().Type == TOKEN_LPAREN {
+			names, groupType, ok := p.parseGroupedParams()
+			for _, groupName := range names {
+				param := p.newNode(ASTNode{
+					Type:     NODE_IDENTIFIER,
+					Value:    groupName.Value,
+					DataType: groupType,
+					Line:     groupName.Line,
+					Column:   groupName.Column,
+				})
+				params.Children = append(params.Children, param)
+				if p.LintMode {
+					if _, exists := localParamNames[groupName.Value]; exists {
+						p.recordErrorAtLine(fmt.Sprintf("parameter name '%s' declared twice; rename one of them", groupName.Value), groupName.Line)
+					} else {
+						localParamNames[groupName.Value] = groupName.Line
+					}
+					p.ensureOwnScope()
+					if p.functionScope == nil {
+						p.functionScope = make(map[string]string)
+					}
+					p.functionScope[groupName.Value] = groupType
+				}
+			}
+			if !ok {
+				for p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_COMMA && p.current().Type != TOKEN_EOF {
+					p.advance()
+				}
+				if p.current().Type == TOKEN_COMMA {
+					p.advance()
+				}
+				continue
+			}
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			if p.current().Type == TOKEN_COMMA {
+				p.advance()
+				for p.current().Type == TOKEN_NEWLINE {
+					p.advance()
+				}
+			} else if p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
+				break
+			}
+			continue
 		}
 
 		// Safety check: if current token is not an identifier, break to avoid infinite loop
@@ -1328,7 +1518,7 @@ func isReservedFieldKeyword(tt TokenType) bool {
 		TOKEN_WHEN, TOKEN_AHOY, TOKEN_PRINT, TOKEN_LOG, TOKEN_PANIC,
 		TOKEN_IS, TOKEN_NOT, TOKEN_OR, TOKEN_AND, TOKEN_THEN, TOKEN_ON,
 		TOKEN_TRUE, TOKEN_FALSE, TOKEN_NULL, TOKEN_ENUM, TOKEN_STRUCT, TOKEN_TYPE,
-		TOKEN_ALIAS, TOKEN_DISTINCT, TOKEN_DO, TOKEN_HALT,
+		TOKEN_ALIAS, TOKEN_DISTINCT, TOKEN_CONTRACT, TOKEN_IMPL, TOKEN_DO, TOKEN_HALT,
 		TOKEN_NEXT, TOKEN_GOTO, TOKEN_ASSERT, TOKEN_DEFER, TOKEN_INFER,
 		TOKEN_VOID, TOKEN_ANY_TYPE,
 		TOKEN_BAND, TOKEN_BOR, TOKEN_BXOR, TOKEN_BNOT, TOKEN_SHL, TOKEN_SHR:
@@ -1427,6 +1617,14 @@ func (p *Parser) parseStructFieldTypeAfterColon() (string, *ASTNode) {
 
 	if p.current().Type == TOKEN_FN {
 		fieldType = p.parseFunctionTypeString()
+	} else if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "view" && p.peek(1).Type == TOKEN_LBRACKET {
+		// Non-owning view field: view[int] / view[string].
+		p.advance() // view
+		p.advance() // [
+		elem := p.current().Value
+		p.advance()
+		p.expect(TOKEN_RBRACKET)
+		fieldType = fmt.Sprintf("view[%s]", elem)
 	} else if p.current().Type == TOKEN_ARRAY_TYPE {
 		fieldType = "array"
 		p.advance()
@@ -1575,6 +1773,24 @@ func (p *Parser) expectDefName(what string) Token {
 func (p *Parser) parseStructDeclaration() *ASTNode {
 	startLine := p.current().Line
 	p.expect(TOKEN_STRUCT)
+
+	// struct:soa Name: declares a struct-of-arrays container: every field
+	// becomes a column (array[T]) and a generated .new()/.push()/.length()
+	// API treats the struct as a collection of rows.
+	soa := false
+	if p.current().Type == TOKEN_ASSIGN {
+		p.advance() // ':'
+		mode := p.expect(TOKEN_IDENTIFIER)
+		if mode.Value != "soa" {
+			errMsg := fmt.Sprintf("Unknown struct mode 'struct:%s' at line %d; only struct:json and struct:soa are supported", mode.Value, mode.Line)
+			if p.LintMode {
+				p.recordErrorAtLine(errMsg, mode.Line)
+			} else {
+				panic(errMsg)
+			}
+		}
+		soa = true
+	}
 
 	var name Token
 	if p.current().Type == TOKEN_IDENTIFIER {
@@ -1899,6 +2115,14 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 						p.expect(TOKEN_RBRACKET)
 						fieldType += "]"
 					}
+				} else if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "view" && p.peek(1).Type == TOKEN_LBRACKET {
+					// Non-owning view field: view[int] / view[string].
+					p.advance() // view
+					p.advance() // [
+					elem := p.current().Value
+					p.advance()
+					p.expect(TOKEN_RBRACKET)
+					fieldType = fmt.Sprintf("view[%s]", elem)
 				} else {
 					fieldType = p.current().Value
 					if p.current().Type == TOKEN_IDENTIFIER ||
@@ -2038,6 +2262,65 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 		}
 	}
 
+	// struct:soa turns each field into a column. A field is the element
+	// type (x: float); the generated struct stores x: array[float]. An
+	// explicit array field is left alone so a column of columns is still
+	// representable. Nested types are not supported in v1.
+	if soa {
+		struc.DataType = "soa"
+		for _, field := range struc.Children {
+			if field.Type != NODE_IDENTIFIER {
+				errMsg := fmt.Sprintf("struct:soa '%s' does not support nested types; declare a separate struct", name.Value)
+				if p.LintMode {
+					p.recordErrorAtLine(errMsg, field.Line)
+				} else {
+					panic(errMsg)
+				}
+				continue
+			}
+			if field.IsStatic {
+				continue
+			}
+			if strings.HasPrefix(field.DataType, "array[") {
+				errMsg := fmt.Sprintf("struct:soa '%s' field '%s' is already an array; v1 columns must be scalar (one field per property)", name.Value, field.Value)
+				if p.LintMode {
+					p.recordErrorAtLine(errMsg, field.Line)
+				} else {
+					panic(errMsg)
+				}
+				continue
+			}
+			// Every scalar field becomes a flat column. Numeric columns
+			// store raw numbers, string columns store owned char* pieces,
+			// and user-struct columns store values contiguously. Types the
+			// parser cannot resolve yet (a struct declared later, or a C
+			// type) start as a boxed array and are promoted by
+			// finalizeSoaColumns once the whole program is known.
+			switch field.DataType {
+			case "float":
+				field.DataType = "soa_col[f64]"
+			case "f32":
+				field.DataType = "soa_col[f32]"
+			case "int", "bool", "char", "i32", "u32":
+				field.DataType = "soa_col[" + field.DataType + "]"
+			case "string":
+				field.DataType = "soa_col[string]"
+			default:
+				if p.structs[field.DataType] != nil {
+					field.DataType = "soa_col[" + field.DataType + "]"
+				} else {
+					field.DataType = "array[" + field.DataType + "]"
+				}
+			}
+			// Array fields cannot carry scalar defaults.
+			field.DefaultValue = nil
+		}
+		if p.soaStructs == nil {
+			p.soaStructs = make(map[string]bool)
+		}
+		p.soaStructs[name.Value] = true
+	}
+
 	// Store struct definition for type checking (needed for nested type instantiation like Card.Assassin{})
 	p.storeStructDefinition(struc, startLine)
 
@@ -2070,9 +2353,10 @@ func (p *Parser) storeStructDefinition(struc *ASTNode, startLine int) {
 	}
 
 	structDef := &StructDefinition{
-		Name:   structName,
-		Fields: []StructField{},
-		Line:   startLine,
+		Name:       structName,
+		Fields:     []StructField{},
+		Line:       startLine,
+		IsContract: struc.DataType == "contract",
 	}
 
 	// Process all fields and nested types

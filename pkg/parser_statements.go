@@ -44,6 +44,10 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseAliasDeclaration()
 	case TOKEN_DISTINCT:
 		return p.parseDistinctDeclaration()
+	case TOKEN_CONTRACT:
+		return p.parseContractDeclaration()
+	case TOKEN_IMPL:
+		return p.parseImplDeclaration()
 	case TOKEN_FUNC:
 		return p.parseFunction()
 	case TOKEN_IF:

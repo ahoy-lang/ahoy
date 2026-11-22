@@ -233,6 +233,12 @@ type CodeGenerator struct {
 	dictLoopValueExpr             map[string]string                       // dict-loop value var -> C expression that formats it by its runtime type
 	array2DElementTypes           map[string]string                       // 2D array variable name -> nested element type (element type of inner arrays)
 	structs                       map[string]*StructInfo                  // struct name -> struct info
+	soaStructs                    map[string]bool                         // struct:soa containers (name -> true)
+	soaColTypes                   map[string]string                       // struct element type -> C data type for generated columns
+	soaDestroyed                  map[string]bool                         // SoA type -> destroy helper already emitted
+	useSoa                        bool                                    // emit the SoA empty-array helper
+	contracts                     map[string]*ahoy.ContractDefinition     // contract name -> method set
+	contractGenerated             map[string]map[string]bool              // contract -> target -> table generated
 	currentTypeContext            string                                  // Current type annotation context (e.g., "array[int]")
 	functionReturnTypes           map[string][]string                     // function name -> return types (for inferred functions)
 	methodTable                   map[string]map[string]*ahoy.MethodEntry // receiver type -> method -> user method
@@ -265,6 +271,7 @@ type CodeGenerator struct {
 	scopeMarkSkipped              map[int]bool                            // scope depth -> its arena mark was omitted
 	suppressCrashStores           int                                     // >0 inside a loop body: keep #line, skip volatile location stores
 	provenBufferRange             map[string]string                       // buffer var -> loop var whose [lo,hi) guard proved in-bounds
+	provenSoaRange                map[string]string                       // SoA column expression key -> loop var whose guard proved in-bounds
 	sourceFilename                string                                  // Source filename for error messages
 	escapedFiles                  map[string]string                       // source path -> C-string-escaped spelling
 	heapAllocatedVars             map[string]bool                         // Track heap-allocated variables in current function
@@ -422,6 +429,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		distinctTypes:         make(map[string]string),
 		array2DElementTypes:   make(map[string]string),
 		structs:               make(map[string]*StructInfo),
+		soaStructs:            make(map[string]bool),
+		soaColTypes:           make(map[string]string),
+		soaDestroyed:          make(map[string]bool),
+		useSoa:                false,
+		contracts:             make(map[string]*ahoy.ContractDefinition),
+		contractGenerated:     make(map[string]map[string]bool),
 		functionReturnTypes:   make(map[string][]string),
 		functionParamTypes:    make(map[string][]string),
 		functionParamNames:    make(map[string][]string),
@@ -518,6 +531,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// Second pass: scan all enums, structs, and constants for forward declaration
 	gen.scanTypeDeclarations(ast)
+	// A struct:soa field can name a struct declared in another file; now
+	// that every type is known, promote the remaining boxed columns.
+	gen.promoteSoaStructColumns(ast)
+	// Record every flat column type (including struct columns) before the
+	// header emits typedefs.
+	gen.collectSoaColumnTypes(ast)
 
 	// Method table: user-defined methods (@ (recv T) name, @ T.name) keyed by
 	// receiver type, built once from the whole (possibly merged) program AST.
@@ -795,6 +814,11 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("} AhoyFn;\n\n")
 	gen.header.WriteString("// Array Helper Structure (forward declaration)\n")
 	gen.header.WriteString("typedef struct AhoyArray AhoyArray;\n")
+	// Non-owning window over an array or a flat SoA column. The backing
+	// storage stays owned by whoever created it; a view stores the root,
+	// a start offset and a length. kind selects which pointer is valid.
+	gen.header.WriteString("enum { AHOY_VIEW_ARRAY = 0, AHOY_VIEW_F64 = 1, AHOY_VIEW_F32 = 2, AHOY_VIEW_I32 = 3, AHOY_VIEW_STR = 4, AHOY_VIEW_STRUCT = 5 };\n")
+	gen.header.WriteString("typedef struct { AhoyArray* arr; void* data; int kind; int start; int length; } AhoyView;\n")
 	if gen.arrayImpls || len(gen.arrayMethods) > 0 {
 		gen.header.WriteString("// Array Helper Structure\n")
 		gen.header.WriteString("struct AhoyArray {\n")
@@ -823,6 +847,28 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("    int length;\n")
 	gen.header.WriteString("    int32_t data[];\n")
 	gen.header.WriteString("} AhoyBufferI32;\n\n")
+	// Flat growable columns (struct:soa numeric fields). A column owns its
+	// data; .push grows it by doubling, .clear only resets length.
+	gen.header.WriteString("// Flat growable SoA columns\n")
+	gen.header.WriteString("typedef struct { double* data; int length; int capacity; } AhoyColF64;\n")
+	gen.header.WriteString("typedef struct { float* data; int length; int capacity; } AhoyColF32;\n")
+	gen.header.WriteString("typedef struct { int32_t* data; int length; int capacity; } AhoyColI32;\n")
+	gen.header.WriteString("typedef struct { char** data; int length; int capacity; } AhoyColStr;\n")
+	// Struct columns are defined after the struct declarations below; the
+	// container structs only need the pointer, so forward-declare the tag.
+	soaElemCols := make([]string, 0, len(gen.soaColTypes))
+	for elem := range gen.soaColTypes {
+		soaElemCols = append(soaElemCols, elem)
+	}
+	sort.Strings(soaElemCols)
+	for _, elem := range soaElemCols {
+		gen.header.WriteString("typedef struct AhoyCol_")
+		gen.header.WriteString(cIdent(elem))
+		gen.header.WriteString(" AhoyCol_")
+		gen.header.WriteString(cIdent(elem))
+		gen.header.WriteString(";\n")
+	}
+	gen.header.WriteString("\n")
 	gen.header.WriteString("typedef struct AhoyPool AhoyPool;\n")
 	gen.header.WriteString("typedef struct AhoyJob AhoyJob;\n")
 	gen.header.WriteString("AhoyPool* ahoy_jobs_new(int count);\n")
@@ -914,6 +960,21 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("// Struct declarations\n")
 	gen.header.WriteString(gen.structDecls.String())
 	gen.header.WriteString("\n")
+	// Complete struct-column definitions now that every element type is
+	// declared. Values are stored inline; the column owns the buffer only.
+	if len(soaElemCols) > 0 {
+		gen.header.WriteString("// SoA struct columns\n")
+		for _, elem := range soaElemCols {
+			ct := gen.soaColTypes[elem]
+			ident := cIdent(elem)
+			gen.header.WriteString("struct AhoyCol_")
+			gen.header.WriteString(ident)
+			gen.header.WriteString(" { ")
+			gen.header.WriteString(ct)
+			gen.header.WriteString("* data; int length; int capacity; };\n")
+		}
+		gen.header.WriteString("\n")
+	}
 	if gen.funcReturnStructs.Len() > 0 {
 		gen.header.WriteString("// Return type structs for multi-return functions\n")
 		gen.header.WriteString(gen.funcReturnStructs.String())
@@ -2634,6 +2695,12 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 	// Scan for struct declarations
 	if node.Type == ahoy.NODE_STRUCT_DECLARATION {
 		structName := node.Value
+		if node.DataType == "soa" {
+			gen.soaStructs[structName] = true
+			// Array columns need the complete AhoyArray definition in the
+			// header, including default-initialized raw Type{} literals.
+			gen.arrayImpls = true
+		}
 		// Register the struct and its fields. The field types are needed when a
 		// field holds a function value (r.draw_sprite|...|).
 		if gen.structs[structName] == nil {
@@ -2697,6 +2764,61 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 	}
 }
 
+// promoteSoaStructColumns upgrades struct:soa fields left as boxed array[T]
+// because T lived in another source file. Only Ahoy structs are promoted;
+// imported C structs keep the boxed fallback.
+func (gen *CodeGenerator) promoteSoaStructColumns(node *ahoy.ASTNode) {
+	if node == nil {
+		return
+	}
+	if node.Type == ahoy.NODE_STRUCT_DECLARATION && node.DataType == "soa" {
+		for _, field := range node.Children {
+			if field.Type != ahoy.NODE_IDENTIFIER || field.IsStatic {
+				continue
+			}
+			if !strings.HasPrefix(field.DataType, "array[") || !strings.HasSuffix(field.DataType, "]") {
+				continue
+			}
+			elem := strings.TrimSuffix(strings.TrimPrefix(field.DataType, "array["), "]")
+			if gen.structs[elem] == nil {
+				continue
+			}
+			field.DataType = "soa_col[" + elem + "]"
+			if info := gen.structs[node.Value]; info != nil {
+				for i := range info.Fields {
+					if info.Fields[i].Name == field.Value {
+						info.Fields[i].AhoyType = field.DataType
+						info.Fields[i].Type = gen.mapType(field.DataType)
+					}
+				}
+			}
+		}
+	}
+	for _, child := range node.Children {
+		gen.promoteSoaStructColumns(child)
+	}
+}
+
+// collectSoaColumnTypes walks struct:soa declarations and records every
+// flat column type, including generated struct columns. The header needs
+// these names before any container struct is emitted.
+func (gen *CodeGenerator) collectSoaColumnTypes(node *ahoy.ASTNode) {
+	if node == nil {
+		return
+	}
+	if node.Type == ahoy.NODE_STRUCT_DECLARATION && node.DataType == "soa" {
+		for _, field := range node.Children {
+			if field.Type != ahoy.NODE_IDENTIFIER {
+				continue
+			}
+			gen.soaColumn(field.DataType)
+		}
+	}
+	for _, child := range node.Children {
+		gen.collectSoaColumnTypes(child)
+	}
+}
+
 // recordConstantGetterOrder notes a constant's first-seen position for
 // deterministic emission (see globalConstantGetterOrder). Updates to an
 // existing entry keep the original position.
@@ -2717,6 +2839,23 @@ func (gen *CodeGenerator) generateTypeDeclarations(node *ahoy.ASTNode) {
 		gen.sumStructs[node.Value] = true
 	}
 
+	// Contracts and impls: record the method set and the implementations so
+	// the constructor dispatch and wrapper generation have them before any
+	// function body is emitted.
+	if node.Type == ahoy.NODE_CONTRACT_DECLARATION {
+		cd := &ahoy.ContractDefinition{Name: node.Value, Line: node.Line}
+		for _, child := range node.Children {
+			if child.Type != ahoy.NODE_IDENTIFIER {
+				continue
+			}
+			m := ahoy.ContractMethod{Name: child.Value, ReturnType: child.DataType, Line: child.Line}
+			for _, p := range child.Children {
+				m.Params = append(m.Params, ahoy.ParameterInfo{Name: p.Value, Type: p.DataType})
+			}
+			cd.Methods = append(cd.Methods, m)
+		}
+		gen.contracts[node.Value] = cd
+	}
 	// Generate enum declarations first
 	if node.Type == ahoy.NODE_ENUM_DECLARATION {
 		gen.generateEnum(node)
@@ -3025,6 +3164,10 @@ func (gen *CodeGenerator) isHeapAllocatedType(varType string) bool {
 	// String methods that return new strings are heap-allocated
 	// JSON objects are heap-allocated
 	if varType == "AhoyJSON*" {
+		return true
+	}
+	// struct:soa values are stack structs but own their column buffers.
+	if base := strings.TrimPrefix(strings.TrimSpace(varType), "struct:"); gen.soaStructs[base] {
 		return true
 	}
 	return false
@@ -3427,6 +3570,20 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 		// already emitted by generateTypeDeclarations; generate the functions.
 		for _, child := range node.Children {
 			gen.generateNodeInternal(child, false)
+		}
+	case ahoy.NODE_CONTRACT_DECLARATION:
+		// The table struct is emitted by generateTypeDeclarations; the
+		// signature nodes are metadata, not executable code.
+		for _, child := range node.Children {
+			if child.Type == ahoy.NODE_STRUCT_DECLARATION {
+				gen.generateStruct(child)
+			}
+		}
+	case ahoy.NODE_IMPL_DECLARATION:
+		for _, child := range node.Children {
+			if child.Type == ahoy.NODE_FUNCTION {
+				gen.generateFunction(child)
+			}
 		}
 	case ahoy.NODE_CONSTANT_DECLARATION:
 		gen.generateConstant(node)
@@ -4084,6 +4241,14 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			}
 			indexNode := node.Children[0].Children[0]
 			valueNode := node.Children[1]
+
+			// Non-owning view store: v[i] = value writes the root array
+			// through the view's window. No ownership transfer happens;
+			// strings are duplicated so the slot owns its own copy.
+			if vt, ok := gen.viewVarType(arrayName); ok {
+				gen.generateViewWrite(node, arrayName, vt)
+				return
+			}
 
 			// Slot outlives the statement. String values are duplicated by
 			// the emitter below (see slotStoreNeedsDup / owned-string
@@ -4998,7 +5163,8 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 					// (Keep heapVarScopes so a later fresh assignment re-arms
 					// cleanup.)
 					containerRHS := strings.HasPrefix(valueType, "array") || valueType == "AhoyArray*" ||
-						strings.HasPrefix(valueType, "dict") || valueType == "HashMap*"
+						strings.HasPrefix(valueType, "dict") || valueType == "HashMap*" ||
+						gen.soaStructs[strings.TrimPrefix(strings.TrimSpace(valueType), "struct:")]
 					srcOwned := gen.heapAllocatedVars[valueNode.Value] && !gen.functionParameters[valueNode.Value]
 					if containerRHS || !srcOwned {
 						delete(gen.heapAllocatedVars, varName)
@@ -5577,6 +5743,17 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			// RHS is recorded so a later escape of this name can protect
 			// its ultimate owners (aliases of aliases, select branches).
 			gen.valueBindings[node.Value] = valueNode
+
+			// struct:soa locals own their column buffers. Register only
+			// fresh containers (Type.new() / Type{}); a copy (`b2: b`)
+			// shares pointers and must not be freed twice. Escape marking
+			// (return, call argument, field store) suppresses cleanup.
+			if gen.currentFunction != "" {
+				base := strings.TrimPrefix(strings.TrimSpace(varType), "struct:")
+				if gen.soaStructs[base] && gen.soaFreshValue(base, valueNode) {
+					gen.registerHeapAllocation(node.Value, base)
+				}
+			}
 
 			// Clear type context after generation
 			gen.currentTypeContext = ""
@@ -6719,6 +6896,101 @@ func (gen *CodeGenerator) rangeProvesBuffer(name string, indexNode *ahoy.ASTNode
 	return gen.provenBufferRange[name] == indexNode.Value
 }
 
+// soaAccessKey names a stable SoA column expression (b.x, holder.col, ...)
+// so loop guards and reads agree on the same key without re-emitting code.
+func soaAccessKey(n *ahoy.ASTNode) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Type {
+	case ahoy.NODE_IDENTIFIER:
+		return n.Value
+	case ahoy.NODE_MEMBER_ACCESS, ahoy.NODE_OBJECT_ACCESS:
+		if len(n.Children) > 0 {
+			base := soaAccessKey(n.Children[0])
+			if base != "" && n.Value != "" {
+				return base + "." + n.Value
+			}
+		}
+	case ahoy.NODE_ARRAY_ACCESS:
+		if n.Value != "" && len(n.Children) == 1 {
+			return n.Value + "[?]"
+		}
+	}
+	return ""
+}
+
+// rangeProvesSoa reports whether this column access is exactly loopVar and
+// the enclosing loop's one-time guard proved the column range.
+func (gen *CodeGenerator) rangeProvesSoa(inner, idx *ahoy.ASTNode) bool {
+	if gen.provenSoaRange == nil || inner == nil || idx == nil ||
+		idx.Type != ahoy.NODE_IDENTIFIER {
+		return false
+	}
+	key := soaAccessKey(inner)
+	return key != "" && gen.provenSoaRange[key] == idx.Value
+}
+
+// collectProvableSoa returns the column expressions accessed in body as
+// col[loopVar], where a single loop guard can prove the whole range. It uses
+// the same conservative bail-outs as collectProvableBuffers: any control flow
+// or loop-variable capture falls back to per-access checks.
+func (gen *CodeGenerator) collectProvableSoa(body *ahoy.ASTNode, loopVar string) map[string]*ahoy.ASTNode {
+	if body == nil || loopVar == "" {
+		return nil
+	}
+	found := make(map[string]*ahoy.ASTNode)
+	unsafe := false
+	var walk func(n *ahoy.ASTNode)
+	walk = func(n *ahoy.ASTNode) {
+		if n == nil || unsafe {
+			return
+		}
+		switch n.Type {
+		case ahoy.NODE_LAMBDA, ahoy.NODE_IF_STATEMENT, ahoy.NODE_SWITCH_STATEMENT,
+			ahoy.NODE_WHILE_LOOP, ahoy.NODE_FOR_LOOP, ahoy.NODE_FOR_RANGE_LOOP,
+			ahoy.NODE_FOR_COUNT_LOOP, ahoy.NODE_FOR_IN_ARRAY_LOOP,
+			ahoy.NODE_FOR_IN_DICT_LOOP, ahoy.NODE_RETURN_STATEMENT,
+			ahoy.NODE_HALT, ahoy.NODE_NEXT, ahoy.NODE_GOTO_STATEMENT,
+			ahoy.NODE_WHEN_STATEMENT, ahoy.NODE_ASSERT_STATEMENT:
+			unsafe = true
+			return
+		case ahoy.NODE_UNARY_OP:
+			if n.Value == "&" && len(n.Children) == 1 &&
+				n.Children[0].Type == ahoy.NODE_IDENTIFIER && n.Children[0].Value == loopVar {
+				unsafe = true
+				return
+			}
+		case ahoy.NODE_ASSIGNMENT:
+			if n.Value == loopVar {
+				unsafe = true
+				return
+			}
+		case ahoy.NODE_ARRAY_ACCESS:
+			if n.Value == "" && len(n.Children) == 2 {
+				inner, idx := n.Children[0], n.Children[1]
+				if inner.Type == ahoy.NODE_MEMBER_ACCESS &&
+					idx.Type == ahoy.NODE_IDENTIFIER && idx.Value == loopVar {
+					if _, ok := gen.soaColumn(gen.inferType(inner)); ok {
+						key := soaAccessKey(inner)
+						if key != "" {
+							found[key] = inner
+						}
+					}
+				}
+			}
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(body)
+	if unsafe || len(found) == 0 {
+		return nil
+	}
+	return found
+}
+
 // bodyWritesVariable reports a whole-variable assignment (`a = ...`). An
 // element store (`a[i] = ...`) does not invalidate a range proof.
 func bodyWritesVariable(node *ahoy.ASTNode, name string) bool {
@@ -6836,10 +7108,12 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		// per-element branch (whose fprintf/exit path is what stops the C
 		// compiler from vectorizing the loop).
 		var proven []string
+		var provenSoa map[string]*ahoy.ASTNode
 		if gen.enableBoundsChecking && !gen.skipBoundsCheck {
 			proven = gen.collectProvableBuffers(body, loopVar)
+			provenSoa = gen.collectProvableSoa(body, loopVar)
 		}
-		versioned = len(proven) > 0
+		versioned = len(proven) > 0 || len(provenSoa) > 0
 		if versioned {
 			loTmp := fmt.Sprintf("__ahoy_lo_%d", gen.varCounter)
 			gen.varCounter++
@@ -6872,6 +7146,28 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				gen.writeIndent()
 				gen.output.WriteString("}\n")
 			}
+			soaKeys := make([]string, 0, len(provenSoa))
+			for k := range provenSoa {
+				soaKeys = append(soaKeys, k)
+			}
+			sort.Strings(soaKeys)
+			for _, key := range soaKeys {
+				expr := gen.bufferedNode(provenSoa[key])
+				gen.writeIndent()
+				gen.output.WriteString("if (" + loTmp + " < " + hiTmp + " && (" + loTmp + " < 0 || " + hiTmp + " > (" + expr + ")->length)) {\n")
+				gen.indent++
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: loop range exceeds SoA column bounds\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.sourceFilename + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Line: " + strconv.Itoa(node.Line) + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0);\n")
+				gen.indent--
+				gen.writeIndent()
+				gen.output.WriteString("}\n")
+			}
 			gen.writeIndent()
 			gen.output.WriteString("for (int " + loopVar + " = " + loTmp + "; " + loopVar + " < " + hiTmp + "; " + loopVar + "++) {\n")
 		} else {
@@ -6890,6 +7186,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 
 		gen.indent++
 		savedRanges := gen.provenBufferRange
+		savedSoaRanges := gen.provenSoaRange
 		if versioned {
 			ranges := make(map[string]string, len(savedRanges)+len(proven))
 			for k, v := range savedRanges {
@@ -6899,6 +7196,15 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				ranges[b] = loopVar
 			}
 			gen.provenBufferRange = ranges
+
+			soaRanges := make(map[string]string, len(savedSoaRanges)+len(provenSoa))
+			for k, v := range savedSoaRanges {
+				soaRanges[k] = v
+			}
+			for k := range provenSoa {
+				soaRanges[k] = loopVar
+			}
+			gen.provenSoaRange = soaRanges
 		}
 		gen.suppressCrashStores++
 		arenaFree := gen.arenaMarksEnabled && !gen.loopBodyMayAllocateArena(body)
@@ -6922,6 +7228,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 			gen.arenaFreeRegions--
 		}
 		gen.provenBufferRange = savedRanges
+		gen.provenSoaRange = savedSoaRanges
 		gen.indent--
 	} else {
 		// Old patterns - generate anonymous loop variable
@@ -8858,6 +9165,23 @@ func (gen *CodeGenerator) lexicalDeclDepth(varName string) int {
 	return -1
 }
 
+// soaFreshValue reports whether an initializer creates a new struct:soa
+// container with its own columns (and therefore needs scope cleanup).
+func (gen *CodeGenerator) soaFreshValue(base string, value *ahoy.ASTNode) bool {
+	if value == nil {
+		return false
+	}
+	switch value.Type {
+	case ahoy.NODE_OBJECT_LITERAL:
+		return value.Value == base || value.DataType == base
+	case ahoy.NODE_METHOD_CALL:
+		return value.Value == "new" && len(value.Children) > 0 &&
+			value.Children[0] != nil && value.Children[0].Type == ahoy.NODE_IDENTIFIER &&
+			value.Children[0].Value == base
+	}
+	return false
+}
+
 // registerHeapAllocation tracks a heap-allocated variable for automatic freeing
 func (gen *CodeGenerator) registerHeapAllocation(varName string, varType string) {
 	// Skip if it's a function parameter
@@ -9663,6 +9987,16 @@ func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string)
 			fmt.Fprintf(&b, "    if (%s.%s && %s.%s[0]) free(%s.%s);\n", varName, field, varName, field, varName, field)
 		}
 		return b.String()
+	}
+	// A struct:soa value owns its column buffers. The generated destructor
+	// frees each column and nulls the field, so repeated cleanup is safe.
+	// A value alias stored into a struct field keeps its own lifetime.
+	if base := strings.TrimPrefix(strings.TrimSpace(varType), "struct:"); gen.soaStructs[base] {
+		if gen.storedVars[varName] {
+			return ""
+		}
+		gen.ensureSoaDestroyHelper(base)
+		return fmt.Sprintf("    ahoy_soa_%s_destroy(&%s);\n", cIdent(gen.mapType(base)), varName)
 	}
 	// Arena-owned values are never individually freed; the scope rewind
 	// (or function-end rewind) reclaims them. Emitting free() here would
@@ -12634,6 +12968,548 @@ func (gen *CodeGenerator) isSimpleConstantValue(node *ahoy.ASTNode) bool {
 	}
 }
 
+// cIdent keeps a C identifier safe for generated helper names.
+func cIdent(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func contractCtorName(contract, target string) string {
+	return cIdent(contract) + "_from_" + cIdent(target)
+}
+
+// contractTypeKey normalizes a type spelling for conformance checks.
+func contractTypeKey(t string) string {
+	t = strings.TrimSpace(t)
+	t = strings.TrimPrefix(t, "own ")
+	t = strings.TrimPrefix(t, "struct:")
+	return strings.Join(strings.Fields(t), "")
+}
+
+// generateContractFrom emits Contract.from(value). The compiler checks the
+// value's method set at this use site (no impl block): every contract method
+// must exist as a receiver method with matching parameters and return type.
+func (gen *CodeGenerator) generateContractFrom(contract string, args *ahoy.ASTNode, line int) {
+	if args == nil || len(args.Children) != 1 {
+		fmt.Fprintf(os.Stderr, "error: %s.from expects exactly one value\n", contract)
+		gen.hasError = true
+		return
+	}
+	arg := args.Children[0]
+	target := ahoy.NormalizeReceiverType(gen.inferType(arg))
+	target = strings.TrimPrefix(target, "struct:")
+	target = strings.TrimSuffix(target, "*")
+	if !gen.ensureContractImpl(contract, target, line) {
+		return
+	}
+	gen.output.WriteString(contractCtorName(contract, target))
+	gen.output.WriteString("(")
+	if arg.Type == ahoy.NODE_UNARY_OP && arg.Value == "&" {
+		gen.generateNode(arg)
+	} else if strings.HasSuffix(gen.inferType(arg), "*") {
+		// Already a pointer (e.g. a heap-allocated backend from
+		// ahoy_alloc_*); the table can borrow it directly.
+		gen.generateNode(arg)
+	} else if arg.Type == ahoy.NODE_IDENTIFIER || arg.Type == ahoy.NODE_MEMBER_ACCESS ||
+		arg.Type == ahoy.NODE_ARRAY_ACCESS || arg.Type == ahoy.NODE_OBJECT_LITERAL {
+		// A C compound literal has block lifetime, so an inline English{...}
+		// is a valid receiver for the table's borrowed pointer.
+		gen.output.WriteString("&")
+		gen.generateNode(arg)
+	} else {
+		fmt.Fprintf(os.Stderr, "error: %s.from needs a named value (bind the value first)\n", contract)
+		gen.hasError = true
+		return
+	}
+	gen.output.WriteString(")")
+}
+
+// ensureContractImpl checks a target type's receiver methods against a
+// contract and, on success, emits the wrapper thunks and constructor for that
+// (contract, type) pair. Methods may be declared anywhere in the program and
+// grouped by type or by operation; only the method table matters.
+func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) bool {
+	if gen.contractGenerated[contract] != nil && gen.contractGenerated[contract][target] {
+		return true
+	}
+	cd := gen.contracts[contract]
+	if cd == nil {
+		fmt.Fprintf(os.Stderr, "error: unknown contract '%s' at line %d\n", contract, line)
+		gen.hasError = true
+		return false
+	}
+	methods := gen.methodTable[target]
+	for _, m := range cd.Methods {
+		var e *ahoy.MethodEntry
+		if methods != nil {
+			e = methods[m.Name]
+		}
+		if e == nil || e.Sig == nil || e.Info == nil || e.Info.Associated {
+			fmt.Fprintf(os.Stderr, "error: type '%s' does not satisfy contract '%s': missing receiver method '%s' (declare it as @ (self %s) %s ... at line %d)\n",
+				target, contract, m.Name, target, m.Name, line)
+			gen.hasError = true
+			return false
+		}
+		params := e.Sig.Parameters
+		if len(params) == 0 {
+			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' is missing its receiver; contract '%s' at line %d\n", target, m.Name, contract, line)
+			gen.hasError = true
+			return false
+		}
+		gotParams := params[1:] // receiver is parameter zero
+		if len(gotParams) != len(m.Params) {
+			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' takes %d parameter(s); contract '%s' requires %d (line %d)\n",
+				target, m.Name, len(gotParams), contract, len(m.Params), line)
+			gen.hasError = true
+			return false
+		}
+		for i, want := range m.Params {
+			if contractTypeKey(gotParams[i].Type) != contractTypeKey(want.Type) &&
+				contractTypeKey(gotParams[i].Type) != "any" && contractTypeKey(want.Type) != "any" {
+				fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' parameter '%s' is %s; contract '%s' requires %s (line %d)\n",
+					target, m.Name, want.Name, gotParams[i].Type, contract, want.Type, line)
+				gen.hasError = true
+				return false
+			}
+		}
+		gotRet := "void"
+		if len(e.Sig.ReturnTypes) > 1 {
+			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' returns multiple values; contract '%s' needs one result (line %d)\n", target, m.Name, contract, line)
+			gen.hasError = true
+			return false
+		}
+		if len(e.Sig.ReturnTypes) == 1 {
+			gotRet = e.Sig.ReturnTypes[0]
+		}
+		if contractTypeKey(gotRet) != contractTypeKey(m.ReturnType) {
+			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' returns %s; contract '%s' requires %s (line %d)\n",
+				target, m.Name, gotRet, contract, m.ReturnType, line)
+			gen.hasError = true
+			return false
+		}
+	}
+
+	cContract := gen.mapType(contract)
+	cTarget := gen.mapType(target)
+	for _, m := range cd.Methods {
+		e := methods[m.Name]
+		fnName := e.Sig.Name
+		wrapper := "__ahoy_contract_" + cIdent(contract) + "_" + cIdent(target) + "_" + cIdent(m.Name)
+		var params []string
+		var args []string
+		for i, p := range m.Params {
+			params = append(params, gen.mapType(p.Type)+" p"+strconv.Itoa(i))
+			args = append(args, "p"+strconv.Itoa(i))
+		}
+		paramList := "void* __env"
+		if len(params) > 0 {
+			paramList += ", " + strings.Join(params, ", ")
+		}
+		retC := gen.mapType(m.ReturnType)
+		call := fnName + "(*(" + cTarget + "*)__env"
+		if len(args) > 0 {
+			call += ", " + strings.Join(args, ", ")
+		}
+		call += ")"
+		gen.funcDecls.WriteString("static ")
+		gen.funcDecls.WriteString(retC)
+		gen.funcDecls.WriteString(" ")
+		gen.funcDecls.WriteString(wrapper)
+		gen.funcDecls.WriteString("(")
+		gen.funcDecls.WriteString(paramList)
+		gen.funcDecls.WriteString(") { ")
+		if retC != "void" {
+			gen.funcDecls.WriteString("return ")
+		}
+		gen.funcDecls.WriteString(call)
+		gen.funcDecls.WriteString("; }\n")
+	}
+
+	if gen.contractGenerated[contract] == nil {
+		gen.contractGenerated[contract] = make(map[string]bool)
+	}
+	gen.contractGenerated[contract][target] = true
+	ctor := contractCtorName(contract, target)
+	gen.funcForwardDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v);\n")
+	gen.funcDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v) {\n")
+	gen.funcDecls.WriteString("    ")
+	gen.funcDecls.WriteString(cContract)
+	gen.funcDecls.WriteString(" __t;\n")
+	for _, m := range cd.Methods {
+		wrapper := "__ahoy_contract_" + cIdent(contract) + "_" + cIdent(target) + "_" + cIdent(m.Name)
+		gen.funcDecls.WriteString("    __t.")
+		gen.funcDecls.WriteString(m.Name)
+		gen.funcDecls.WriteString(" = (AhoyFn){ (void(*)(void))")
+		gen.funcDecls.WriteString(wrapper)
+		gen.funcDecls.WriteString(", __v };\n")
+	}
+	gen.funcDecls.WriteString("    return __t;\n}\n\n")
+	return true
+}
+
+// soaColInfo describes one flat growable column type.
+type soaColInfo struct {
+	elem      string // Ahoy element type (float/f32/int/string/Node/...)
+	ctype     string // C column type (AhoyColF64, AhoyColStr, AhoyCol_Node, ...)
+	dataCType string // C element stored in data[]
+	newFn     string
+	pushFn    string
+	clearFn   string // optional per-column element cleanup (string columns)
+	kind      string // view backing kind (AHOY_VIEW_*)
+	values    bool   // element is stored by value (structs) rather than boxed/pointer
+}
+
+func soaColElem(t string) (string, bool) {
+	if strings.HasPrefix(t, "soa_col[") && strings.HasSuffix(t, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(t, "soa_col["), "]"), true
+	}
+	return "", false
+}
+
+// soaColumn describes a flat column type. Numeric, string and known
+// user/C struct fields are flat; anything else stays on the boxed-array
+// fallback (soaFieldElem handles that path).
+func (gen *CodeGenerator) soaColumn(t string) (soaColInfo, bool) {
+	elem, ok := soaColElem(t)
+	if !ok {
+		return soaColInfo{}, false
+	}
+	switch elem {
+	case "f64", "float":
+		return soaColInfo{elem: "float", ctype: "AhoyColF64", dataCType: "double", newFn: "ahoy_col_f64_new", pushFn: "ahoy_col_f64_push", kind: "AHOY_VIEW_F64"}, true
+	case "f32":
+		return soaColInfo{elem: "f32", ctype: "AhoyColF32", dataCType: "float", newFn: "ahoy_col_f32_new", pushFn: "ahoy_col_f32_push", kind: "AHOY_VIEW_F32"}, true
+	case "int", "i32", "u32":
+		return soaColInfo{elem: "int", ctype: "AhoyColI32", dataCType: "int32_t", newFn: "ahoy_col_i32_new", pushFn: "ahoy_col_i32_push", kind: "AHOY_VIEW_I32"}, true
+	case "bool":
+		return soaColInfo{elem: "bool", ctype: "AhoyColI32", dataCType: "int32_t", newFn: "ahoy_col_i32_new", pushFn: "ahoy_col_i32_push", kind: "AHOY_VIEW_I32"}, true
+	case "char":
+		return soaColInfo{elem: "char", ctype: "AhoyColI32", dataCType: "int32_t", newFn: "ahoy_col_i32_new", pushFn: "ahoy_col_i32_push", kind: "AHOY_VIEW_I32"}, true
+	case "string":
+		return soaColInfo{elem: "string", ctype: "AhoyColStr", dataCType: "char*", newFn: "ahoy_col_str_new", pushFn: "ahoy_col_str_push", clearFn: "ahoy_col_str_clear", kind: "AHOY_VIEW_STR"}, true
+	}
+	ct := gen.mapType(elem)
+	if ct == "" || strings.HasSuffix(ct, "*") || ct == "void" {
+		return soaColInfo{}, false
+	}
+	if gen.structs[elem] == nil && !gen.cTypeDefinitions[ct] && gen.cStructFields[ct] == nil {
+		return soaColInfo{}, false
+	}
+	ident := cIdent(elem)
+	gen.soaColTypes[elem] = ct
+	return soaColInfo{
+		elem:      elem,
+		ctype:     "AhoyCol_" + ident,
+		dataCType: ct,
+		newFn:     "ahoy_col_" + ident + "_new",
+		pushFn:    "ahoy_col_" + ident + "_push",
+		kind:      "AHOY_VIEW_STRUCT",
+		values:    true,
+	}, true
+}
+
+// soaFieldElem extracts the element type from a boxed struct:soa column.
+func soaFieldElem(f StructField) string {
+	t := f.AhoyType
+	if t == "" {
+		t = f.Type
+	}
+	if elem, ok := soaColElem(t); ok {
+		return elem
+	}
+	if strings.HasPrefix(t, "array[") && strings.HasSuffix(t, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(t, "array["), "]")
+	}
+	return ""
+}
+
+// soaPushCast spells the C argument view of a flat column push: struct
+// columns take the value itself, strings take a borrowed pointer, numbers
+// take a cast.
+func soaPushCast(col soaColInfo) string {
+	switch {
+	case col.values:
+		return ""
+	case col.elem == "string":
+		return "const char*"
+	default:
+		return col.dataCType
+	}
+}
+
+// generateSoaNew emits the generated Type.new() constructor: one empty
+// column per struct:soa field.
+func (gen *CodeGenerator) generateSoaNew(name string) {
+	info := gen.structs[name]
+	if info == nil {
+		fmt.Fprintf(os.Stderr, "error: unknown struct:soa '%s'\n", name)
+		gen.hasError = true
+		return
+	}
+	gen.useSoa = true
+	gen.arrayImpls = true
+	cName := gen.mapType(name)
+	gen.output.WriteString("({ ")
+	gen.output.WriteString(cName)
+	gen.output.WriteString(" __p; memset(&__p, 0, sizeof(__p)); ")
+	for _, f := range info.Fields {
+		if col, ok := gen.soaColumn(f.AhoyType); ok {
+			gen.output.WriteString("__p.")
+			gen.output.WriteString(f.Name)
+			gen.output.WriteString(" = ")
+			gen.output.WriteString(col.newFn)
+			gen.output.WriteString("(); ")
+			continue
+		}
+		elem := soaFieldElem(f)
+		if elem == "" {
+			elem = "int"
+		}
+		gen.output.WriteString("__p.")
+		gen.output.WriteString(f.Name)
+		gen.output.WriteString(" = ahoy_soa_empty(")
+		gen.output.WriteString(gen.getAhoyTypeEnum(elem))
+		gen.output.WriteString("); ")
+	}
+	gen.output.WriteString("__p; })")
+}
+
+// generateSoaPush emits ps.push(row...) as one append per column.
+func (gen *CodeGenerator) generateSoaPush(object *ahoy.ASTNode, recvType string, args *ahoy.ASTNode) {
+	info := gen.structs[recvType]
+	if info == nil {
+		fmt.Fprintf(os.Stderr, "error: unknown struct:soa '%s'\n", recvType)
+		gen.hasError = true
+		return
+	}
+	n := 0
+	if args != nil {
+		n = len(args.Children)
+	}
+	if n != len(info.Fields) {
+		fmt.Fprintf(os.Stderr, "error: %s.push expects %d value(s), got %d\n", recvType, len(info.Fields), n)
+		gen.hasError = true
+		return
+	}
+	gen.useSoa = true
+	gen.arrayImpls = true
+	gen.arrayMethods["push"] = true
+	for i, f := range info.Fields {
+		arg := args.Children[i]
+		if col, ok := gen.soaColumn(f.AhoyType); ok {
+			// A raw Type{} has NULL columns; initialize lazily.
+			gen.output.WriteString("if (")
+			gen.generateNode(object)
+			gen.output.WriteString(".")
+			gen.output.WriteString(f.Name)
+			gen.output.WriteString(" == NULL) { ")
+			gen.generateNode(object)
+			gen.output.WriteString(".")
+			gen.output.WriteString(f.Name)
+			gen.output.WriteString(" = ")
+			gen.output.WriteString(col.newFn)
+			gen.output.WriteString("(); } ")
+			gen.output.WriteString(col.pushFn)
+			gen.output.WriteString("(")
+			gen.generateNode(object)
+			gen.output.WriteString(".")
+			gen.output.WriteString(f.Name)
+			gen.output.WriteString(", ")
+			if col.elem == "char" {
+				gen.output.WriteString("(int32_t)(")
+				gen.generateCharSlot(arg)
+				gen.output.WriteString(")")
+			} else {
+				if cast := soaPushCast(col); cast != "" {
+					gen.output.WriteString("(")
+					gen.output.WriteString(cast)
+					gen.output.WriteString(")(")
+				}
+				gen.generateNode(arg)
+				if cast := soaPushCast(col); cast != "" {
+					gen.output.WriteString(")")
+				}
+			}
+			gen.output.WriteString("); ")
+			continue
+		}
+		elem := soaFieldElem(f)
+		if elem == "" {
+			elem = "int"
+		}
+		if strings.HasPrefix(f.AhoyType, "array[") {
+			fmt.Fprintf(os.Stderr, "error: struct:soa '%s' column '%s' is an array; push scalar fields only\n", recvType, f.Name)
+			gen.hasError = true
+			return
+		}
+		gen.output.WriteString("if (")
+		gen.generateNode(object)
+		gen.output.WriteString(".")
+		gen.output.WriteString(f.Name)
+		gen.output.WriteString(" == NULL) { ")
+		gen.generateNode(object)
+		gen.output.WriteString(".")
+		gen.output.WriteString(f.Name)
+		gen.output.WriteString(" = ahoy_soa_empty(")
+		gen.output.WriteString(gen.getAhoyTypeEnum(elem))
+		gen.output.WriteString("); } ")
+		gen.output.WriteString("ahoy_array_push(")
+		gen.generateNode(object)
+		gen.output.WriteString(".")
+		gen.output.WriteString(f.Name)
+		gen.output.WriteString(", ")
+		cElem := gen.mapType(elem)
+		switch cElem {
+		case "double", "float":
+			gen.output.WriteString("(intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = (double)(")
+			gen.generateNode(arg)
+			gen.output.WriteString("); __fp; })")
+		case "char*":
+			gen.output.WriteString("(intptr_t)strdup(")
+			gen.generateNode(arg)
+			gen.output.WriteString(")")
+		default:
+			if _, isStruct := gen.structs[elem]; isStruct {
+				gen.output.WriteString("(intptr_t)({ ")
+				gen.output.WriteString(cElem)
+				gen.output.WriteString("* __tmp = malloc(sizeof(")
+				gen.output.WriteString(cElem)
+				gen.output.WriteString(")); *__tmp = ")
+				gen.generateNode(arg)
+				gen.output.WriteString("; __tmp; })")
+			} else {
+				gen.output.WriteString("(intptr_t)(")
+				gen.generateNode(arg)
+				gen.output.WriteString(")")
+			}
+		}
+		gen.output.WriteString(", ")
+		gen.output.WriteString(gen.getAhoyTypeEnum(elem))
+		gen.output.WriteString("); ")
+	}
+}
+
+func (gen *CodeGenerator) generateSoaLength(object *ahoy.ASTNode, recvType string) {
+	info := gen.structs[recvType]
+	if info == nil || len(info.Fields) == 0 {
+		gen.output.WriteString("0")
+		return
+	}
+	gen.output.WriteString("((")
+	gen.generateNode(object)
+	gen.output.WriteString(".")
+	gen.output.WriteString(info.Fields[0].Name)
+	gen.output.WriteString(") ? ")
+	gen.generateNode(object)
+	gen.output.WriteString(".")
+	gen.output.WriteString(info.Fields[0].Name)
+	gen.output.WriteString("->length : 0)")
+}
+
+func (gen *CodeGenerator) generateSoaClear(object *ahoy.ASTNode, recvType string) {
+	info := gen.structs[recvType]
+	if info == nil {
+		return
+	}
+	for _, f := range info.Fields {
+		gen.output.WriteString("if (")
+		gen.generateNode(object)
+		gen.output.WriteString(".")
+		gen.output.WriteString(f.Name)
+		gen.output.WriteString(") { ")
+		if col, ok := gen.soaColumn(f.AhoyType); ok && col.clearFn != "" {
+			gen.output.WriteString(col.clearFn)
+			gen.output.WriteString("(")
+			gen.generateNode(object)
+			gen.output.WriteString(".")
+			gen.output.WriteString(f.Name)
+			gen.output.WriteString("); ")
+		} else {
+			gen.generateNode(object)
+			gen.output.WriteString(".")
+			gen.output.WriteString(f.Name)
+			gen.output.WriteString("->length = 0; ")
+		}
+		gen.output.WriteString("} ")
+	}
+}
+
+// generateSoaDestroy emits p.destroy(): release every column and null the
+// pointers so a later scope cleanup or second destroy is a no-op.
+func (gen *CodeGenerator) generateSoaDestroy(object *ahoy.ASTNode, recvType string) {
+	if object == nil || (object.Type != ahoy.NODE_IDENTIFIER &&
+		object.Type != ahoy.NODE_MEMBER_ACCESS && object.Type != ahoy.NODE_OBJECT_ACCESS) {
+		fmt.Fprintf(os.Stderr, "error: %s.destroy() needs a variable or field receiver\n", recvType)
+		gen.hasError = true
+		return
+	}
+	gen.ensureSoaDestroyHelper(recvType)
+	gen.useSoa = true
+	gen.output.WriteString("ahoy_soa_")
+	gen.output.WriteString(cIdent(gen.mapType(recvType)))
+	gen.output.WriteString("_destroy(&(")
+	gen.generateNode(object)
+	gen.output.WriteString("))")
+	if object.Type == ahoy.NODE_IDENTIFIER {
+		gen.manuallyFreedVars[object.Value] = true
+	}
+}
+
+// ensureSoaDestroyHelper writes the per-container destructor once. It frees
+// flat columns, string pieces, and the boxed-array fallback.
+func (gen *CodeGenerator) ensureSoaDestroyHelper(name string) {
+	if gen.soaDestroyed[name] {
+		return
+	}
+	info := gen.structs[name]
+	if info == nil {
+		return
+	}
+	gen.soaDestroyed[name] = true
+	gen.useSoa = true
+	gen.arrayImpls = true
+	cName := gen.mapType(name)
+	fn := "ahoy_soa_" + cIdent(cName) + "_destroy"
+	gen.funcForwardDecls.WriteString("void " + fn + "(" + cName + "* p);\n")
+	var b strings.Builder
+	b.WriteString("void " + fn + "(" + cName + "* p) {\n")
+	b.WriteString("    if (p == NULL) return;\n")
+	for _, f := range info.Fields {
+		field := "p->" + f.Name
+		b.WriteString("    if (" + field + ") { ")
+		if col, ok := gen.soaColumn(f.AhoyType); ok {
+			switch col.ctype {
+			case "AhoyColStr":
+				b.WriteString("ahoy_col_str_destroy(" + field + "); ")
+			default:
+				b.WriteString("free(" + field + "->data); free(" + field + "); ")
+			}
+		} else {
+			// Boxed fallback: free owned string/float pieces then the shell.
+			elem := soaFieldElem(f)
+			cElem := gen.mapType(elem)
+			if cElem == "char*" {
+				b.WriteString("for (int __i = 0; __i < " + field + "->length; __i++) { if (" + field + "->data[__i]) free((void*)" + field + "->data[__i]); } ")
+			} else if gen.structs[elem] != nil {
+				b.WriteString("for (int __i = 0; __i < " + field + "->length; __i++) { if (" + field + "->data[__i]) free((void*)" + field + "->data[__i]); } ")
+			} else {
+				b.WriteString("for (int __i = 0; __i < " + field + "->length; __i++) { if (" + field + "->types && " + field + "->types[__i] == AHOY_TYPE_FLOAT && " + field + "->data[__i]) free((void*)" + field + "->data[__i]); } ")
+			}
+			b.WriteString("free(" + field + "->data); free(" + field + "->types); free(" + field + "); ")
+		}
+		b.WriteString(field + " = NULL; }\n")
+	}
+	b.WriteString("}\n\n")
+	gen.funcDecls.WriteString(b.String())
+}
+
 func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	object := node.Children[0]
 	args := node.Children[1]
@@ -12849,6 +13725,40 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		}
 	}
 
+	// Contract constructor: Contract.from(&value) selects the impl by the
+	// argument's type and fills the generated callback table.
+	if object.Type == ahoy.NODE_IDENTIFIER && gen.contracts[object.Value] != nil && methodName == "from" {
+		gen.generateContractFrom(object.Value, args, node.Line)
+		return
+	}
+
+	// struct:soa containers expose a small generated collection API. The
+	// fields remain directly reachable as columns (ps.x[i]); these methods
+	// are sugar over the columns and avoid a hand-written constructor.
+	if object.Type == ahoy.NODE_IDENTIFIER && gen.soaStructs[object.Value] && methodName == "new" {
+		gen.generateSoaNew(object.Value)
+		return
+	}
+	{
+		recvType := gen.inferType(object)
+		if gen.soaStructs[recvType] {
+			switch methodName {
+			case "push":
+				gen.generateSoaPush(object, recvType, args)
+				return
+			case "length", "len":
+				gen.generateSoaLength(object, recvType)
+				return
+			case "clear":
+				gen.generateSoaClear(object, recvType)
+				return
+			case "destroy":
+				gen.generateSoaDestroy(object, recvType)
+				return
+			}
+		}
+	}
+
 	// User-defined methods: recv.m|args| dispatches to the mangled Type_method
 	// function with the receiver prepended; Type.m|args| (the receiver names a
 	// type) calls an associated function with no receiver. This sits after
@@ -12871,6 +13781,88 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		}
 		gen.output.WriteString(")")
 		return
+	}
+
+	// Non-owning views: xs.view(lo, hi) creates an AhoyView over the array
+	// (or a sub-window of another view); v.length()/v.len() read the window
+	// length. This sits after user methods so a user-defined `view` still
+	// wins, and before the generic array builtins.
+	{
+		recvType := gen.inferType(object)
+		if col, ok := gen.soaColumn(recvType); ok {
+			if methodName == "length" || methodName == "len" {
+				gen.output.WriteString("((")
+				gen.generateNode(object)
+				gen.output.WriteString(") ? (")
+				gen.generateNode(object)
+				gen.output.WriteString(")->length : 0)")
+				return
+			}
+			if methodName == "push" && args != nil && len(args.Children) == 1 {
+				gen.useSoa = true
+				gen.output.WriteString("if ((")
+				gen.generateNode(object)
+				gen.output.WriteString(") == NULL) { ")
+				gen.generateNode(object)
+				gen.output.WriteString(" = ")
+				gen.output.WriteString(col.newFn)
+				gen.output.WriteString("(); } ")
+				gen.output.WriteString(col.pushFn)
+				gen.output.WriteString("(")
+				gen.generateNode(object)
+				gen.output.WriteString(", ")
+				if col.elem == "char" {
+					gen.output.WriteString("(int32_t)(")
+					gen.generateCharSlot(args.Children[0])
+					gen.output.WriteString(")")
+				} else {
+					if cast := soaPushCast(col); cast != "" {
+						gen.output.WriteString("(")
+						gen.output.WriteString(cast)
+						gen.output.WriteString(")(")
+					}
+					gen.generateNode(args.Children[0])
+					if cast := soaPushCast(col); cast != "" {
+						gen.output.WriteString(")")
+					}
+				}
+				gen.output.WriteString(")")
+				return
+			}
+			if methodName == "clear" {
+				gen.useSoa = true
+				gen.output.WriteString("if ((")
+				gen.generateNode(object)
+				gen.output.WriteString(") != NULL) { ")
+				if col.clearFn != "" {
+					gen.output.WriteString(col.clearFn)
+					gen.output.WriteString("(")
+					gen.generateNode(object)
+					gen.output.WriteString("); ")
+				} else {
+					gen.generateNode(object)
+					gen.output.WriteString("->length = 0; ")
+				}
+				gen.output.WriteString("}")
+				return
+			}
+			if methodName == "view" {
+				gen.generateViewConstructor(object, args, recvType, false)
+				return
+			}
+		}
+		isView := strings.HasPrefix(recvType, "view[")
+		isArray := recvType == "array" || strings.HasPrefix(recvType, "array[")
+		if isView && (methodName == "length" || methodName == "len") {
+			gen.output.WriteString("(")
+			gen.generateNode(object)
+			gen.output.WriteString(").length")
+			return
+		}
+		if methodName == "view" && (isView || isArray) {
+			gen.generateViewConstructor(object, args, recvType, isView)
+			return
+		}
 	}
 
 	// Extended array builtins: slice/index_of/reduce/insert/join/clear/dup
@@ -14313,6 +15305,271 @@ func isCDirectIndexType(t string) bool {
 	return true
 }
 
+// viewVarType returns the declared view[T] type of a local/parameter, or
+// false when the name is not a view.
+func (gen *CodeGenerator) viewVarType(name string) (string, bool) {
+	if t, ok := gen.variables[name]; ok && strings.HasPrefix(t, "view[") {
+		return t, true
+	}
+	if t, ok := gen.functionVars[name]; ok && strings.HasPrefix(t, "view[") {
+		return t, true
+	}
+	return "", false
+}
+
+func viewElemType(viewType string) string {
+	if strings.HasPrefix(viewType, "view[") && strings.HasSuffix(viewType, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(viewType, "view["), "]")
+	}
+	return "int"
+}
+
+// generateViewConstructor emits xs.view(lo, hi) / v.view(lo, hi) as an
+// AhoyView value. The root array is borrowed: if it is a heap local, mark it
+// escaping so autofree cannot reclaim it while the view may still be used.
+func (gen *CodeGenerator) generateViewConstructor(object, args *ahoy.ASTNode, recvType string, isView bool) {
+	gen.arrayImpls = true
+	gen.arrayMethods["length"] = true
+	lo := ""
+	hi := ""
+	if args != nil && len(args.Children) > 0 {
+		lo = gen.bufferedNode(args.Children[0])
+	}
+	if args != nil && len(args.Children) > 1 {
+		hi = gen.bufferedNode(args.Children[1])
+	}
+
+	if object.Type == ahoy.NODE_IDENTIFIER && gen.heapAllocatedVars[object.Value] {
+		gen.escapingVars[object.Value] = true
+	} else if root := accessRootIdentifier(object); root != "" && gen.heapAllocatedVars[root] {
+		// A view into a struct field (h.xs.view(...)) keeps the containing
+		// value alive; over-marking leaks rather than dangles.
+		gen.escapingVars[root] = true
+	}
+
+	obj := gen.bufferedNode(object)
+	gen.output.WriteString("({ AhoyView __v; ")
+	if col, ok := gen.soaColumn(recvType); ok {
+		// A column view borrows the column's data pointer. Subviews are not
+		// synthesized here: calling .view on a view takes the isView path.
+		gen.output.WriteString(col.ctype)
+		gen.output.WriteString("* __src = ")
+		gen.output.WriteString(obj)
+		gen.output.WriteString("; int __lo = ")
+		if lo != "" {
+			gen.output.WriteString(lo)
+		} else {
+			gen.output.WriteString("0")
+		}
+		gen.output.WriteString("; int __hi = ")
+		if hi != "" {
+			gen.output.WriteString(hi)
+		} else {
+			gen.output.WriteString("__src == NULL ? 0 : __src->length")
+		}
+		gen.output.WriteString("; if (__src == NULL || __lo < 0 || __hi < __lo || __hi > __src->length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View range out of bounds\\n\"); ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("__v.arr = NULL; __v.data = (void*)__src->data; __v.kind = ")
+		gen.output.WriteString(col.kind)
+		gen.output.WriteString("; __v.start = __lo; __v.length = __hi - __lo; ")
+	} else if isView {
+		gen.output.WriteString("AhoyView __src = ")
+		gen.output.WriteString(obj)
+		gen.output.WriteString("; int __lo = ")
+		if lo != "" {
+			gen.output.WriteString(lo)
+		} else {
+			gen.output.WriteString("0")
+		}
+		gen.output.WriteString("; int __hi = ")
+		if hi != "" {
+			gen.output.WriteString(hi)
+		} else {
+			gen.output.WriteString("__src.length")
+		}
+		gen.output.WriteString("; if (__lo < 0 || __hi < __lo || __hi > __src.length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View range out of bounds\\n\"); ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("__v.arr = __src.arr; __v.data = __src.data; __v.kind = __src.kind; __v.start = __src.start + __lo; __v.length = __hi - __lo; ")
+	} else {
+		gen.output.WriteString("AhoyArray* __src = ")
+		gen.output.WriteString(obj)
+		gen.output.WriteString("; int __lo = ")
+		if lo != "" {
+			gen.output.WriteString(lo)
+		} else {
+			gen.output.WriteString("0")
+		}
+		gen.output.WriteString("; int __hi = ")
+		if hi != "" {
+			gen.output.WriteString(hi)
+		} else {
+			gen.output.WriteString("__src == NULL ? 0 : __src->length")
+		}
+		gen.output.WriteString("; if (__src == NULL || __lo < 0 || __hi < __lo || __hi > __src->length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View range out of bounds\\n\"); ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("__v.arr = __src; __v.data = NULL; __v.kind = AHOY_VIEW_ARRAY; __v.start = __lo; __v.length = __hi - __lo; ")
+	}
+	gen.output.WriteString("__v; })")
+}
+
+// generateViewRead emits a bounds-checked read from a non-owning AhoyView.
+func (gen *CodeGenerator) generateViewRead(node *ahoy.ASTNode, objExpr, name, viewType string) {
+	gen.arrayImpls = true
+	elem := viewElemType(viewType)
+	cElem := gen.mapType(elem)
+	gen.output.WriteString("({ AhoyView __v = ")
+	gen.output.WriteString(objExpr)
+	gen.output.WriteString("; int __idx = ")
+	if len(node.Children) > 0 {
+		gen.generateNode(node.Children[0])
+	} else {
+		gen.output.WriteString("0")
+	}
+	if gen.enableBoundsChecking && !gen.skipBoundsCheck {
+		gen.output.WriteString("; if (__idx < 0 || __idx >= __v.length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View bounds violation\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  File: ")
+		gen.output.WriteString(gen.sourceFilename)
+		gen.output.WriteString("\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  Line: ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString("\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  View: ")
+		gen.output.WriteString(name)
+		gen.output.WriteString("\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
+		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __v.length - 1); ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+	}
+	gen.output.WriteString("; ")
+	// Array slots are intptr_t; floats are heap doubles, strings are char*,
+	// structs are heap pointers, and everything else is an integer. A flat
+	// column view resolves the same element directly from data[].
+	slot := "((intptr_t*)__v.arr->data)[__v.start + __idx]"
+	switch {
+	case cElem == "double" || cElem == "float":
+		flatKind := "AHOY_VIEW_F64"
+		flatCast := "double"
+		if elem == "f32" {
+			flatKind = "AHOY_VIEW_F32"
+			flatCast = "float"
+		}
+		gen.output.WriteString("(__v.kind == " + flatKind + " ? (double)(((" + flatCast + "*)__v.data)[__v.start + __idx]) : (*(double*)(intptr_t)" + slot + "))")
+	case cElem == "char*":
+		gen.output.WriteString("(__v.kind == AHOY_VIEW_STR ? ((char**)__v.data)[__v.start + __idx] : (char*)(intptr_t)" + slot + ")")
+	case cElem == "int":
+		gen.output.WriteString("(__v.kind == AHOY_VIEW_I32 ? ((int32_t*)__v.data)[__v.start + __idx] : (int)(intptr_t)" + slot + ")")
+	case cElem == "bool":
+		gen.output.WriteString("(__v.kind == AHOY_VIEW_I32 ? (bool)(((int32_t*)__v.data)[__v.start + __idx] != 0) : (bool)(intptr_t)" + slot + ")")
+	case cElem == "char":
+		gen.output.WriteString("(__v.kind == AHOY_VIEW_I32 ? (char)((int32_t*)__v.data)[__v.start + __idx] : (char)(intptr_t)" + slot + ")")
+	default:
+		// Struct element: flat columns hold the value inline; arrays hold
+		// a pointer to a heap copy.
+		gen.output.WriteString("(__v.kind == AHOY_VIEW_STRUCT ? (((" + cElem + "*)__v.data)[__v.start + __idx]) : (*(" + cElem + "*)(intptr_t)" + slot + "))")
+	}
+	gen.output.WriteString("; })")
+}
+
+// generateViewWrite emits a bounds-checked store through an AhoyView.
+func (gen *CodeGenerator) generateViewWrite(node *ahoy.ASTNode, name, viewType string) {
+	if len(node.Children) < 2 {
+		return
+	}
+	access := node.Children[0]
+	valueNode := node.Children[1]
+	var idx *ahoy.ASTNode
+	if access != nil && len(access.Children) > 0 {
+		idx = access.Children[0]
+	}
+	gen.generateViewWriteExpr(gen.nameExpr(name), name, viewType, idx, valueNode)
+}
+
+// generateViewWriteExpr is generateViewWrite with an explicit receiver
+// expression, for chained stores through a struct field (h.v[i] = x).
+func (gen *CodeGenerator) generateViewWriteExpr(objExpr, name, viewType string, idx, valueNode *ahoy.ASTNode) {
+	gen.arrayImpls = true
+	elem := viewElemType(viewType)
+	cElem := gen.mapType(elem)
+	gen.output.WriteString("({ AhoyView __v = ")
+	gen.output.WriteString(objExpr)
+	gen.output.WriteString("; int __idx = ")
+	if idx != nil {
+		gen.generateNode(idx)
+	} else {
+		gen.output.WriteString("0")
+	}
+	if gen.enableBoundsChecking && !gen.skipBoundsCheck {
+		gen.output.WriteString("; if (__idx < 0 || __idx >= __v.length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View bounds violation\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
+		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __v.length - 1); ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+	}
+	gen.output.WriteString("; ")
+	flatKind := ""
+	flatCast := ""
+	switch {
+	case cElem == "double" || cElem == "float":
+		flatKind = "AHOY_VIEW_F64"
+		flatCast = "double"
+		if elem == "f32" {
+			flatKind = "AHOY_VIEW_F32"
+			flatCast = "float"
+		}
+	case cElem == "int" || cElem == "bool" || cElem == "char":
+		flatKind = "AHOY_VIEW_I32"
+		flatCast = "int32_t"
+	case cElem == "char*":
+		flatKind = "AHOY_VIEW_STR"
+	case gen.structs[elem] != nil || gen.cTypeDefinitions[cElem]:
+		flatKind = "AHOY_VIEW_STRUCT"
+	}
+	switch {
+	case cElem == "double" || cElem == "float":
+		gen.output.WriteString("if (__v.kind == " + flatKind + ") { ((" + flatCast + "*)__v.data)[__v.start + __idx] = (" + flatCast + ")(")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("); } else { ((intptr_t*)__v.arr->data)[__v.start + __idx] = (intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = (double)(")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("); __fp; }); }")
+	case cElem == "char*":
+		gen.output.WriteString("if (__v.kind == AHOY_VIEW_STR) { char** __d = (char**)__v.data; char* __ahoy_nv = strdup(")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("); if (__d[__v.start + __idx]) free(__d[__v.start + __idx]); __d[__v.start + __idx] = __ahoy_nv; } else { ((intptr_t*)__v.arr->data)[__v.start + __idx] = (intptr_t)strdup(")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("); }")
+	case flatKind == "AHOY_VIEW_I32":
+		gen.output.WriteString("if (__v.kind == AHOY_VIEW_I32) { ((int32_t*)__v.data)[__v.start + __idx] = (int32_t)(")
+		if elem == "char" {
+			gen.generateCharSlot(valueNode)
+		} else {
+			gen.generateNode(valueNode)
+		}
+		gen.output.WriteString("); } else { ((intptr_t*)__v.arr->data)[__v.start + __idx] = (intptr_t)(")
+		if elem == "char" {
+			gen.generateCharSlot(valueNode)
+		} else {
+			gen.generateNode(valueNode)
+		}
+		gen.output.WriteString("); }")
+	case flatKind == "AHOY_VIEW_STRUCT":
+		gen.output.WriteString("if (__v.kind == AHOY_VIEW_STRUCT) { ((" + cElem + "*)__v.data)[__v.start + __idx] = (")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("); } else { ((intptr_t*)__v.arr->data)[__v.start + __idx] = (intptr_t)({ ")
+		gen.output.WriteString(cElem)
+		gen.output.WriteString("* __tmp = malloc(sizeof(")
+		gen.output.WriteString(cElem)
+		gen.output.WriteString(")); *__tmp = ")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("; __tmp; }); }")
+	default:
+		gen.output.WriteString("((intptr_t*)__v.arr->data)[__v.start + __idx] = (intptr_t)(")
+		gen.generateNode(valueNode)
+		gen.output.WriteString(");")
+	}
+	gen.output.WriteString("; });\n")
+}
+
 func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 	// Check if this is a chained array access (2D array): grid[r][c]
 	// In this case, Value is empty and Children[0] is the inner array access, Children[1] is the outer index
@@ -14330,6 +15587,12 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 		return
 	}
 	objExpr := gen.nameExpr(arrayName)
+
+	// Non-owning view read: v[i] indexes the root array at start+i.
+	if vt, ok := gen.viewVarType(arrayName); ok {
+		gen.generateViewRead(node, objExpr, arrayName, vt)
+		return
+	}
 
 	// C-pointer indexing (Tier-3 Feature 3): `pp[i]` where pp is char** or
 	// T* emits direct C `pp[i]`, not AhoyArray `->data`. This unblocks
@@ -14545,6 +15808,91 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 
 // generateChainedArrayAccess handles 2D array access: grid[r][c]
 // Children[0] = inner array access (grid[r]), Children[1] = outer index (c)
+// generateSoaColumnRead emits a bounds-checked read from a flat SoA column.
+func (gen *CodeGenerator) generateSoaColumnRead(node, inner, idx *ahoy.ASTNode, col soaColInfo) {
+	gen.useSoa = true
+	gen.output.WriteString("({ ")
+	gen.output.WriteString(col.ctype)
+	gen.output.WriteString("* __c = ")
+	gen.generateNode(inner)
+	gen.output.WriteString("; int __idx = ")
+	gen.generateNode(idx)
+	if gen.enableBoundsChecking && !gen.skipBoundsCheck && !gen.rangeProvesSoa(inner, idx) {
+		gen.output.WriteString("; if (__c == NULL || __idx < 0 || __idx >= __c->length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: SoA column bounds violation\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  File: ")
+		gen.output.WriteString(gen.sourceFilename)
+		gen.output.WriteString("\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  Line: ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString("\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+	}
+	gen.output.WriteString("; ")
+	switch col.ctype {
+	case "AhoyColI32":
+		if col.elem == "bool" {
+			gen.output.WriteString("((bool)(__c->data[__idx] != 0))")
+		} else if col.elem == "char" {
+			gen.output.WriteString("((char)__c->data[__idx])")
+		} else {
+			gen.output.WriteString("((int)__c->data[__idx])")
+		}
+	default:
+		// Strings (char*) and struct values both read straight from data[].
+		gen.output.WriteString("__c->data[__idx]")
+	}
+	gen.output.WriteString("; })")
+}
+
+// generateSoaColumnWrite emits a bounds-checked store into a flat SoA column.
+func (gen *CodeGenerator) generateSoaColumnWrite(node, inner, idx, value *ahoy.ASTNode, col soaColInfo) {
+	gen.useSoa = true
+	gen.output.WriteString("({ ")
+	gen.output.WriteString(col.ctype)
+	gen.output.WriteString("* __c = ")
+	gen.generateNode(inner)
+	gen.output.WriteString("; int __idx = ")
+	gen.generateNode(idx)
+	if gen.enableBoundsChecking && !gen.skipBoundsCheck && !gen.rangeProvesSoa(inner, idx) {
+		gen.output.WriteString("; if (__c == NULL || __idx < 0 || __idx >= __c->length) { ")
+		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: SoA column bounds violation\\n\"); ")
+		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
+		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+	}
+	gen.output.WriteString("; ")
+	switch col.ctype {
+	case "AhoyColI32":
+		gen.output.WriteString("__c->data[__idx] = (int32_t)(")
+		if col.elem == "char" {
+			gen.generateCharSlot(value)
+		} else {
+			gen.generateNode(value)
+		}
+		gen.output.WriteString(")")
+	case "AhoyColF32":
+		gen.output.WriteString("__c->data[__idx] = (float)(")
+		gen.generateNode(value)
+		gen.output.WriteString(")")
+	case "AhoyColF64":
+		gen.output.WriteString("__c->data[__idx] = (double)(")
+		gen.generateNode(value)
+		gen.output.WriteString(")")
+	case "AhoyColStr":
+		// Duplicate before releasing the old piece: `name[i] = name[i]`
+		// must not read the string it just freed.
+		gen.output.WriteString("{ char* __ahoy_nv = strdup(")
+		gen.generateNode(value)
+		gen.output.WriteString("); if (__c->data[__idx]) free(__c->data[__idx]); __c->data[__idx] = __ahoy_nv; }")
+	default:
+		gen.output.WriteString("__c->data[__idx] = (")
+		gen.generateNode(value)
+		gen.output.WriteString(")")
+	}
+	gen.output.WriteString("; });\n")
+}
+
 func (gen *CodeGenerator) generateChainedArrayAccess(node *ahoy.ASTNode) {
 	innerAccess := node.Children[0]
 	outerIndex := node.Children[1]
@@ -14555,6 +15903,21 @@ func (gen *CodeGenerator) generateChainedArrayAccess(node *ahoy.ASTNode) {
 	// same as 2D chained access).
 	if innerAccess.Type == ahoy.NODE_MEMBER_ACCESS {
 		arrayType := gen.inferType(innerAccess)
+		// View field: h.v[i] reads the root array through the field's
+		// window. The member expression is evaluated once into the view.
+		if strings.HasPrefix(arrayType, "view[") {
+			synthetic := &ahoy.ASTNode{
+				Type:     ahoy.NODE_ARRAY_ACCESS,
+				Children: []*ahoy.ASTNode{outerIndex},
+				Line:     node.Line,
+			}
+			gen.generateViewRead(synthetic, gen.bufferedNode(innerAccess), "field", arrayType)
+			return
+		}
+		if col, ok := gen.soaColumn(arrayType); ok {
+			gen.generateSoaColumnRead(node, innerAccess, outerIndex, col)
+			return
+		}
 		// Raw C-pointer field (char** paths, DIR*, struct dirent*): direct
 		// `field[i]`, not AhoyArray `->data`. This is the FileList.paths
 		// gap: "indexing a member of a C struct is not supported".
@@ -14653,6 +16016,13 @@ func (gen *CodeGenerator) generateChainedArrayAssignment(node *ahoy.ASTNode) {
 	// Buffer field store (h.b[i] = v): bounds-checked lane store
 	// (unless -fast), same shape as generateBufferWrite.
 	if innerAccess.Type == ahoy.NODE_MEMBER_ACCESS {
+		if t := gen.inferType(innerAccess); strings.HasPrefix(t, "view[") {
+			gen.generateViewWriteExpr(gen.bufferedNode(innerAccess), "field", t, outerIndex, valueNode)
+			return
+		} else if col, ok := gen.soaColumn(t); ok {
+			gen.generateSoaColumnWrite(node, innerAccess, outerIndex, valueNode, col)
+			return
+		}
 		if t := gen.inferType(innerAccess); t == "buffer[f32]" || strings.HasPrefix(t, "buffer[") {
 			elemS := bufferElemOf(t)
 			if gen.enableBoundsChecking {
@@ -15075,6 +16445,22 @@ func (gen *CodeGenerator) mapType(langType string) string {
 	if strings.HasPrefix(langType, "array[") {
 		return "AhoyArray*"
 	}
+	if strings.HasPrefix(langType, "view[") {
+		return "AhoyView"
+	}
+	if elem, ok := soaColElem(langType); ok {
+		switch elem {
+		case "f64", "float":
+			return "AhoyColF64*"
+		case "f32":
+			return "AhoyColF32*"
+		case "int", "i32", "u32", "bool", "char":
+			return "AhoyColI32*"
+		case "string":
+			return "AhoyColStr*"
+		}
+		return "AhoyCol_" + cIdent(elem) + "*"
+	}
 	if strings.HasPrefix(langType, "buffer[") {
 		if langType == "buffer[int]" {
 			return "AhoyBufferI32*"
@@ -15441,6 +16827,60 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			}
 			return "intptr_t"
 		}
+		// Contract.from(v) returns the contract table type.
+		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER &&
+			gen.contracts[node.Children[0].Value] != nil && node.Value == "from" {
+			return node.Children[0].Value
+		}
+		// struct:soa collection API: Type.new() returns Type, and the
+		// column methods have fixed scalar types.
+		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER &&
+			gen.soaStructs[node.Children[0].Value] && node.Value == "new" {
+			return node.Children[0].Value
+		}
+		if len(node.Children) > 0 {
+			recvType := gen.inferType(node.Children[0])
+			if gen.soaStructs[recvType] {
+				switch node.Value {
+				case "length", "len":
+					return "int"
+				case "push", "clear", "destroy":
+					return "void"
+				}
+			}
+			if col, ok := gen.soaColumn(recvType); ok {
+				switch node.Value {
+				case "length", "len":
+					return "int"
+				case "push", "clear":
+					return "void"
+				case "view":
+					return "view[" + col.elem + "]"
+				}
+			}
+			// Non-owning views: xs.view(lo, hi) keeps the element type;
+			// .length()/.len() on a view answers int.
+		}
+		if len(node.Children) > 0 {
+			recvType := gen.inferType(node.Children[0])
+			if node.Value == "view" {
+				if strings.HasPrefix(recvType, "view[") {
+					return recvType
+				}
+				if strings.HasPrefix(recvType, "array[") && strings.HasSuffix(recvType, "]") {
+					return "view[" + strings.TrimSuffix(strings.TrimPrefix(recvType, "array["), "]") + "]"
+				}
+				if recvType == "array" {
+					return "view[int]"
+				}
+			}
+			if node.Value == "length" || node.Value == "len" {
+				if strings.HasPrefix(recvType, "view[") {
+					return "int"
+				}
+			}
+		}
+
 		// A callback-table field (r.draw_sprite|...|) returns the field's own
 		// return type.
 		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
@@ -15700,6 +17140,9 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 				elemType := strings.TrimSuffix(strings.TrimPrefix(arrayType, "array["), "]")
 				return elemType
 			}
+			if col, ok := gen.soaColumn(arrayType); ok {
+				return col.elem
+			}
 			// Flat buffer reads widen to their lane: float, or int.
 			if strings.HasPrefix(arrayType, "buffer[") {
 				if bufferElemOf(arrayType) == "int" {
@@ -15746,6 +17189,11 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		if strings.HasPrefix(arrayType, "array[") {
 			elemType := strings.TrimSuffix(strings.TrimPrefix(arrayType, "array["), "]")
 			return elemType
+		}
+
+		// A view element has the view's element type.
+		if strings.HasPrefix(arrayType, "view[") && strings.HasSuffix(arrayType, "]") {
+			return strings.TrimSuffix(strings.TrimPrefix(arrayType, "view["), "]")
 		}
 
 		// Flat buffer reads widen to their lane: float, or int.
@@ -18657,6 +20105,77 @@ void ahoy_setup_signal_handlers(void) {
 // Generate array helper functions
 func (gen *CodeGenerator) writeArrayHelperFunctions() {
 	// Note: AhoyArray structure is now defined in the header section
+
+	if gen.useSoa {
+		gen.funcForwardDecls.WriteString("AhoyArray* ahoy_soa_empty(AhoyValueType t);\n")
+		gen.funcDecls.WriteString("AhoyArray* ahoy_soa_empty(AhoyValueType t) {\n")
+		gen.funcDecls.WriteString("    AhoyArray* a = malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    a->length = 0; a->capacity = 0; a->data = NULL; a->types = NULL;\n")
+		gen.funcDecls.WriteString("    a->is_typed = 1; a->element_type = t;\n")
+		gen.funcDecls.WriteString("    return a;\n")
+		gen.funcDecls.WriteString("}\n\n")
+
+		// Flat growable columns for struct:soa. Each owns its data; push
+		// doubles the capacity. Numeric and struct columns hold values;
+		// string columns own duplicated char* pieces.
+		for _, c := range []struct{ name, ctype, dataType string }{
+			{"f64", "AhoyColF64", "double"},
+			{"f32", "AhoyColF32", "float"},
+			{"i32", "AhoyColI32", "int32_t"},
+		} {
+			gen.funcForwardDecls.WriteString(c.ctype + "* ahoy_col_" + c.name + "_new(void);\n")
+			gen.funcForwardDecls.WriteString("void ahoy_col_" + c.name + "_push(" + c.ctype + "* c, " + c.dataType + " v);\n")
+			gen.funcDecls.WriteString(c.ctype + "* ahoy_col_" + c.name + "_new(void) { return (" + c.ctype + "*)calloc(1, sizeof(" + c.ctype + ")); }\n")
+			gen.funcDecls.WriteString("void ahoy_col_" + c.name + "_push(" + c.ctype + "* c, " + c.dataType + " v) {\n")
+			gen.funcDecls.WriteString("    if (c == NULL) return;\n")
+			gen.funcDecls.WriteString("    if (c->length >= c->capacity) { int __nc = c->capacity ? c->capacity * 2 : 16; c->data = (" + c.dataType + "*)realloc(c->data, (size_t)__nc * sizeof(" + c.dataType + ")); c->capacity = __nc; }\n")
+			gen.funcDecls.WriteString("    c->data[c->length++] = (" + c.dataType + ")v;\n")
+			gen.funcDecls.WriteString("}\n\n")
+		}
+
+		// String columns own their pieces, so push duplicates and clear
+		// releases them before resetting length.
+		gen.funcForwardDecls.WriteString("AhoyColStr* ahoy_col_str_new(void);\n")
+		gen.funcForwardDecls.WriteString("void ahoy_col_str_push(AhoyColStr* c, const char* v);\n")
+		gen.funcForwardDecls.WriteString("void ahoy_col_str_clear(AhoyColStr* c);\n")
+		gen.funcForwardDecls.WriteString("void ahoy_col_str_destroy(AhoyColStr* c);\n")
+		gen.funcDecls.WriteString("AhoyColStr* ahoy_col_str_new(void) { return (AhoyColStr*)calloc(1, sizeof(AhoyColStr)); }\n")
+		gen.funcDecls.WriteString("void ahoy_col_str_push(AhoyColStr* c, const char* v) {\n")
+		gen.funcDecls.WriteString("    if (c == NULL) return;\n")
+		gen.funcDecls.WriteString("    if (c->length >= c->capacity) { int __nc = c->capacity ? c->capacity * 2 : 16; c->data = (char**)realloc(c->data, (size_t)__nc * sizeof(char*)); c->capacity = __nc; }\n")
+		gen.funcDecls.WriteString("    c->data[c->length++] = v ? strdup(v) : NULL;\n")
+		gen.funcDecls.WriteString("}\n")
+		gen.funcDecls.WriteString("void ahoy_col_str_clear(AhoyColStr* c) {\n")
+		gen.funcDecls.WriteString("    if (c == NULL) return;\n")
+		gen.funcDecls.WriteString("    for (int __i = 0; __i < c->length; __i++) { if (c->data[__i]) free(c->data[__i]); c->data[__i] = NULL; }\n")
+		gen.funcDecls.WriteString("    c->length = 0;\n")
+		gen.funcDecls.WriteString("}\n")
+		gen.funcDecls.WriteString("void ahoy_col_str_destroy(AhoyColStr* c) {\n")
+		gen.funcDecls.WriteString("    if (c == NULL) return;\n")
+		gen.funcDecls.WriteString("    ahoy_col_str_clear(c); free(c->data); free(c);\n")
+		gen.funcDecls.WriteString("}\n\n")
+
+		// Struct columns are generated per element type. Values live in
+		// the column directly; the column owns the data buffer only.
+		elems := make([]string, 0, len(gen.soaColTypes))
+		for elem := range gen.soaColTypes {
+			elems = append(elems, elem)
+		}
+		sort.Strings(elems)
+		for _, elem := range elems {
+			ct := gen.soaColTypes[elem]
+			ident := cIdent(elem)
+			ctype := "AhoyCol_" + ident
+			gen.funcForwardDecls.WriteString(ctype + "* ahoy_col_" + ident + "_new(void);\n")
+			gen.funcForwardDecls.WriteString("void ahoy_col_" + ident + "_push(" + ctype + "* c, " + ct + " v);\n")
+			gen.funcDecls.WriteString(ctype + "* ahoy_col_" + ident + "_new(void) { return (" + ctype + "*)calloc(1, sizeof(" + ctype + ")); }\n")
+			gen.funcDecls.WriteString("void ahoy_col_" + ident + "_push(" + ctype + "* c, " + ct + " v) {\n")
+			gen.funcDecls.WriteString("    if (c == NULL) return;\n")
+			gen.funcDecls.WriteString("    if (c->length >= c->capacity) { int __nc = c->capacity ? c->capacity * 2 : 16; c->data = (" + ct + "*)realloc(c->data, (size_t)__nc * sizeof(" + ct + ")); c->capacity = __nc; }\n")
+			gen.funcDecls.WriteString("    c->data[c->length++] = v;\n")
+			gen.funcDecls.WriteString("}\n\n")
+		}
+	}
 
 	if len(gen.arrayMethods) == 0 {
 		return

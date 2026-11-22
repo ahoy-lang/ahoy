@@ -93,6 +93,8 @@ const (
 	TOKEN_TYPE
 	TOKEN_ALIAS    // alias (type alias)
 	TOKEN_DISTINCT // distinct (newtype: same layout, checked strictly)
+	TOKEN_CONTRACT // contract (compile-time method-set declaration)
+	TOKEN_IMPL     // impl (contract implementation block)
 	TOKEN_DO
 	TOKEN_HALT            // halt (break from loop)
 	TOKEN_NEXT            // next (continue to next iteration)
@@ -185,6 +187,8 @@ var keywords = map[string]TokenType{
 	"type":     TOKEN_TYPE,
 	"alias":    TOKEN_ALIAS,
 	"distinct": TOKEN_DISTINCT,
+	"contract": TOKEN_CONTRACT,
+	"impl":     TOKEN_IMPL,
 	"do":       TOKEN_DO,
 	"halt":     TOKEN_HALT,
 	"next":     TOKEN_NEXT,

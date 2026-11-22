@@ -26,6 +26,11 @@ import (
 // races that pass through FFI) are reported with stack traces.
 var raceDetector bool
 
+// profileProgram is set by -profile. The flag forces a gcc/clang -pg build
+// and a flat gprof report after the run; normal builds never link the
+// profiler, so they pay nothing.
+var profileProgram bool
+
 // concurrentProgram is set after codegen when the program contains spawns.
 // Even debug builds then prefer gcc/clang/MSVC over TCC: TCC has no TLS, so
 // per-worker arena pointers would alias the main thread's and corrupt memory.
@@ -43,6 +48,13 @@ func hasConcurrentCall(content string) bool {
 			if strings.HasPrefix(t, name) {
 				return true
 			}
+			// A call can sit inside a statement expression:
+			// `__result = ahoy_parloop_retry(...)`. The declarations and
+			// definitions still start with a return type, so this is a
+			// call-site signal, not a mention.
+			if strings.Contains(t, "= "+name) || strings.Contains(t, "return "+name) {
+				return true
+			}
 		}
 	}
 	return false
@@ -51,6 +63,21 @@ func hasConcurrentCall(content string) bool {
 // findCompiler finds the appropriate C compiler based on mode and OS
 // Returns: compiler path, args, isOptimized, error
 func findCompiler(releaseMode bool, debugMode bool, executablePath string) (string, []string, bool, error) {
+	if profileProgram {
+		// gprof needs gcc/clang -pg; TCC has no profiling hooks. The flag is
+		// opt-in, so ordinary tcc debug builds are untouched.
+		args := []string{"-pg", "-O0", "-g", "-fno-inline", "-fno-omit-frame-pointer",
+			"-Wno-parentheses-equality", "-Wno-unused-function",
+			"-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers",
+			"-Wno-unused-but-set-variable"}
+		if gccPath, err := exec.LookPath("gcc"); err == nil {
+			return gccPath, args, true, nil
+		}
+		if clangPath, err := exec.LookPath("clang"); err == nil {
+			return clangPath, args, true, nil
+		}
+		return "", nil, false, fmt.Errorf("-profile requires gcc or clang with -pg/gprof support; install one or drop -profile")
+	}
 	if raceDetector {
 		raceArgs := []string{"-fsanitize=thread", "-g", "-O1",
 			"-Wno-parentheses-equality", "-Wno-unused-function",
@@ -1225,6 +1252,67 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 // needs a reduced ASLR entropy mapping to start (otherwise it aborts with
 // "unexpected memory mapping"); setarch -R provides that without asking the
 // user to remember a wrapper.
+// printCPUProfile runs gprof on the gmon.out a -pg program just wrote and
+// prints a Go-pprof-style top list. The full flat profile is saved beside the
+// executable. Normal builds never call this.
+func printCPUProfile(executable, outputDir, baseName string, top int) {
+	gprofPath, err := exec.LookPath("gprof")
+	if err != nil {
+		fmt.Println("\nCPU profile: gprof not found; install binutils or drop -profile")
+		return
+	}
+	if _, err := os.Stat("gmon.out"); err != nil {
+		fmt.Println("\nCPU profile: no gmon.out written (did the program run long enough?)")
+		return
+	}
+	cmd := exec.Command(gprofPath, "-b", "-p", executable, "gmon.out")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		fmt.Printf("\nCPU profile: gprof failed: %v\n%s\n", err, string(out))
+		return
+	}
+	report := string(out)
+	reportPath := filepath.Join(outputDir, baseName+".gprof.txt")
+	if err := os.WriteFile(reportPath, []byte(report), 0o644); err != nil {
+		fmt.Printf("\nCPU profile: could not write %s: %v\n", reportPath, err)
+	}
+	lines := strings.Split(report, "\n")
+	dataStart := -1
+	for i, line := range lines {
+		if strings.Contains(line, "time") && strings.Contains(line, "seconds") && strings.Contains(line, "name") {
+			dataStart = i + 1
+			break
+		}
+	}
+	fmt.Printf("\nCPU profile (gprof flat; %s%s):\n", reportPath, func() string {
+		if top > 0 {
+			return fmt.Sprintf(", top %d", top)
+		}
+		return ""
+	}())
+	if dataStart < 0 {
+		fmt.Print(report)
+		return
+	}
+	shown := 0
+	for _, line := range lines[dataStart:] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		// gprof inserts a blank line before the explanatory footer.
+		if strings.HasPrefix(strings.TrimSpace(line), "Copyright") ||
+			strings.HasPrefix(strings.TrimSpace(line), "Flat profile") {
+			break
+		}
+		fmt.Println(line)
+		shown++
+		if top > 0 && shown >= top {
+			break
+		}
+	}
+	fmt.Printf("\n(full report: %s)\n", reportPath)
+}
+
 func raceAwareRunCommand(executable string) *exec.Cmd {
 	if raceDetector && runtime.GOOS == "linux" {
 		if _, err := exec.LookPath("setarch"); err == nil {
@@ -1357,6 +1445,8 @@ func main() {
 	incFlag := flag.Bool("cache", false, "Enable incremental builds (cache parsed files)")
 	maxmemFlag := flag.Int("maxmem", defaultMaxCompilerHeapMB, "Abort the build if the compiler heap exceeds this many MB (0 disables)")
 	profCompFlag := flag.Bool("profile_compiler", false, "Enable CPU profiling of compiler (creates pprof file)")
+	profileFlag := flag.Bool("profile", false, "Profile the compiled program with gprof (implies -r; forces gcc/clang -pg)")
+	profileTopFlag := flag.Int("profile-top", 25, "Number of functions in the -profile report (0 = full flat profile)")
 	genStdlibFlag := flag.Bool("gen_stdlib_docs", false, "Generate stdlib documentation as .ahoy file")
 	hotReloadFlag := flag.Bool("hotreload", false, "Enable hot code reloading (keeps window open, reloads on file changes) - development only")
 	coldReloadFlag := flag.Bool("coldreload", false, "Enable cold reload (auto-recompile and restart on file changes) - development only")
@@ -1393,8 +1483,26 @@ func main() {
 	ahoy.StrictLint = *strictFlag
 	noBoundsChecks = *fastFlag
 	raceDetector = *raceFlag
+	profileProgram = *profileFlag
 	ArenaDebug = *debugFlag
 	quietWarnings = *quietFlag
+
+	if profileProgram {
+		// A profile is only useful after a run.
+		*runFlag = true
+		if *emitCFlag {
+			fmt.Println("Error: -profile cannot be combined with -emit-c")
+			os.Exit(1)
+		}
+		if *raceFlag || *debugFlag || *hotReloadFlag || *coldReloadFlag {
+			fmt.Println("Error: -profile cannot be combined with -race, -show_leaks, -hotreload or -coldreload")
+			os.Exit(1)
+		}
+		if *incFlag || *seaFlag || *targetFlag != "" {
+			fmt.Println("Error: -profile cannot be combined with -cache, -sea or -target")
+			os.Exit(1)
+		}
+	}
 
 	// `when RELEASE then` lets engine and game code gate release-only work
 	// (e.g. auto-VAT's bake) without needing its own flag. Dev builds simply
@@ -2378,6 +2486,9 @@ func main() {
 		fmt.Println("==================")
 
 		// Run the executable
+		if profileProgram {
+			_ = os.Remove("gmon.out")
+		}
 		runCmd := raceAwareRunCommand(executable)
 		runCmd.Stdout = os.Stdout
 		runCmd.Stderr = os.Stderr
@@ -2386,6 +2497,9 @@ func main() {
 		if err != nil {
 			fmt.Printf("Program exited with error: %v\n", err)
 			os.Exit(1)
+		}
+		if profileProgram {
+			printCPUProfile(executable, outputDir, baseName, *profileTopFlag)
 		}
 	}
 
@@ -2920,6 +3034,8 @@ func showHelp() {
 	fmt.Println("  -f <file>     Input .ahoy source file (required)")
 	fmt.Println("  -r            Run the compiled C program")
 	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3) for release build")
+	fmt.Println("  -profile      Profile the program with gprof (implies -r; gcc/clang -pg)")
+	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
 	fmt.Println("  -race         Build with ThreadSanitizer (gcc/clang) to report data races")
 	fmt.Println("  -fast         Disable runtime array bounds checks (expert opt-in)")
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")

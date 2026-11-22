@@ -46,6 +46,66 @@ $
 `)
 }
 
+func TestFormatterContractImplSoaViews(t *testing.T) {
+	expectFormat(t, "contract/impl/soa/view", `program p
+struct: soa P:
+x: int
+y: float
+$
+contract C:
+f |x: int| int
+$
+struct S:
+x: int
+$
+impl C for S:
+@ f |x: int| int:
+return self.x + x
+$
+$
+@ main ||:
+xs: array[int] = [1, 2, 3]
+v: view[int] = xs.view(0, 2)
+p: P = P.new()
+p.push(1, 2.0)
+$
+`, `program p
+struct:soa P:
+  x: int
+  y: float
+$
+contract C:
+  f |x: int| int
+$
+struct S:
+  x: int
+$
+impl C for S:
+  @ f |x: int| int: return self.x + x $
+$
+@ main ||:
+  xs: array[int] = [1, 2, 3]
+  v: view[int] = xs.view(0, 2)
+  p: P = P.new()
+  p.push(1, 2.0)
+$
+`)
+}
+
+func TestFormatterGroupedParameters(t *testing.T) {
+	expectFormat(t, "grouped parameters", `@ draw |(p0,p1,p2:float),p3:int| void:
+print(p0)
+$
+@ sum |(a, b, c: int)| int:
+return a + b + c
+$
+`, `@ draw |(p0, p1, p2: float), p3: int| void:
+  print(p0)
+$
+@ sum |(a, b, c: int)| int: return a + b + c $
+`)
+}
+
 func TestFormatterKeepsDollarAtOpeningLevel(t *testing.T) {
 	// The short if joins onto one line; the loop cannot, so its `$` stays at the
 	// level of the line that opened it.

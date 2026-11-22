@@ -112,6 +112,10 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 	if ast == nil {
 		return
 	}
+	// Contracts may be declared after their impls, and an impl's target
+	// struct may live in a sibling program file (seeded into p.structs
+	// before this call). Validate now that both tables are complete.
+	p.checkContractImpls()
 	c := &checker{
 		p:               p,
 		scopes:          []map[string]bool{{}},
@@ -793,6 +797,15 @@ func (c *checker) checkTopLevel(node *ASTNode) {
 		// Desugared enum + struct + constructors: check each generated decl.
 		for _, child := range node.Children {
 			c.checkTopLevel(child)
+		}
+	case NODE_CONTRACT_DECLARATION:
+		// The contract's table struct is registered by the parser; the
+		// signatures are metadata.
+	case NODE_IMPL_DECLARATION:
+		for _, child := range node.Children {
+			if child.Type == NODE_FUNCTION {
+				c.checkFunction(child)
+			}
 		}
 	case NODE_STRUCT_DECLARATION, NODE_ENUM_DECLARATION, NODE_ALIAS_DECLARATION,
 		NODE_PROGRAM_DECLARATION, NODE_IMPORT_STATEMENT:
@@ -2794,6 +2807,66 @@ func (c *checker) checkMethodDeclaration(node *ASTNode) {
 // argument (false for associated calls, which pass none). The receiver type
 // prefers the parse-time record on the call node (scopes are accurate during
 // parsing, reset afterwards), falling back to inference.
+// checkContractSatisfaction enforces a contract at the Contract.from(value)
+// use site. There is no impl block: a type satisfies a contract when its
+// receiver methods match the contract's names, parameters and return type.
+func (c *checker) checkContractSatisfaction(call *ASTNode, contractName string, value *ASTNode) {
+	cd := c.p.contractDefinition(contractName)
+	if cd == nil {
+		return
+	}
+	target := NormalizeReceiverType(c.inferNodeType(value))
+	if target == "" || target == "unknown" {
+		target = NormalizeReceiverType(c.p.inferType(value))
+	}
+	target = strings.TrimPrefix(target, "struct:")
+	target = strings.TrimSuffix(target, "*")
+	switch target {
+	case "", "unknown", "any", "generic", "infer", "void", "null":
+		return
+	}
+	methods := c.methods[target]
+	for _, want := range cd.Methods {
+		var e *MethodEntry
+		if methods != nil {
+			e = methods[want.Name]
+		}
+		if e == nil || e.Sig == nil || e.Info == nil || e.Info.Associated {
+			c.errorAt(call, "Type '%s' does not satisfy contract '%s': missing receiver method '%s' (declare it as @ (self %s) %s ...)", target, contractName, want.Name, target, want.Name)
+			return
+		}
+		params := e.Sig.Parameters
+		if len(params) == 0 {
+			c.errorAt(call, "Type '%s' method '%s' is missing its receiver; contract '%s' requires one", target, want.Name, contractName)
+			return
+		}
+		got := params[1:]
+		if len(got) != len(want.Params) {
+			c.errorAt(call, "Type '%s' method '%s' takes %d parameter(s); contract '%s' requires %d", target, want.Name, len(got), contractName, len(want.Params))
+			return
+		}
+		for i, wp := range want.Params {
+			gt := got[i].Type
+			if contractTypeKey(gt) != contractTypeKey(wp.Type) && contractTypeKey(gt) != "any" && contractTypeKey(wp.Type) != "any" {
+				c.errorAt(call, "Type '%s' method '%s' parameter '%s' is %s; contract '%s' requires %s", target, want.Name, wp.Name, gt, contractName, wp.Type)
+				return
+			}
+		}
+		gotRet := "void"
+		if len(e.Sig.ReturnTypes) > 1 {
+			c.errorAt(call, "Type '%s' method '%s' returns multiple values; contract '%s' needs one result", target, want.Name, contractName)
+			return
+		}
+		if len(e.Sig.ReturnTypes) == 1 {
+			gotRet = e.Sig.ReturnTypes[0]
+		}
+		if contractTypeKey(gotRet) != contractTypeKey(want.ReturnType) {
+			c.errorAt(call, "Type '%s' method '%s' returns %s; contract '%s' requires %s", target, want.Name, gotRet, contractName, want.ReturnType)
+			return
+		}
+	}
+}
+
 func (c *checker) resolveMethodCall(call *ASTNode) (string, bool, bool) {
 	if call == nil || len(call.Children) < 1 {
 		return "", false, false
@@ -2885,6 +2958,87 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 		}
 	}
 
+	// Contract table constructor: Contract.from(&value). The argument type
+	// is checked loosely here; codegen selects the impl and rejects a
+	// missing one by name.
+	if object != nil && object.Type == NODE_IDENTIFIER && method == "from" &&
+		(c.p.contracts[object.Value] != nil ||
+			(c.p.structs[object.Value] != nil && c.p.structs[object.Value].IsContract)) {
+		if args := childAt(node, 1); args != nil {
+			for _, arg := range args.Children {
+				c.checkExpr(arg)
+			}
+			if len(args.Children) != 1 {
+				c.errorAt(node, "%s.from expects exactly one value", object.Value)
+			} else {
+				c.checkContractSatisfaction(node, object.Value, args.Children[0])
+			}
+		}
+		return
+	}
+
+	// struct:soa collection API: Type.new(), ps.push(row...), ps.length()
+	// and ps.clear(). The columns remain ordinary fields; these are checked
+	// here because no AST method declarations are generated for them.
+	if object != nil && object.Type == NODE_IDENTIFIER && c.p.soaStructs[object.Value] && method == "new" {
+		if args := childAt(node, 1); args != nil {
+			for _, arg := range args.Children {
+				c.checkExpr(arg)
+			}
+			if len(args.Children) != 0 {
+				c.errorAt(node, "struct:soa '%s'.new() takes no arguments", object.Value)
+			}
+		}
+		return
+	}
+	{
+		rt := node.RecvType
+		if rt == "" {
+			rt = NormalizeReceiverType(c.p.inferType(object))
+		}
+		if c.p.soaStructs[rt] {
+			switch method {
+			case "push", "length", "len", "clear":
+				c.checkExpr(object)
+				if args := childAt(node, 1); args != nil {
+					for _, arg := range args.Children {
+						c.checkExpr(arg)
+					}
+					if method == "push" {
+						if si := c.p.structs[rt]; si != nil && len(args.Children) != len(si.Fields) {
+							c.errorAt(node, "struct:soa '%s'.push expects %d value(s), got %d", rt, len(si.Fields), len(args.Children))
+						}
+					}
+				}
+				return
+			case "destroy":
+				c.checkExpr(object)
+				if args := childAt(node, 1); args != nil && len(args.Children) > 0 {
+					c.errorAt(node, "struct:soa '%s'.destroy() takes no arguments", rt)
+				}
+				return
+			}
+		}
+		if strings.HasPrefix(rt, "soa_col[") && strings.HasSuffix(rt, "]") {
+			switch method {
+			case "push", "length", "len", "clear", "view":
+				c.checkExpr(object)
+				if args := childAt(node, 1); args != nil {
+					for _, arg := range args.Children {
+						c.checkExpr(arg)
+					}
+					if method == "push" && len(args.Children) != 1 {
+						c.errorAt(node, "column push expects exactly one value")
+					}
+					if method == "view" && len(args.Children) > 2 {
+						c.errorAt(node, "view expects at most two bounds")
+					}
+				}
+				return
+			}
+		}
+	}
+
 	// A field that holds a function value is called through the field:
 	// `cur.ready(nodes, idx)` calls the Node's `ready` field. A struct that
 	// has methods must not shadow its own function-valued fields, or every
@@ -2900,9 +3054,30 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	}
 	if object.Type == NODE_IDENTIFIER && c.structFieldIsFunction(fieldRecvType, method) {
 		c.checkExpr(object)
-		if args := node.Children[1]; args != nil {
+		args := node.Children[1]
+		if args != nil {
 			for _, arg := range args.Children {
 				c.checkExpr(arg)
+			}
+		}
+		// Callback tables and generated contract tables have a fixed
+		// arity. Report a mismatch here instead of letting it become a C
+		// compile error (or, worse on a permissive compiler, a bad call).
+		if si := c.p.structs[fieldRecvType]; si != nil {
+			for _, f := range si.Fields {
+				if f.Name != method {
+					continue
+				}
+				if params, _, ok := ParseFunctionType(f.Type); ok {
+					got := 0
+					if args != nil {
+						got = len(args.Children)
+					}
+					if got != len(params) {
+						c.errorAt(node, "'%s.%s' expects %d argument(s), got %d", fieldRecvType, method, len(params), got)
+					}
+				}
+				break
 			}
 		}
 		return
