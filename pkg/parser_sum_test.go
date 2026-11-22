@@ -157,3 +157,31 @@ $
 		t.Fatalf("tag assignment warning missing: %v", errs)
 	}
 }
+
+func TestSumDuplicateFieldInVariantReported(t *testing.T) {
+	errs := sumLintErrors(`program p
+sum M:
+	A|x: int, x: int|
+$
+@ main ||:
+	print("x")
+$
+`)
+	if !hasSumError(errs, "declares field 'x' more than once") {
+		t.Fatalf("duplicate field in variant not reported: %v", errs)
+	}
+}
+
+func TestSumReservedKindFieldReported(t *testing.T) {
+	errs := sumLintErrors(`program p
+sum M:
+	A|kind: int|
+$
+@ main ||:
+	print("x")
+$
+`)
+	if !hasSumError(errs, "cannot use field name 'kind'") {
+		t.Fatalf("reserved kind field not reported: %v", errs)
+	}
+}

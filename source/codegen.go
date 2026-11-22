@@ -180,6 +180,7 @@ type CodeGenerator struct {
 	declaredConstants             map[string]bool                         // constant name -> declared (for duplicate check)
 	enums                         map[string]map[string]bool              // enum name -> {member names}
 	enumMemberOrder               map[string][]string                     // enum name -> members in declaration order
+	enumMemberValues              map[string]int64                        // "Enum.member" -> numeric value
 	enumOriginalNames             map[string]bool                         // tracks original (lowercase) enum names vs aliases
 	enumMemberTypes               map[string]string                       // "enumName.memberName" -> type
 	enumTypes                     map[string]string                       // enum name -> enum type (int, string, etc.)
@@ -402,6 +403,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		declaredConstants:     make(map[string]bool),
 		enums:                 make(map[string]map[string]bool),
 		enumMemberOrder:       make(map[string][]string),
+		enumMemberValues:      make(map[string]int64),
 		enumOriginalNames:     make(map[string]bool),
 		enumMemberTypes:       make(map[string]string),
 		enumTypes:             make(map[string]string),
@@ -1168,7 +1170,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("    __ahoy_scene_arena = ahoy_arena_new(1 << 20);\n")
 		result.WriteString("    __ahoy_scene_arena_next = ahoy_arena_new(1 << 20);\n")
 		if gen.arenaMarksEnabled {
-			result.WriteString("    AhoyArenaMark __ahoy_marks[64];\n")
+			result.WriteString("    AhoyArenaMark __ahoy_marks[256];\n")
 			result.WriteString("    __ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
 		}
 		if gen.topLevelSpawn {
@@ -2606,12 +2608,26 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 		gen.enumOriginalNames[enumName] = true // Mark this as the original name
 		// Note: Don't create capitalized duplicate here anymore to avoid ambiguity in resolution
 
+		nextVal := int64(0)
 		for _, member := range node.Children {
 			memberName := member.Value
 			gen.enums[enumName][memberName] = true
 			gen.enumMemberOrder[enumName] = append(gen.enumMemberOrder[enumName], memberName)
 			gen.enumMemberTypes[enumName+"."+memberName] = enumName
 			gen.enumMemberTypes[capitalizeFirst(enumName)+"."+memberName] = enumName
+			// Record the numeric value so constant aliases such as
+			// `S2D_RECT:: int = Shape2D.shape2d_rect` can fold to a
+			// literal during the scan pass (they are used in if/switch
+			// conditions before the constants themselves are generated).
+			val := nextVal
+			if len(member.Children) > 0 && member.Children[0].Type == ahoy.NODE_NUMBER {
+				if parsed, err := strconv.ParseInt(member.Children[0].Value, 10, 64); err == nil {
+					val = parsed
+				}
+			}
+			gen.enumMemberValues[enumName+"."+memberName] = val
+			gen.enumMemberValues[capitalizeFirst(enumName)+"."+memberName] = val
+			nextVal = val + 1
 		}
 	}
 
@@ -3537,7 +3553,7 @@ func (gen *CodeGenerator) funcImplTarget() *strings.Builder {
 			// A source file's generated body is several times its source
 			// size; a small initial reservation avoids the first handful of
 			// grow-and-copy steps for every TU.
-			b.Grow(256 * 1024)
+			b.Grow(outputBuilderInitialSize)
 			gen.fileFuncDecls[gen.currentFile] = b
 		}
 		return b
@@ -3871,7 +3887,7 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	// Watermark mark stack (phase 2). Emitted before body, after arena creation.
 	if gen.arenaMarksEnabled {
 		gen.writeIndent()
-		gen.output.WriteString("AhoyArenaMark __ahoy_marks[64];\n")
+		gen.output.WriteString("AhoyArenaMark __ahoy_marks[256];\n")
 		gen.writeIndent()
 		gen.output.WriteString("__ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
 	}
@@ -12325,6 +12341,18 @@ func (gen *CodeGenerator) evaluateConstantExpression(node *ahoy.ASTNode) (interf
 		}
 		return nil, false
 
+	case ahoy.NODE_MEMBER_ACCESS, ahoy.NODE_STATIC_MEMBER_ACCESS, ahoy.NODE_METHOD_CALL:
+		// Enum member access: Shape2D.shape2d_rect (and the .#static form).
+		// Folding these at scan time lets `int` aliases of an enum member
+		// (S2D_RECT:: int = Shape2D.shape2d_rect) register their getter
+		// before any function body that uses them is generated.
+		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
+			if val, exists := gen.enumMemberValues[node.Children[0].Value+"."+node.Value]; exists {
+				return val, true
+			}
+		}
+		return nil, false
+
 	case ahoy.NODE_BINARY_OP:
 		// Evaluate binary operations
 		if len(node.Children) < 2 {
@@ -12631,11 +12659,11 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		}
 	}
 
-	// Namespaced stdlib calls: math.tan(x), file.exists(p), rand.range(a,b).
+	// Namespaced stdlib calls: math.tan(x), std.sb_add(...), std.read_json(...).
 	// Reuse the ordinary call emitter with the canonical stdlib name so all
 	// usage tracking, header emission and argument handling stay in one place.
-	if object.Type == ahoy.NODE_IDENTIFIER {
-		if canonical, ok := ahoy.StdlibNamespaceFunction(object.Value, methodName); ok {
+	if nsPath := ahoy.StdlibNamespaceFromNode(object); nsPath != "" {
+		if canonical, ok := ahoy.StdlibNamespaceFunction(nsPath, methodName); ok {
 			var callArgs []*ahoy.ASTNode
 			if args != nil {
 				callArgs = args.Children
@@ -14816,6 +14844,25 @@ func (gen *CodeGenerator) generateDictAccess(node *ahoy.ASTNode) {
 	}
 
 	valueType := gen.dictValueType(dictName)
+	if valueType != "" && gen.getAhoyTypeEnum(valueType) == "AHOY_TYPE_STRUCT" {
+		// Struct values are boxed on put: fetch the pointer and dereference
+		// the copy. Casting the intptr_t straight to a struct is invalid C.
+		gen.output.WriteString("(*(")
+		gen.output.WriteString(gen.mapType(valueType))
+		gen.output.WriteString("*)hashMapGetTyped(")
+		if dictType == "generic" || dictType == "any" {
+			gen.output.WriteString("(HashMap*)")
+			gen.output.WriteString(dictExpr)
+			gen.output.WriteString(", ")
+		} else {
+			gen.output.WriteString(dictExpr)
+			gen.output.WriteString(", ")
+		}
+		gen.generateNode(node.Children[0])
+		gen.output.WriteString("))")
+		return
+	}
+
 	if valueType != "" && valueType != "float" && valueType != "double" {
 		// A typed entry: fetch the stored value and cast it to the declared
 		// type. `hashMapGetTyped` returns the value as it was stored.
@@ -14890,6 +14937,23 @@ func (gen *CodeGenerator) generateDictPutTyped(dictExpr string, keyNode, valueNo
 		gen.output.WriteString("; ")
 		gen.output.WriteString(floatVar)
 		gen.output.WriteString("; })")
+	} else if ahoyTypeEnum == "AHOY_TYPE_STRUCT" {
+		cType := gen.mapType(valueType)
+		structVar := fmt.Sprintf("__struct_ptr_%d", gen.varCounter)
+		gen.varCounter++
+		gen.output.WriteString("(void*)({ ")
+		gen.output.WriteString(cType)
+		gen.output.WriteString("* ")
+		gen.output.WriteString(structVar)
+		gen.output.WriteString(" = malloc(sizeof(")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(")); *")
+		gen.output.WriteString(structVar)
+		gen.output.WriteString(" = ")
+		gen.generateNode(valueNode)
+		gen.output.WriteString("; ")
+		gen.output.WriteString(structVar)
+		gen.output.WriteString("; })")
 	} else if copyString {
 		gen.output.WriteString("(void*)(intptr_t)")
 		gen.emitStringCopy(valueNode)
@@ -14918,19 +14982,11 @@ func (gen *CodeGenerator) generateDictLiteral(node *ahoy.ASTNode) {
 		key := node.Children[i]
 		value := node.Children[i+1]
 
-		// Determine value type
+		// Determine value type. Structs (including every sum payload) are
+		// stored as a heap copy, like array elements: a C struct cannot be
+		// squeezed through intptr_t.
 		valueType := gen.inferType(value)
-		ahoyTypeEnum := "AHOY_TYPE_STRING"
-		switch valueType {
-		case "int":
-			ahoyTypeEnum = "AHOY_TYPE_INT"
-		case "float":
-			ahoyTypeEnum = "AHOY_TYPE_FLOAT"
-		case "char":
-			ahoyTypeEnum = "AHOY_TYPE_CHAR"
-		default:
-			ahoyTypeEnum = "AHOY_TYPE_STRING"
-		}
+		ahoyTypeEnum := gen.getAhoyTypeEnum(valueType)
 
 		gen.output.WriteString("hashMapPutOwned(")
 		gen.output.WriteString(dictName)
@@ -14957,6 +15013,29 @@ func (gen *CodeGenerator) generateDictLiteral(node *ahoy.ASTNode) {
 			gen.generateNode(value)
 			gen.output.WriteString("; ")
 			gen.output.WriteString(floatVar)
+			gen.output.WriteString("; }), ")
+			gen.output.WriteString(ahoyTypeEnum)
+			gen.output.WriteString("); ")
+		} else if ahoyTypeEnum == "AHOY_TYPE_STRUCT" {
+			// The map owns the boxed copy; freeHashMap keeps the entry
+			// pointer-free like array elements, so string payloads stay
+			// borrowed from the value that was stored.
+			gen.markEscapingVariables(value)
+			cType := gen.mapType(valueType)
+			structVar := fmt.Sprintf("__struct_ptr_%d", gen.varCounter)
+			gen.varCounter++
+			gen.output.WriteString(", (void*)({ ")
+			gen.output.WriteString(cType)
+			gen.output.WriteString("* ")
+			gen.output.WriteString(structVar)
+			gen.output.WriteString(" = malloc(sizeof(")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(")); *")
+			gen.output.WriteString(structVar)
+			gen.output.WriteString(" = ")
+			gen.generateNode(value)
+			gen.output.WriteString("; ")
+			gen.output.WriteString(structVar)
 			gen.output.WriteString("; }), ")
 			gen.output.WriteString(ahoyTypeEnum)
 			gen.output.WriteString("); ")
@@ -15312,10 +15391,16 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		return "int"
 	case ahoy.NODE_METHOD_CALL:
 		// A namespaced stdlib call has the return type of its canonical func.
-		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
-			if canonical, ok := ahoy.StdlibNamespaceFunction(node.Children[0].Value, node.Value); ok {
-				if rt := stdlibReturnType(canonical); rt != "" {
-					return rt
+		// math.* keeps its namespace; ungrouped built-ins use std.*.
+		if len(node.Children) > 0 {
+			if nsPath := ahoy.StdlibNamespaceFromNode(node.Children[0]); nsPath != "" {
+				if canonical, ok := ahoy.StdlibNamespaceFunction(nsPath, node.Value); ok {
+					if canonical == "jobs" {
+						return "pool"
+					}
+					if rt := stdlibReturnType(canonical); rt != "" {
+						return rt
+					}
 				}
 			}
 		}
@@ -17227,10 +17312,27 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 	leftSide := node.Children[0]
 	rightSide := node.Children[1]
 
-	// Check if right side is a single function call that returns multiple values
-	if len(rightSide.Children) == 1 && rightSide.Children[0].Type == ahoy.NODE_CALL {
-		callNode := rightSide.Children[0]
-		funcName := callNode.Value
+	// Check if right side is a single function call that returns multiple
+	// values. A namespaced std call (std.read_json) is a method call in the
+	// AST but lowers to the canonical builtin, so resolve that spelling here
+	// too or the tuple got declared as ints.
+	var callNode *ahoy.ASTNode
+	funcName := ""
+	isMultiCall := false
+	if len(rightSide.Children) == 1 {
+		callNode = rightSide.Children[0]
+		funcName = callNode.Value
+		isMultiCall = callNode.Type == ahoy.NODE_CALL
+		if callNode.Type == ahoy.NODE_METHOD_CALL && len(callNode.Children) > 0 {
+			if nsPath := ahoy.StdlibNamespaceFromNode(callNode.Children[0]); nsPath != "" {
+				if canonical, ok := ahoy.StdlibNamespaceFunction(nsPath, funcName); ok {
+					funcName = canonical
+					isMultiCall = true
+				}
+			}
+		}
+	}
+	if isMultiCall {
 
 		// Generate the function call into a temp struct
 		tempVar := fmt.Sprintf("__multi_ret_%d", gen.varCounter)
@@ -17301,12 +17403,21 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 				if funcName == "read_json" {
 					if i == 0 {
 						cType = "AhoyJSON*"
-						inferredType = "AhoyJSON*"
+						inferredType = "json"
 						// Track as JSON variable
 						gen.jsonVariables[target.Value] = true
 					} else if i == 1 {
 						cType = "char*"
-						inferredType = "char*"
+						inferredType = "string"
+					}
+					// Register the declared type so later uses (print,
+					// f-strings, assignment checks) do not fall back to int.
+					if gen.functionVars != nil {
+						gen.functionVars[target.Value] = inferredType
+						gen.declaredFunctionVars[target.Value] = true
+					} else {
+						gen.variables[target.Value] = inferredType
+						gen.declaredGlobalVars[target.Value] = true
 					}
 				} else if retTypes, ok := gen.functionReturnTypes[funcName]; ok && i < len(retTypes) {
 					// If return type is "generic" or "any", infer from actual call arguments
@@ -22936,6 +23047,15 @@ static void* ahoy_job_worker(void* data) {
 AhoyPool* ahoy_jobs_new(int count) {
     if (count < 1) count = 1;
     AhoyPool* pool = (AhoyPool*)calloc(1, sizeof(AhoyPool));
+    /* Init the synchronisation primitives BEFORE spawning workers: a worker
+       starts running inside pthread_create and immediately locks pool->mutex
+       and waits on pool->work. Initialising them afterwards re-zeros objects
+       that already have waiters, which drops the waiter from the condvar's
+       bookkeeping (seen on glibc/linux: ahoy_jobs_stop's broadcast never
+       woke the worker and pthread_join hung the game at boot - black
+       window). */
+    pthread_mutex_init(&pool->mutex, NULL);
+    pthread_cond_init(&pool->work, NULL);
 #ifdef __TINYC__
     /* TCC has no TLS: the worker arena pointer is process-wide, so a worker
        and the main thread would race on __ahoy_frame_arena. Run jobs inline
@@ -22946,12 +23066,25 @@ AhoyPool* ahoy_jobs_new(int count) {
 #else
     pool->thread_count = count;
     pool->threads = (pthread_t*)calloc(count, sizeof(pthread_t));
-    for (int i = 0; i < count; i++) {
-        pthread_create(&pool->threads[i], NULL, ahoy_job_worker, pool);
+    {
+        int created = 0;
+        for (int i = 0; i < count; i++) {
+            if (pthread_create(&pool->threads[created], NULL, ahoy_job_worker, pool) == 0) {
+                created++;
+            }
+        }
+        pool->thread_count = created;
+        if (created == 0) {
+            /* No worker threads (single-threaded platforms: emscripten
+               without -pthread returns an error from pthread_create, and
+               a restricted OS may refuse the thread). Fall back to the
+               tcc path: submitted jobs run inline on the caller, so the
+               game still boots instead of blocking forever in wait(). */
+            free(pool->threads);
+            pool->threads = NULL;
+        }
     }
 #endif
-    pthread_mutex_init(&pool->mutex, NULL);
-    pthread_cond_init(&pool->work, NULL);
     return pool;
 }
 

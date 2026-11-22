@@ -2873,11 +2873,14 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 			}
 			return
 		}
-		// math.*, file.*, os.*, time.* and rand.* are stdlib namespaces.
-		// Validate against the canonical function's signature.
-		if _, ok := StdlibNamespaceFunction(object.Value, method); ok {
-			args := childAt(node, 1)
-			c.checkExpr(args) // walks the argument list's children
+	}
+
+	// math.*, file.*, os.*, time.*, rand.* and everything under std.*
+	// (std.sb_add, std.read_json, ...) are stdlib namespaces. Check the
+	// arguments; the canonical function's own validation runs in codegen.
+	if nsPath := StdlibNamespaceFromNode(object); nsPath != "" {
+		if _, ok := StdlibNamespaceFunction(nsPath, method); ok {
+			c.checkExpr(childAt(node, 1)) // walks the argument list's children
 			return
 		}
 	}

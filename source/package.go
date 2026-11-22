@@ -223,8 +223,8 @@ func peekProgramName(path string) string {
 	if err != nil {
 		return ""
 	}
-	if len(data) > 4096 {
-		data = data[:4096]
+	if len(data) > programHeaderPeekBytes {
+		data = data[:programHeaderPeekBytes]
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)

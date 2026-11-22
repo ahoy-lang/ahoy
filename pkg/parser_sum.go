@@ -91,6 +91,7 @@ func (p *Parser) parseSumDeclaration() *ASTNode {
 			}
 		}
 
+		seenFields := make(map[string]bool)
 		if closing != TOKEN_EOF {
 			for p.current().Type != closing && p.current().Type != TOKEN_EOF {
 				for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_COMMA {
@@ -120,6 +121,26 @@ func (p *Parser) parseSumDeclaration() *ASTNode {
 					// recursive sum looks like a by-value infinite struct.
 					ftyp = p.parsePointerSuffix(ftyp)
 				}
+				// `kind` is the generated tag slot, not a payload field.
+				// Letting it through produced a duplicate C field and a
+				// constructor that silently ignored the payload.
+				if fname == "kind" {
+					errMsg := fmt.Sprintf("sum '%s' variant '%s' cannot use field name 'kind': it is reserved for the generated tag", name, v.name)
+					if p.LintMode {
+						p.recordErrorAtLine(errMsg, fl)
+						continue
+					}
+					panic(errMsg)
+				}
+				if seenFields[fname] {
+					errMsg := fmt.Sprintf("sum '%s' variant '%s' declares field '%s' more than once", name, v.name, fname)
+					if p.LintMode {
+						p.recordErrorAtLine(errMsg, fl)
+						continue
+					}
+					panic(errMsg)
+				}
+				seenFields[fname] = true
 				v.fields = append(v.fields, sumField{name: fname, typ: ftyp, line: fl})
 			}
 			if p.current().Type == closing {

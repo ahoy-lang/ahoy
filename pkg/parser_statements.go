@@ -1597,7 +1597,7 @@ func (p *Parser) parseSwitchCaseExpression() *ASTNode {
 func (p *Parser) parseSwitchCaseBlock(startLine int) *ASTNode {
 	block := p.newNode(ASTNode{Type: NODE_BLOCK, Line: startLine})
 
-	maxIterations := 10000
+	const maxIterations = 10000
 	iterations := 0
 
 	for {

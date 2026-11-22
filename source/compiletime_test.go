@@ -144,12 +144,16 @@ func TestStdlibReferenceGroupsByNamespace(t *testing.T) {
 	for _, section := range []string{
 		"? Core (no namespace)", "? Math (math.*)", "? Time (time.*)",
 		"? Files and paths (file.*)", "? Operating system (os.*)", "? Random (rand.*)",
+		"? Standard library (std.*)",
 	} {
 		if !strings.Contains(ref, section) {
 			t.Errorf("generated stdlib reference is missing %q", section)
 		}
 	}
-	for _, spelling := range []string{"? math.tan|", "? file.exists|", "? rand.range|", "? os.cwd|"} {
+	for _, spelling := range []string{
+		"? math.tan|", "? file.exists|", "? rand.range|", "? os.cwd|",
+		"? std.sb_add|", "? std.read_json|", "? std.ptr_u8_at|",
+	} {
 		if !strings.Contains(ref, spelling) {
 			t.Errorf("generated stdlib reference is missing %q", spelling)
 		}
@@ -273,5 +277,73 @@ $
 		if !strings.Contains(c, want) {
 			t.Errorf("sum array codegen missing %q:\n%s", want, c)
 		}
+	}
+}
+
+func TestStdlibStdNamespaceCallCanonicalFunctions(t *testing.T) {
+	c := generateForTest(t, `program p
+@ main ||:
+	sb: std.sb_new()
+	std.sb_add(sb, "x")
+	a: std.read_json("/tmp/x")
+	b: std.buffer_int(4)
+	print(sb)
+	print(a)
+	print(b)
+$
+`)
+	for _, w := range []string{"ahoy_std_sb_new(", "ahoy_std_sb_add(", "ahoy_json_read("} {
+		if !strings.Contains(c, w) {
+			t.Errorf("std namespaced call did not resolve to %q:\n%s", w, c)
+		}
+	}
+}
+
+// A sum (or any struct) stored in a typed dict has to be boxed and
+// dereferenced; casting the struct value through intptr_t is invalid C.
+func TestSumValueInTypedDictIsBoxed(t *testing.T) {
+	src := `program p
+
+sum Message:
+	TEXT|text: string|
+	QUIT
+$
+
+@ main ||:
+	messages: dict[string, Message] = <"a": Message.TEXT("hi"), "q": Message.QUIT()>
+	m: Message = messages["a"]
+	n: reflect.variant_count(Message)
+	print(m.text)
+	print(n)
+$
+`
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
+	out := GenerateCWithFilename(ast, "test.ahoy")
+	if strings.Contains(out, "(void*)(intptr_t)Message_") {
+		t.Fatalf("sum value was squeezed through intptr_t:\n%s", out)
+	}
+	if !strings.Contains(out, "__struct_ptr_") {
+		t.Fatalf("sum value in dict was not boxed:\n%s", out)
+	}
+	if !strings.Contains(out, "*(Message*)hashMapGetTyped(") {
+		t.Fatalf("sum value read did not dereference the boxed value:\n%s", out)
+	}
+}
+
+// std.read_json lowers to read_json, whose two results use the json_read_return
+// struct. The namespaced spelling must pick the same tuple path as the bare
+// call and register the error as a string (not int).
+func TestStdReadJSONTupleUsesCanonicalReturn(t *testing.T) {
+	c := generateForTest(t, `program p
+@ main ||:
+	j, err: std.read_json("/tmp/x.json")
+	print(err)
+$
+`)
+	if !strings.Contains(c, "json_read_return __multi_ret_") {
+		t.Fatalf("std.read_json did not use the multi-return struct:\n%s", c)
+	}
+	if !strings.Contains(c, "char* err = __multi_ret_0.ret1;") {
+		t.Fatalf("read_json error was not typed as string:\n%s", c)
 	}
 }

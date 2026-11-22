@@ -411,7 +411,12 @@ func findCrossCompiler(target string, ahoyDir string) (*CrossCompileTarget, erro
 			Name:      "web",
 			OutputDir: "build/web",
 			Compiler:  emccPath,
-			Args:      []string{"-O3", "-s", "WASM=1", "-Wno-int-conversion", "-Wno-format", "-Wno-parentheses-equality"},
+			// -fno-inline: wasm functions have a hard per-function local
+			// limit in V8. The engine's generated scene parser is already
+			// huge; inlining pushes it past the limit and Chrome kills the
+			// renderer (SIGTRAP/SIGILL) the first time the loader calls it.
+			// Without inlining it stays around 31k locals and runs.
+			Args:      []string{"-O3", "-fno-inline", "-s", "WASM=1", "-Wno-int-conversion", "-Wno-format", "-Wno-parentheses-equality"},
 			Extension: ".html",
 		}, nil
 
@@ -649,12 +654,29 @@ func box2dIncludeDir(box2dRoot string) string {
 	return filepath.Join(box2dRoot, "include")
 }
 
-// box2dStaticArchive returns the gcc-prebuilt archive when staged, or "".
-func box2dStaticArchive(box2dRoot string) string {
+// hostTargetName maps runtime.GOOS to the vendor lib/<target> directory name.
+func hostTargetName() string {
+	switch runtime.GOOS {
+	case "linux":
+		return "linux"
+	case "windows":
+		return "windows"
+	case "darwin":
+		return "macos"
+	}
+	return runtime.GOOS
+}
+
+// box2dStaticArchive returns the prebuilt archive staged for one target
+// (lib/<target>/libbox2d.a), or "" when that target has no archive.
+func box2dStaticArchive(box2dRoot, target string) string {
 	if box2dRoot == "" {
 		return ""
 	}
-	p := filepath.Join(box2dRoot, "lib", "linux", "libbox2d.a")
+	if target == "" {
+		target = hostTargetName()
+	}
+	p := filepath.Join(box2dRoot, "lib", target, "libbox2d.a")
 	if _, err := os.Stat(p); err == nil {
 		return p
 	}
@@ -662,20 +684,26 @@ func box2dStaticArchive(box2dRoot string) string {
 }
 
 // box2dLinkArgs returns the include dir plus the prebuilt static archive
-// for a Box2D vendor root (linux native builds). The archive is passed by
-// path so neither gcc nor the tcc hot-reload link can pick a stray shared
-// build; without a staged archive it falls back to -lbox2d.
-func box2dLinkArgs(box2dRoot string) []string {
+// for a Box2D vendor root and build target. The archive is passed by path
+// so the linker cannot pick a stray shared build; a native build without a
+// staged archive still falls back to -lbox2d. Cross targets with no archive
+// (windows/web are staged in bell/repos/box2d/lib, other targets may not
+// be) get -DBELL_NO_PHYSICS so engine/glue_physics2d.h compiles the same
+// stubbed ABI instead of failing at link.
+func box2dLinkArgs(box2dRoot, target string) []string {
 	if box2dRoot == "" {
 		return nil
 	}
-	args := []string{"-I" + box2dIncludeDir(box2dRoot)}
-	if lib := box2dStaticArchive(box2dRoot); lib != "" {
-		args = append(args, lib)
-	} else {
-		args = append(args, "-lbox2d")
+	if target == "" {
+		target = hostTargetName()
 	}
-	return args
+	if lib := box2dStaticArchive(box2dRoot, target); lib != "" {
+		return []string{"-I" + box2dIncludeDir(box2dRoot), lib}
+	}
+	if target == hostTargetName() {
+		return []string{"-I" + box2dIncludeDir(box2dRoot), "-lbox2d"}
+	}
+	return []string{"-DBELL_NO_PHYSICS"}
 }
 
 // box3dRootFromImport returns the box3d vendor root for an import path shaped
@@ -935,7 +963,14 @@ func getRaylibFlags(target *CrossCompileTarget, raylibPath string, sourceDir str
 		flags = append(flags,
 			"-s", "USE_GLFW=3",
 			"-s", "ASYNCIFY",
+			// The generated Ahoy code keeps ~1 KB of arena marks per function
+			// and the engine nests deeply. Emscripten's defaults (64 KB wasm
+			// stack, 4 KB asyncify stack) overflow during scene load: a wasm
+			// trap showed up as a SIGTRAP renderer crash. Raise both.
+			"-s", "STACK_SIZE=8388608",
+			"-s", "ASYNCIFY_STACK_SIZE=8388608",
 			"-s", "TOTAL_MEMORY=67108864",
+			"-s", "ALLOW_MEMORY_GROWTH=1",
 			"-s", "FORCE_FILESYSTEM=1",
 		)
 		// Add preload for assets if they exist
@@ -1043,16 +1078,12 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 		}
 	}
 	if hasBox2D {
-		if target.Name == "linux" {
-			for _, f := range box2dLinkArgs(box2dRoot) {
-				if strings.HasPrefix(f, "-I") {
-					addCompile(f)
-				} else {
-					addLink(f)
-				}
+		for _, f := range box2dLinkArgs(box2dRoot, target.Name) {
+			if strings.HasPrefix(f, "-I") || strings.HasPrefix(f, "-D") {
+				addCompile(f)
+			} else {
+				addLink(f)
 			}
-		} else if box2dRoot != "" {
-			addCompile("-I" + box2dIncludeDir(box2dRoot))
 		}
 	}
 	if hasBox3D {
@@ -1285,7 +1316,7 @@ func hostOSFromRuntime() []string {
 // caller decides whether to exit. Two consecutive samples (rather than one)
 // mean a single legitimate spike can't trip it. Returns a stop function.
 func watchHeapMB(capMB int, interval time.Duration, onFire func(mb float64)) func() {
-	capBytes := uint64(capMB) * 1024 * 1024
+	capBytes := uint64(capMB) * bytesPerMiB
 	stop := make(chan struct{})
 	go func() {
 		over := 0
@@ -1300,8 +1331,8 @@ func watchHeapMB(capMB int, interval time.Duration, onFire func(mb float64)) fun
 				runtime.ReadMemStats(&m)
 				if m.HeapAlloc > capBytes {
 					over++
-					if over >= 2 {
-						onFire(float64(m.HeapAlloc) / 1048576.0)
+					if over >= heapWatchConsecutiveSamples {
+						onFire(float64(m.HeapAlloc) / float64(bytesPerMiB))
 					}
 				} else {
 					over = 0
@@ -1324,7 +1355,7 @@ func main() {
 	debugFlag := flag.Bool("show_leaks", false, "Enable memory leak detection with AddressSanitizer (gcc: -fsanitize=address)")
 	targetFlag := flag.String("target", "", "Cross-compile target: linux, windows, web, macos, or all")
 	incFlag := flag.Bool("cache", false, "Enable incremental builds (cache parsed files)")
-	maxmemFlag := flag.Int("maxmem", 2048, "Abort the build if the compiler heap exceeds this many MB (0 disables)")
+	maxmemFlag := flag.Int("maxmem", defaultMaxCompilerHeapMB, "Abort the build if the compiler heap exceeds this many MB (0 disables)")
 	profCompFlag := flag.Bool("profile_compiler", false, "Enable CPU profiling of compiler (creates pprof file)")
 	genStdlibFlag := flag.Bool("gen_stdlib_docs", false, "Generate stdlib documentation as .ahoy file")
 	hotReloadFlag := flag.Bool("hotreload", false, "Enable hot code reloading (keeps window open, reloads on file changes) - development only")
@@ -1418,7 +1449,7 @@ func main() {
 	// kill a healthy build. Covers Go-heap phases (parse/lint/codegen);
 	// the C compiler subprocess is outside it. -maxmem 0 disables it.
 	if *maxmemFlag > 0 {
-		stopWatch := watchHeapMB(*maxmemFlag, 200*time.Millisecond, func(mb float64) {
+		stopWatch := watchHeapMB(*maxmemFlag, heapWatchInterval, func(mb float64) {
 			fmt.Fprintf(os.Stderr, "fatal: compiler heap %.0f MB exceeds -maxmem %d MB sustained; aborted to protect the system (raise -maxmem if this build legitimately needs more)\n", mb, *maxmemFlag)
 			os.Exit(3)
 		})
@@ -2314,7 +2345,7 @@ func main() {
 			compileArgs = append(compileArgs, sdlLinkArgs(sdlRoot)...)
 		}
 		if hasBox2D {
-			compileArgs = append(compileArgs, box2dLinkArgs(box2dRoot)...)
+			compileArgs = append(compileArgs, box2dLinkArgs(box2dRoot, hostTargetName())...)
 		}
 		if hasBox3D {
 			compileArgs = append(compileArgs, box3dLinkArgs(box3dRoot)...)
@@ -3026,7 +3057,7 @@ func handleHotReload(sourceFile string, ast *ahoy.ASTNode, absPath string, hasRa
 		libArgs = append(libArgs, sdlLinkArgs(sdlRoot)...)
 	}
 	if hasBox2D {
-		libArgs = append(libArgs, box2dLinkArgs(box2dRoot)...)
+		libArgs = append(libArgs, box2dLinkArgs(box2dRoot, hostTargetName())...)
 	}
 	if hasBox3D {
 		libArgs = append(libArgs, box3dLinkArgs(box3dRoot)...)
@@ -3094,7 +3125,7 @@ func handleHotReload(sourceFile string, ast *ahoy.ASTNode, absPath string, hasRa
 	}()
 
 	// Give the host time to start
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(hostStartupDelay)
 
 	// Watch for file changes and recompile
 	watchAndRecompileHot(sourceFile, sourceDir, libSourceFile, libFile, hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
@@ -3145,7 +3176,7 @@ func handleColdReload(sourceFile string, absPath string) {
 					debounceTimer.Stop()
 				}
 
-				debounceTimer = time.AfterFunc(10*time.Millisecond, func() {
+				debounceTimer = time.AfterFunc(coldReloadDebounce, func() {
 					fmt.Println("\n📝 Change detected, recompiling...")
 					compileAndRunCold(sourceFile, false)
 				})
@@ -3301,7 +3332,7 @@ func watchAndRecompileHot(sourceFile, sourceDir string, libSourceFile, libFile s
 
 				// 120ms absorbs editor temp-file/rename sequences and the
 				// tail of a slow save without making reloads feel laggy.
-				debounceTimer = time.AfterFunc(120*time.Millisecond, func() {
+				debounceTimer = time.AfterFunc(hotReloadDebounce, func() {
 					fmt.Printf("\n📝 %s file changed: %s\n", fileType, fileName)
 					recompileLibraryHot(sourceFile, libSourceFile, libFile, hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
 				})
@@ -3397,7 +3428,7 @@ func recompileLibraryHot(sourceFile, libSourceFile, libFile string, hasRaylib bo
 		libArgs = append(libArgs, sdlLinkArgs(sdlRoot)...)
 	}
 	if hasBox2D {
-		libArgs = append(libArgs, box2dLinkArgs(box2dRoot)...)
+		libArgs = append(libArgs, box2dLinkArgs(box2dRoot, hostTargetName())...)
 	}
 	if hasBox3D {
 		libArgs = append(libArgs, box3dLinkArgs(box3dRoot)...)
@@ -3563,7 +3594,7 @@ func compileAndRunCold(sourceFile string, isInitial bool) {
 		compileArgs = append(compileArgs, sdlLinkArgs(sdlRoot)...)
 	}
 	if hasBox2D {
-		compileArgs = append(compileArgs, box2dLinkArgs(box2dRoot)...)
+		compileArgs = append(compileArgs, box2dLinkArgs(box2dRoot, hostTargetName())...)
 	}
 	if hasBox3D {
 		compileArgs = append(compileArgs, box3dLinkArgs(box3dRoot)...)
@@ -3652,7 +3683,7 @@ func ahoyLinkArgs(hasRaylib bool, raylibPath string, hasSDL bool, sdlRoot string
 		args = append(args, sdlLinkArgs(sdlRoot)...)
 	}
 	if hasBox2D {
-		args = append(args, box2dLinkArgs(box2dRoot)...)
+		args = append(args, box2dLinkArgs(box2dRoot, hostTargetName())...)
 	}
 	if hasBox3D {
 		args = append(args, box3dLinkArgs(box3dRoot)...)

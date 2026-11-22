@@ -560,6 +560,7 @@ func GenerateStdlibAhoyFile() string {
 	writeGroup("Files and paths (file.*)", "file", grouped["file"])
 	writeGroup("Operating system (os.*)", "os", grouped["os"])
 	writeGroup("Random (rand.*)", "rand", grouped["rand"])
+	writeGroup("Standard library (std.*)", "std", grouped["std"])
 
 	// Generate detailed documentation with C implementations
 	output += "? ========================================\n"

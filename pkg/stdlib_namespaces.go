@@ -6,8 +6,11 @@ package ahoy
 // can offer useful completion and so call sites say where a function comes
 // from.
 //
-// Common operations (print, len, casts, string/array methods) deliberately
-// stay un-namespaced.
+// Existing groups keep their own namespaces: math.*, time.*, file.*, os.*,
+// rand.*. Built-ins that have no group of their own and are not used on every
+// line live under std.* (std.read_json, std.sb_add, std.ptr_u8_at, ...).
+// Common operations (print, len, free, assert, casts) deliberately stay
+// un-namespaced.
 
 var stdlibNamespaceFunctions = map[string]map[string]string{
 	"math": {
@@ -42,6 +45,32 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 	"rand": {
 		"int": "rand", "rand_int": "rand", "range": "rand_range",
 	},
+	// Ungrouped built-ins: useful, but not so common that they need a bare
+	// name in every file. The std prefix keeps the global namespace clear and
+	// gives editors one discoverable completion list.
+	"std": {
+		"input": "input", "log": "log", "panic": "panic",
+		"str": "str", "typeof": "typeof",
+		"read_json": "read_json", "write_json": "write_json",
+		"buffer": "buffer", "buffer_int": "buffer_int", "grow": "grow",
+		"to_bytes": "to_bytes", "from_bytes": "from_bytes",
+		"from_bytes_int": "from_bytes_int", "from_bytes_ok": "from_bytes_ok",
+		"bytes_to_string": "bytes_to_string",
+		"string_to_bytes": "string_to_bytes",
+		"from_code":       "from_code",
+		"clipboard_set":   "clipboard_set",
+		"shell_quote":     "shell_quote",
+		"sb_new":          "sb_new", "sb_add": "sb_add",
+		"sb_add_int": "sb_add_int", "sb_add_float": "sb_add_float",
+		"sb_text": "sb_text", "sb_length": "sb_length",
+		"sb_clear": "sb_clear", "sb_free": "sb_free", "sb_save": "sb_save",
+		"ptr_u8_at": "ptr_u8_at", "ptr_set_u8": "ptr_set_u8",
+		"ptr_i32_at": "ptr_i32_at", "ptr_set_i32": "ptr_set_i32",
+		"ptr_f32_at": "ptr_f32_at", "ptr_set_f32": "ptr_set_f32",
+		"ptr_str_at": "ptr_str_at",
+		"ahoy_wait":  "ahoy_wait", "ahoy_task_count": "ahoy_task_count",
+		"ahoy_tasks": "ahoy_tasks", "jobs": "jobs",
+	},
 }
 
 // StdlibNamespaceFunction resolves `ns.method` to the canonical stdlib name.
@@ -75,5 +104,28 @@ func StdlibNamespaceMembers(ns string) map[string]string {
 
 // StdlibNamespaces lists the namespaces in a stable order for tooling.
 func StdlibNamespaces() []string {
-	return []string{"math", "time", "file", "os", "rand"}
+	return []string{"math", "time", "file", "os", "rand", "std"}
+}
+
+// StdlibNamespaceFromNode reconstructs a dotted namespace path from an
+// identifier/member-access chain. The std namespace is currently flat
+// (`std.sb_add`), but the helper keeps nested paths working for future groups.
+func StdlibNamespaceFromNode(node *ASTNode) string {
+	if node == nil {
+		return ""
+	}
+	switch node.Type {
+	case NODE_IDENTIFIER:
+		return node.Value
+	case NODE_MEMBER_ACCESS, NODE_STATIC_MEMBER_ACCESS:
+		if node.Value == "" || len(node.Children) != 1 {
+			return ""
+		}
+		parent := StdlibNamespaceFromNode(node.Children[0])
+		if parent == "" {
+			return ""
+		}
+		return parent + "." + node.Value
+	}
+	return ""
 }

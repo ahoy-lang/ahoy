@@ -206,7 +206,7 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 // reference each time was pure repeated cost. A sidecar version file lets a
 // steady-state build skip the generation entirely; bump this when stdlib.go's
 // definitions change so the LSP's copy is refreshed.
-const stdlibCacheVersion = "2"
+const stdlibCacheVersion = "3"
 
 // EnsureStdlibExists ensures the stdlib file exists in cache
 // This should be called during compiler initialization
