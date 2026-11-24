@@ -16,6 +16,7 @@ type MethodInfo struct {
 	Receiver   string // normalized receiver type ("Point", "array[Node]")
 	Name       string // method name as written ("move")
 	Associated bool   // true for @ T.name (called without a receiver)
+	Pointer    bool   // receiver is @ (self T*), so the method can mutate the value
 }
 
 // MethodEntry pairs a method's declaration info with its signature.

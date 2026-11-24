@@ -46,8 +46,8 @@ $
 `)
 }
 
-func TestFormatterContractImplSoaViews(t *testing.T) {
-	expectFormat(t, "contract/impl/soa/view", `program p
+func TestFormatterContractSoaViews(t *testing.T) {
+	expectFormat(t, "contract/soa/view", `program p
 struct: soa P:
 x: int
 y: float
@@ -58,10 +58,8 @@ $
 struct S:
 x: int
 $
-impl C for S:
-@ f |x: int| int:
+@ (self S) f |x: int| int:
 return self.x + x
-$
 $
 @ main ||:
 xs: array[int] = [1, 2, 3]
@@ -80,9 +78,7 @@ $
 struct S:
   x: int
 $
-impl C for S:
-  @ f |x: int| int: return self.x + x $
-$
+@ (self S) f |x: int| int: return self.x + x $
 @ main ||:
   xs: array[int] = [1, 2, 3]
   v: view[int] = xs.view(0, 2)
@@ -336,4 +332,50 @@ func TestFormatterKeepsCommentTextIntact(t *testing.T) {
 	if !strings.Contains(got, "? keep   this   spacing") {
 		t.Errorf("comment text was rewritten, got:\n%s", got)
 	}
+}
+
+func TestFormatterContractDefaultBody(t *testing.T) {
+	expectFormat(t, "contract default", `program p
+contract C:
+note || string:
+return "default"
+$
+value |x: int| int:
+return x
+$
+$
+@ main ||:
+c: C
+$
+`, `program p
+contract C:
+  note || string:
+    return "default"
+  $
+  value |x: int| int:
+    return x
+  $
+$
+@ main ||:
+  c: C
+$
+`)
+}
+
+func TestFormatterPointerReceiver(t *testing.T) {
+	expectFormat(t, "pointer receiver", `program p
+struct Counter:
+n: int
+$
+@ (c Counter*) inc || void:
+c.n = c.n + 1
+$
+`, `program p
+struct Counter:
+  n: int
+$
+@ (c Counter*) inc || void:
+  c.n = c.n + 1
+$
+`)
 }

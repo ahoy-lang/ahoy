@@ -174,7 +174,8 @@ $
 		"Greeter_from_English",
 		"__ahoy_contract_Greeter_English_greet",
 		"__ahoy_contract_Greeter_English_number",
-		"AhoyFn",
+		"GreeterVTable",
+		".vt = &",
 	} {
 		if !strings.Contains(c, needle) {
 			t.Errorf("generated C does not contain %q", needle)
@@ -758,5 +759,513 @@ $
 	}
 	if !strings.Contains(out.String(), "missing receiver method 'number'") {
 		t.Fatalf("expected missing-method diagnostic, got:\n%s", out.String())
+	}
+}
+
+func TestContractPointerReceiverMutates(t *testing.T) {
+	out := runFeatureProgram(t, "contract_pointer_receiver", `program contract_pointer_receiver
+
+struct Counter:
+    n: int
+$
+
+@ (c Counter*) inc || void:
+    c.n = c.n + 1
+$
+
+@ (c Counter*) value || int:
+    return c.n
+$
+
+contract Countable:
+    inc || void
+    value || int
+$
+
+@ main ||:
+    c: Counter = Counter{n: 10}
+    c.inc()
+    print(c.n)
+    k: Countable = Countable.from(c)
+    k.inc()
+    v: k.value()
+    print(v)
+    print(c.n)
+$
+`)
+	if out != "11\n12\n12\n" {
+		t.Fatalf("pointer receiver output = %q", out)
+	}
+}
+
+func TestContractDefaultMethodAndOverride(t *testing.T) {
+	out := runFeatureProgram(t, "contract_defaults", `program contract_defaults
+
+contract Greeter:
+    greet |name: string| string
+    note || string:
+        return "default"
+    $
+    loud || string:
+        return self.note() + "!"
+    $
+$
+
+struct Plain:
+    unused: int
+$
+
+struct Custom:
+    unused: int
+$
+
+@ (self Plain) greet |name: string| string:
+    return name
+$
+
+@ (self Custom) greet |name: string| string:
+    return name
+$
+
+@ (self Custom) note || string:
+    return "custom"
+$
+
+@ main ||:
+    p: Greeter = Greeter.from(Plain{unused: 0})
+    a: p.note()
+    b: p.loud()
+    print(a)
+    print(b)
+    c: Greeter = Greeter.from(Custom{unused: 0})
+    d: c.note()
+    e: c.loud()
+    print(d)
+    print(e)
+$
+`)
+	if out != "default\ndefault!\ncustom\ncustom!\n" {
+		t.Fatalf("default method output = %q", out)
+	}
+}
+
+func TestContractTableNestedInStructAndSum(t *testing.T) {
+	out := runFeatureProgram(t, "contract_nested_table", `program contract_nested_table
+
+contract Greeter:
+    greet |name: string| string
+$
+
+struct English:
+    prefix: string
+$
+
+struct Holder:
+    g: Greeter
+$
+
+sum MaybeGreeter:
+    SOME|g: Greeter|
+    NONE
+$
+
+@ (e English) greet |name: string| string:
+    return e.prefix + name
+$
+
+@ main ||:
+    e: English = English{prefix: "hi "}
+    g: Greeter = Greeter.from(e)
+    h: Holder = Holder{g: g}
+    a: h.g.greet("bob")
+    print(a)
+    m: MaybeGreeter = MaybeGreeter.SOME(g)
+    b: m.g.greet("ann")
+    print(b)
+$
+`)
+	if out != "hi bob\nhi ann\n" {
+		t.Fatalf("nested contract table output = %q", out)
+	}
+}
+
+func TestContractTableIsVTablePlusEnv(t *testing.T) {
+	compiler := testCompilerPath(t)
+	path := writeFeatureProgram(t, "contract_vtable", `program contract_vtable
+
+contract Greeter:
+    greet |name: string| string
+$
+
+struct English:
+    prefix: string
+$
+
+@ (e English) greet |name: string| string:
+    return e.prefix + name
+$
+
+@ main ||:
+    e: English = English{prefix: "hi "}
+    g: Greeter = Greeter.from(e)
+    s: g.greet("bob")
+    print(s)
+$
+`)
+	if _, err := compileAndRun(t, path, compiler); err != nil {
+		t.Fatalf("contract vtable program: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join("output", "main.h"))
+	if err != nil {
+		t.Fatalf("read generated header: %v", err)
+	}
+	h := string(raw)
+	for _, needle := range []string{
+		"typedef struct GreeterVTable {",
+		"const GreeterVTable* vt;",
+		"void* env;",
+	} {
+		if !strings.Contains(h, needle) {
+			t.Fatalf("contract table is not {vtable, env}; missing %q:\n%s", needle, h)
+		}
+	}
+}
+
+func TestSumAggregatePayloadAndDestroy(t *testing.T) {
+	out := runFeatureProgram(t, "sum_aggregate_destroy", `program sum_aggregate_destroy
+
+struct S:
+    x: int
+$
+
+sum Msg:
+    TEXT|text: string|
+    DATA|data: array[int], count: int|
+    STRUCT|s: S|
+    QUIT
+$
+
+@ main ||:
+    a: Msg = Msg.STRUCT(S{x: 7})
+    switch a.kind:
+        on .TEXT: print("text")
+        on .DATA: print("data")
+        on .STRUCT:
+            x: a.s.x
+            print(x)
+        on .QUIT: print("quit")
+    $
+    b: Msg = Msg.DATA([1, 2, 3], 3)
+    b.destroy()
+    print(b.kind)
+$
+`)
+	if out != "7\n1\n" {
+		t.Fatalf("sum aggregate/destroy output = %q", out)
+	}
+}
+
+func TestSumNarrowingRejectsInactivePayload(t *testing.T) {
+	out, err := lintFeatureProgram(t, "sum_narrowing", `program sum_narrowing
+
+sum Msg:
+    TEXT|text: string|
+    DATA|data: array[int]|
+$
+
+@ describe |m: Msg| string:
+    switch m.kind:
+        on .TEXT: return m.text
+        on .DATA: return m.text
+    $
+    return "?"
+$
+
+@ main ||:
+    m: Msg = Msg.TEXT("x")
+    s: describe(m)
+    print(s)
+$
+`)
+	if err == nil {
+		t.Fatalf("inactive payload read was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "is not part of variant 'DATA'") {
+		t.Fatalf("missing narrowing diagnostic:\n%s", out)
+	}
+}
+
+func TestSumExhaustivenessIsErrorEvenWithDefault(t *testing.T) {
+	out, err := lintFeatureProgram(t, "sum_exhaustive_error", `program sum_exhaustive_error
+
+sum Msg:
+    TEXT|text: string|
+    DATA|data: array[int]|
+    QUIT
+$
+
+@ describe |m: Msg| string:
+    switch m.kind:
+        on .TEXT: return m.text
+        _: return "other"
+    $
+    return "?"
+$
+
+@ main ||:
+    m: Msg = Msg.QUIT()
+    s: describe(m)
+    print(s)
+$
+`)
+	if err == nil {
+		t.Fatalf("incomplete sum switch was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "switch over sum 'Msg' is not exhaustive") {
+		t.Fatalf("missing sum exhaustiveness error:\n%s", out)
+	}
+}
+
+func TestExhaustiveSwitchExpressionWithoutDefault(t *testing.T) {
+	out := runFeatureProgram(t, "exhaustive_switch_expr", `program exhaustive_switch_expr
+
+sum Msg:
+    TEXT|text: string|
+    DATA|data: array[int]|
+    QUIT
+$
+
+@ describe |m: Msg| string:
+    s: string = switch m.kind:
+        on .TEXT: m.text
+        on .DATA: "data"
+        on .QUIT: "quit"
+    $
+    return s
+$
+
+@ main ||:
+    m: Msg = Msg.TEXT("hello")
+    s: describe(m)
+    print(s)
+$
+`)
+	if out != "hello\n" {
+		t.Fatalf("exhaustive switch expression output = %q", out)
+	}
+}
+
+func TestContractTableReturnEscapeRejected(t *testing.T) {
+	out, err := lintFeatureProgram(t, "contract_escape", `program contract_escape
+
+contract Greeter:
+    greet |name: string| string
+$
+
+struct English:
+    prefix: string
+$
+
+@ (e English) greet |name: string| string:
+    return e.prefix + name
+$
+
+@ make || Greeter:
+    e: English = English{prefix: "hi "}
+    return Greeter.from(e)
+$
+
+@ main ||:
+    g: Greeter = make()
+    s: g.greet("bob")
+    print(s)
+$
+`)
+	if err == nil {
+		t.Fatalf("escaping contract table was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "would outlive its receiver") {
+		t.Fatalf("missing escape diagnostic:\n%s", out)
+	}
+}
+
+func TestSumPayloadBindings(t *testing.T) {
+	out := runFeatureProgram(t, "sum_bindings", `program sum_bindings
+
+sum Msg:
+    TEXT|text: string|
+    DATA|data: array[int], count: int|
+    QUIT
+$
+
+@ main ||:
+    m: Msg = Msg.DATA([10, 20, 30], 3)
+    switch m.kind:
+        on .TEXT(text):
+            print(text)
+        on .DATA(data, count):
+            print(count)
+            print(data[0])
+        on .QUIT:
+            print("quit")
+    $
+    n: Msg = Msg.TEXT("  hi  ")
+    switch n.kind:
+        on .TEXT(text):
+            s: text.strip()
+            print(s)
+        on .DATA(data, count):
+            print(count)
+        on .QUIT:
+            print("quit")
+    $
+$
+`)
+	if out != "3\n10\nhi\n" {
+		t.Fatalf("sum binding output = %q", out)
+	}
+}
+
+func TestSumBindingArityDiagnostic(t *testing.T) {
+	out, err := lintFeatureProgram(t, "sum_binding_arity", `program sum_binding_arity
+
+sum Msg:
+    DATA|data: array[int], count: int|
+    QUIT
+$
+
+@ main ||:
+    m: Msg = Msg.DATA([1], 1)
+    switch m.kind:
+        on .DATA(data):
+            print(data[0])
+        on .QUIT:
+            print("quit")
+    $
+$
+`)
+	if err == nil {
+		t.Fatalf("wrong binding arity was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "2 payload field(s), but 1 binding(s)") {
+		t.Fatalf("missing binding arity diagnostic:\n%s", out)
+	}
+}
+
+func TestStructDestroyFreesContainers(t *testing.T) {
+	out := runFeatureProgram(t, "struct_destroy", `program struct_destroy
+
+struct Inner:
+    nums: array[int]
+$
+
+struct Outer:
+    label: string
+    inner: Inner
+    xs: array[int]
+    names: dict
+$
+
+@ main ||:
+    o: Outer = Outer{label: "top", inner: Inner{nums: [1, 2]}, xs: [3, 4], names: {"a": "b"}}
+    o.destroy()
+    print(o.label)
+    print(o.xs is null)
+    print(o.inner.nums is null)
+$
+`)
+	if out != "top\n1\n1\n" {
+		t.Fatalf("struct destroy output = %q", out)
+	}
+}
+
+func TestContractComposition(t *testing.T) {
+	out := runFeatureProgram(t, "contract_compose", `program contract_compose
+
+MAX_WIDTH:: int = 1920
+
+contract Draw:
+    draw_rect |x: float| void
+$
+
+contract Window:
+    open || void
+    close || void
+$
+
+contract Renderer:
+    Draw, Window
+    clear || void
+$
+
+struct Backend:
+    unused: int
+$
+
+@ (self Backend) draw_rect |x: float| void:
+    print(x)
+$
+
+@ (self Backend) open || void:
+    print("open")
+$
+
+@ (self Backend) close || void:
+    print("close")
+$
+
+@ (self Backend) clear || void:
+    print("clear")
+$
+
+@ main ||:
+    w: int = MAX_WIDTH
+    print(w)
+    r: Renderer = Renderer.from(Backend{unused: 0})
+    r.open()
+    r.draw_rect(1.5)
+    r.clear()
+    r.close()
+$
+`)
+	want := "1920\nopen\n1.5\nclear\nclose\n"
+	if out != want {
+		t.Fatalf("composition output = %q, want %q", out, want)
+	}
+}
+
+func TestContractTypeAliasAndMultiReturn(t *testing.T) {
+	out := runFeatureProgram(t, "contract_alias_multi", `program contract_alias_multi
+
+contract Store:
+    type Item = string
+    get || Item
+    pair |x: int| int, Item
+$
+
+struct MemoryStore:
+    v: string
+$
+
+@ (self MemoryStore*) get || string:
+    return self.v
+$
+
+@ (self MemoryStore*) pair |x: int| int, string:
+    return x, self.v
+$
+
+@ main ||:
+    s: MemoryStore = MemoryStore{v: "value"}
+    st: Store = Store.from(s)
+    v: st.get()
+    print(v)
+    a, b: st.pair(7)
+    print(a)
+    print(b)
+$
+`)
+	if out != "value\n7\nvalue\n" {
+		t.Fatalf("alias/multi-return output = %q", out)
 	}
 }

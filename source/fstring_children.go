@@ -26,7 +26,7 @@ func (gen *CodeGenerator) fstringSpecFor(child *ahoy.ASTNode) (spec string, dict
 	if fw, _ := fixedWidthSpec(varType); fw != "" {
 		spec = fw
 	} else if varType == "string" || varType == "char*" || varType == "intptr_t" ||
-			varType == "dict" || varType == "HashMap*" {
+		varType == "dict" || varType == "HashMap*" {
 		spec = "%s"
 	} else if varType == "float" || varType == "double" {
 		spec = "%f"

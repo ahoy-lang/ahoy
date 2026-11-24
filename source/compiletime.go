@@ -34,10 +34,10 @@ type ctValue struct {
 	b    bool
 }
 
-func ctIntVal(v int64) ctValue          { return ctValue{kind: ctInt, i: v} }
-func ctStrVal(v string) ctValue         { return ctValue{kind: ctString, s: v} }
-func ctBoolVal(v bool) ctValue          { return ctValue{kind: ctBool, b: v} }
-func ctRefVal(v string) ctValue         { return ctValue{kind: ctRef, s: v} }
+func ctIntVal(v int64) ctValue  { return ctValue{kind: ctInt, i: v} }
+func ctStrVal(v string) ctValue { return ctValue{kind: ctString, s: v} }
+func ctBoolVal(v bool) ctValue  { return ctValue{kind: ctBool, b: v} }
+func ctRefVal(v string) ctValue { return ctValue{kind: ctRef, s: v} }
 
 func (v ctValue) truthy() bool {
 	switch v.kind {

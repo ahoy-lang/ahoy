@@ -18,9 +18,9 @@ import (
 // function. It returns the mangled global name and whether the receiver is
 // passed as the first argument. The receiver type prefers the parse-time
 // record on the call node, falling back to inference.
-func (gen *CodeGenerator) resolveUserMethod(call *ahoy.ASTNode) (string, bool, bool) {
+func (gen *CodeGenerator) resolveUserMethod(call *ahoy.ASTNode) (string, bool, bool, bool) {
 	if call == nil || len(call.Children) < 1 {
-		return "", false, false
+		return "", false, false, false
 	}
 	object := call.Children[0]
 	methodName := call.Value
@@ -28,11 +28,11 @@ func (gen *CodeGenerator) resolveUserMethod(call *ahoy.ASTNode) (string, bool, b
 	if object.Type == ahoy.NODE_IDENTIFIER {
 		if _, isStruct := gen.structs[object.Value]; isStruct {
 			if e, ok := gen.methodTable[object.Value][methodName]; ok && e.Info.Associated {
-				return ahoy.MangleMethodName(object.Value, methodName), false, true
+				return ahoy.MangleMethodName(object.Value, methodName), false, false, true
 			}
 		} else if _, isEnum := gen.enums[object.Value]; isEnum {
 			if e, ok := gen.methodTable[object.Value][methodName]; ok && e.Info.Associated {
-				return ahoy.MangleMethodName(object.Value, methodName), false, true
+				return ahoy.MangleMethodName(object.Value, methodName), false, false, true
 			}
 		}
 	}
@@ -40,10 +40,29 @@ func (gen *CodeGenerator) resolveUserMethod(call *ahoy.ASTNode) (string, bool, b
 	if recvType == "" {
 		recvType = ahoy.NormalizeReceiverType(gen.inferType(object))
 	}
+	recvType = strings.TrimSuffix(recvType, "*")
 	if e, ok := gen.methodTable[recvType][methodName]; ok && !e.Info.Associated {
-		return ahoy.MangleMethodName(recvType, methodName), true, true
+		return ahoy.MangleMethodName(recvType, methodName), true, e.Info.Pointer, true
 	}
-	return "", false, false
+	return "", false, false, false
+}
+
+// emitMethodReceiver writes the first argument for a method call. Value
+// receivers pass the value (C copies it); pointer receivers pass an address
+// so mutations reach the caller's value.
+func (gen *CodeGenerator) emitMethodReceiver(object *ahoy.ASTNode, pointer bool) {
+	if !pointer {
+		gen.generateNode(object)
+		return
+	}
+	recvType := ahoy.NormalizeReceiverType(gen.inferType(object))
+	if strings.HasSuffix(recvType, "*") {
+		gen.generateNode(object)
+		return
+	}
+	gen.output.WriteString("&(")
+	gen.generateNode(object)
+	gen.output.WriteString(")")
 }
 
 // freshStringBuiltin reports whether a free-function call by this name

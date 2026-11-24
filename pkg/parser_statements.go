@@ -14,6 +14,22 @@ func (p *Parser) parseStatement() *ASTNode {
 	// `sum` is a contextual keyword: only `sum Name:` starts a variant type.
 	// A bare `sum(...)` call or a method named `sum` keeps working.
 	if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "sum" &&
+		p.peek(1).Type == TOKEN_IDENTIFIER && p.peek(2).Type == TOKEN_LBRACKET {
+		msg := "generic sums are not supported; declare a concrete sum without type parameters"
+		if p.LintMode {
+			p.recordErrorAtLine(msg, p.current().Line)
+			// Skip the declaration body to avoid a cascade on `[T]`.
+			for p.current().Type != TOKEN_EOF && p.current().Type != TOKEN_END {
+				p.advance()
+			}
+			if p.current().Type == TOKEN_END {
+				p.advance()
+			}
+			return p.newNode(ASTNode{Type: NODE_BLOCK, Line: p.current().Line})
+		}
+		panic(msg)
+	}
+	if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "sum" &&
 		p.peek(1).Type == TOKEN_IDENTIFIER && p.peek(2).Type == TOKEN_ASSIGN {
 		return p.parseSumDeclaration()
 	}
@@ -46,8 +62,7 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseDistinctDeclaration()
 	case TOKEN_CONTRACT:
 		return p.parseContractDeclaration()
-	case TOKEN_IMPL:
-		return p.parseImplDeclaration()
+
 	case TOKEN_FUNC:
 		return p.parseFunction()
 	case TOKEN_IF:
@@ -1283,6 +1298,36 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 			}))
 		}
 
+		// Optional payload bindings for a single variant label:
+		// `on .DATA(data, count):`. The checker validates names/arity against
+		// the variant and codegen aliases the fields into case locals.
+		var caseBindings []string
+		if len(caseValues) == 1 && p.current().Type == TOKEN_LPAREN {
+			p.advance()
+			for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
+				if p.current().Type == TOKEN_COMMA {
+					p.advance()
+					continue
+				}
+				if p.current().Type != TOKEN_IDENTIFIER {
+					errMsg := fmt.Sprintf("Expected a binding name in sum case at line %d", p.current().Line)
+					if p.LintMode {
+						p.recordError(errMsg)
+						p.advance()
+						continue
+					}
+					panic(errMsg)
+				}
+				caseBindings = append(caseBindings, p.current().Value)
+				p.advance()
+			}
+			if p.current().Type == TOKEN_RPAREN {
+				p.advance()
+			} else if p.LintMode {
+				p.recordError(fmt.Sprintf("Expected ')' after sum case bindings at line %d", p.current().Line))
+			}
+		}
+
 		caseLine := p.current().Line // Track line number for error reporting
 		p.expect(TOKEN_ASSIGN)       // Expect :
 
@@ -1450,6 +1495,7 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 				Type:     NODE_SWITCH_CASE,
 				Children: []*ASTNode{caseValues[0], caseBody},
 				Line:     caseLine,
+				Bindings: caseBindings,
 			})
 		} else {
 			// Multiple case values

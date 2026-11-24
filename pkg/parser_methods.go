@@ -26,6 +26,14 @@ func (p *Parser) parseMethodDeclaration() *ASTNode {
 	if p.isTypeToken(p.current().Type) {
 		recvType = p.parseComplexReturnType()
 	}
+	// Go-style pointer receiver: @ (self Counter*) inc || void:
+	// The method table still keys on the base type; the flag tells call
+	// sites and the contract wrapper to pass a pointer.
+	pointer := false
+	for p.current().Type == TOKEN_MULTIPLY {
+		pointer = true
+		p.advance()
+	}
 	p.expect(TOKEN_RPAREN)
 	methodName := p.expectDefName("method")
 
@@ -36,15 +44,19 @@ func (p *Parser) parseMethodDeclaration() *ASTNode {
 		Line:   methodName.Line,
 		Column: methodName.Column,
 	}
+	recvDataType := recvType
+	if pointer {
+		recvDataType += "*"
+	}
 	recvParam := p.newNode(ASTNode{
 		Type:     NODE_IDENTIFIER,
 		Value:    recvName.Value,
-		DataType: recvType,
+		DataType: recvDataType,
 		Line:     recvName.Line,
 		Column:   recvName.Column,
 	})
 	return p.parseFunctionWithDoubleColon(mangled, recvParam,
-		&MethodInfo{Receiver: recvNorm, Name: methodName.Value})
+		&MethodInfo{Receiver: recvNorm, Name: methodName.Value, Pointer: pointer})
 }
 
 // Parse an associated function definition: @ Type.name )params( rettype:

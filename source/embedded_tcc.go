@@ -99,7 +99,7 @@ func extractTCC(efs embed.FS, targetDir string) error {
 			// Skip the root tcc directory itself
 			return nil
 		}
-		
+
 		targetPath := filepath.Join(targetDir, relPath)
 
 		if d.IsDir() {

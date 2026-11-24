@@ -218,6 +218,18 @@ func (p *Parser) buildSumDeclarations(name string, line int, variants []sumVaria
 		p.sums = make(map[string]bool)
 	}
 	p.sums[name] = true
+	if p.sumDefs == nil {
+		p.sumDefs = make(map[string]*SumDefinition)
+	}
+	sumDef := &SumDefinition{Name: name, Line: line}
+	for _, v := range variants {
+		sv := SumVariant{Name: v.name}
+		for _, f := range v.fields {
+			sv.Fields = append(sv.Fields, StructField{Name: f.name, Type: f.typ})
+		}
+		sumDef.Variants = append(sumDef.Variants, sv)
+	}
+	p.sumDefs[name] = sumDef
 
 	// 1. tag enum
 	enum := p.newNode(ASTNode{
@@ -237,7 +249,7 @@ func (p *Parser) buildSumDeclarations(name string, line int, variants []sumVaria
 	}
 
 	// 2. payload struct: tag first, then every variant's fields.
-	strct := p.newNode(ASTNode{Type: NODE_STRUCT_DECLARATION, Value: name, Line: line})
+	strct := p.newNode(ASTNode{Type: NODE_STRUCT_DECLARATION, Value: name, DataType: "sum", Line: line})
 	kindField := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: "kind", DataType: kindName, Line: line})
 	strct.Children = append(strct.Children, kindField)
 	fields := []StructField{{Name: "kind", Type: kindName}}
@@ -290,7 +302,7 @@ func (p *Parser) buildSumDeclarations(name string, line int, variants []sumVaria
 		}
 	}
 	if p.LintMode {
-		p.structs[name] = &StructDefinition{Name: name, Fields: fields, Line: line}
+		p.structs[name] = &StructDefinition{Name: name, Fields: fields, Line: line, IsSum: true}
 	}
 
 	// 3. constructors: Name.VARIANT |fields| Name: return Name{kind: .VARIANT, ...}
@@ -372,6 +384,7 @@ func (p *Parser) buildSumConstructor(name string, v sumVariant) *ASTNode {
 
 	lit := p.newNode(ASTNode{
 		Type: NODE_OBJECT_LITERAL, DataType: "object", Value: name, Line: v.line,
+		IsSumConstructor: true,
 		Children: []*ASTNode{
 			p.newNode(ASTNode{
 				Type: NODE_OBJECT_PROPERTY, Value: "kind", Line: v.line,
@@ -396,4 +409,37 @@ func (p *Parser) buildSumConstructor(name string, v sumVariant) *ASTNode {
 	})
 	fn.Children = []*ASTNode{params, body}
 	return fn
+}
+
+// substituteSumType replaces whole-word type parameters in a field spelling:
+// T -> int, array[T] -> array[int], dict[string, T] -> dict[string, int].
+func substituteSumType(spelling string, subs map[string]string) string {
+	var b strings.Builder
+	for i := 0; i < len(spelling); {
+		ch := spelling[i]
+		isWord := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') || ch == '_'
+		if !isWord {
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		j := i
+		for j < len(spelling) {
+			c := spelling[j]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '_') {
+				break
+			}
+			j++
+		}
+		word := spelling[i:j]
+		if repl, ok := subs[word]; ok {
+			b.WriteString(repl)
+		} else {
+			b.WriteString(word)
+		}
+		i = j
+	}
+	return b.String()
 }

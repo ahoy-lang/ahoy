@@ -153,8 +153,9 @@ type StructField struct {
 }
 
 type StructInfo struct {
-	Name   string
-	Fields []StructField
+	Name       string
+	Fields     []StructField
+	IsContract bool // generated contract table: {vtable, env}, not field storage
 }
 
 type CodeGenerator struct {
@@ -165,126 +166,130 @@ type CodeGenerator struct {
 	funcReturnStructs             strings.Builder // Struct definitions for multi-return functions
 	funcForwardDecls              strings.Builder // Forward declarations for user functions
 	funcDecls                     strings.Builder
+	destroyDecls                  strings.Builder             // Generated sum/struct destructors
 	fileFuncDecls                 map[string]*strings.Builder // Per-source-file function bodies (multi-TU)
 	header                        strings.Builder             // Shared header (main.h) for multi-TU builds
 	constantDecls                 strings.Builder             // Global constant declarations
 	enumDecls                     strings.Builder             // Enum type declarations
 	structDecls                   strings.Builder
 	includes                      map[string]bool
-	orderedIncludes               []string                                // Keep track of include order
-	variables                     map[string]string                       // variable name -> type (global scope)
-	functionVars                  map[string]string                       // variable name -> type (function scope)
-	nestedScopeVars               map[string]bool                         // variables declared in nested scopes (loops/ifs)
-	varDeclIndent                 map[string]int                          // variable name -> indent level where it was declared
-	constants                     map[string]string                       // constant name -> type
-	declaredConstants             map[string]bool                         // constant name -> declared (for duplicate check)
-	enums                         map[string]map[string]bool              // enum name -> {member names}
-	enumMemberOrder               map[string][]string                     // enum name -> members in declaration order
-	enumMemberValues              map[string]int64                        // "Enum.member" -> numeric value
-	enumOriginalNames             map[string]bool                         // tracks original (lowercase) enum names vs aliases
-	enumMemberTypes               map[string]string                       // "enumName.memberName" -> type
-	enumTypes                     map[string]string                       // enum name -> enum type (int, string, etc.)
-	userFunctions                 map[string]bool                         // user-defined function names (keep snake_case)
-	calledFunctions               map[string]bool                         // functions that are actually called in the program
-	hasError                      bool                                    // Track if error occurred
-	arrayImpls                    bool                                    // Track if we've added array implementation
-	arrayMethods                  map[string]bool                         // Track which array methods are used
-	mathBuiltins                  map[string]bool                         // Track which math/geometry builtins are used
-	fsBuiltins                    map[string]bool                         // Track which fs/path/clock/proc stdlib builtins are used
-	sbBuiltins                    map[string]bool                         // Track which string-builder builtins are used
-	randHelperEmitted             bool                                    // rand/rand_range used: helpers emitted in final assembly
-	stringMethods                 map[string]bool                         // Track which string methods are used
-	dictMethods                   map[string]bool                         // Track which dict methods are used
-	useJSON                       bool                                    // Track if JSON functions are used
-	useJobs                       bool                                    // Track if the job system is used
-	useSpawn                      bool                                    // Track if `ahoy f(...)` tasks are used
-	funcSpawns                    map[string]bool                         // Ahoy function name -> contains a spawn statement
-	topLevelSpawn                 bool                                    // Top-level code contains a spawn statement
-	currentGoGroupVar             string                                  // C local holding the active implicit wait group ("" if none)
-	spawnScopes                   map[int]bool                            // scope depths that contain a spawn and must join before their locals die
-	spawnArgRoots                 map[*ahoy.ASTNode][]string              // spawn node -> argument root names
-	spawnArgShared                map[*ahoy.ASTNode][]bool                // spawn node -> argument is shared storage
-	spawnArgWrites                map[*ahoy.ASTNode][]bool                // spawn node -> callee mutates that parameter
-	spawnArgLate                  map[*ahoy.ASTNode][]bool                // spawn node -> arg must be read after producers finish (task result)
-	spawnHandleVars               map[*ahoy.ASTNode]string                // spawn node -> C task-handle variable
-	goOwnerScopes                 []map[string]*goRootState               // block scopes -> root name -> reader/writer handles
-	autoJoinBefore                map[*ahoy.ASTNode]bool                  // statement must group-join (static global conflict)
-	autoJoinRoots                 map[*ahoy.ASTNode][]string              // statement waits only these roots' owner tasks
-	currentGoHandles              []string                                // task-handle locals of the function/top-level being generated
-	inDeferred                    bool                                    // generating deferred code (runs after enclosing joins)
-	topLevelResultFrees           []resultFree                            // owned top-level result locals freed at main exit
-	jobResultTypes                map[string]string                       // job variable -> task result Ahoy type
-	jobTaskFunctions              map[string]bool                         // functions used as job tasks (return values treated as Owned transfer)
-	jsonVariables                 map[string]bool                         // Track which variables hold JSON data
-	jsonStructs                   map[string]bool                         // Track which structs are JSON schemas (not real C structs)
-	loopCounters                  []string                                // Stack of loop counter variable names
-	currentFile                   string                                  // Source file of the top-level node being generated
-	crashPathRoot                 string                                  // Longest common dir of all sources + trailing sep; stripped from crash-location paths so release binaries don't leak absolute build paths
-	currentFunction               string                                  // Current function being generated
-	currentAhoyFunction           string                                  // Ahoy-level name of currentFunction (for crash reports; currentFunction holds the C name)
-	currentFunctionReturnType     string                                  // Return type of current function
-	currentFunctionHasMultiReturn bool                                    // Whether current function has multiple returns
-	hasMainFunc                   bool                                    // Whether there's an Ahoy main function
-	pendingGlobals                []*ahoy.ASTNode                         // top-level variables to initialize at main entry
-	globalExterns                 strings.Builder                         // extern declarations appended inside main.h
-	arrayElementTypes             map[string]string                       // array variable name -> element type
-	distinctTypes                 map[string]string                       // distinct newtype name -> base Ahoy type
-	reportedElemMismatch          map[string]bool                         // arrays already flagged for tracked-vs-declared element disagreement (dedupes the internal error)
-	dictLoopValueExpr             map[string]string                       // dict-loop value var -> C expression that formats it by its runtime type
-	array2DElementTypes           map[string]string                       // 2D array variable name -> nested element type (element type of inner arrays)
-	structs                       map[string]*StructInfo                  // struct name -> struct info
-	soaStructs                    map[string]bool                         // struct:soa containers (name -> true)
-	soaColTypes                   map[string]string                       // struct element type -> C data type for generated columns
-	soaDestroyed                  map[string]bool                         // SoA type -> destroy helper already emitted
-	useSoa                        bool                                    // emit the SoA empty-array helper
-	contracts                     map[string]*ahoy.ContractDefinition     // contract name -> method set
-	contractGenerated             map[string]map[string]bool              // contract -> target -> table generated
-	currentTypeContext            string                                  // Current type annotation context (e.g., "array[int]")
-	functionReturnTypes           map[string][]string                     // function name -> return types (for inferred functions)
-	methodTable                   map[string]map[string]*ahoy.MethodEntry // receiver type -> method -> user method
-	deferredStatements            []deferredStmt                          // Stack of deferred statements for current function
-	functionParamTypes            map[string][]string                     // function name -> parameter types
-	functionParamNames            map[string][]string                     // function name -> parameter names
-	functionParamDefaults         map[string][]*ahoy.ASTNode              // function name -> parameter default values
-	closureDecls                  strings.Builder                         // hoisted thunks for lambdas and function references
-	funcRefThunks                 map[string]bool                         // function names whose reference thunk has been emitted
-	closureCaptures               map[string]string                       // captured name -> C expression while generating a thunk body
-	pendingFuncType               string                                  // declared fn(...) type of the lambda being initialized
-	pendingCType                  string                                  // declared C callback typedef of the value being assigned
-	dictSourcedVars               map[string]string                       // variable name -> dict name (for dict-accessed vars)
-	dictSourcedKeys               map[string]string                       // variable name -> key (for dict-accessed vars)
-	generatedTypes                map[string]bool                         // Track which types have been generated
-	sumStructs                    map[string]bool                         // Payload structs generated by `sum` declarations
-	cFunctionNames                map[string]string                       // snake_case name -> actual C name
-	cNamespaces                   map[string]map[string]string            // namespace -> (snake_case name -> actual C name)
-	cFunctionReturnTypes          map[string]string                       // C function name (snake_case) -> return type
-	cNamespaceReturnTypes         map[string]map[string]string            // namespace -> (snake_case name -> return type)
-	cTypeDefinitions              map[string]bool                         // Track known C types from headers
-	declaredGlobalVars            map[string]bool                         // Track global variables that have been declared in C code
-	declaredFunctionVars          map[string]bool                         // Track function-local variables that have been declared in C code
-	scopeDeclared                 []map[string]bool                       // Stack of open blocks -> names declared in each
-	enableBoundsChecking          bool                                    // Enable runtime array bounds checking
-	enableSignalHandler           bool                                    // Enable signal handler for crash reporting
-	skipBoundsCheck               bool                                    // Temporarily skip bounds check (for lvalue contexts)
-	skipNextScopeMark             bool                                    // next enterScope emits no arena mark (allocation-free loop body)
-	arenaFreeRegions              int                                     // >0 inside an allocation-free loop body: nested scopes skip marks too
-	scopeMarkSkipped              map[int]bool                            // scope depth -> its arena mark was omitted
-	suppressCrashStores           int                                     // >0 inside a loop body: keep #line, skip volatile location stores
-	provenBufferRange             map[string]string                       // buffer var -> loop var whose [lo,hi) guard proved in-bounds
-	provenSoaRange                map[string]string                       // SoA column expression key -> loop var whose guard proved in-bounds
-	sourceFilename                string                                  // Source filename for error messages
-	escapedFiles                  map[string]string                       // source path -> C-string-escaped spelling
-	heapAllocatedVars             map[string]bool                         // Track heap-allocated variables in current function
-	heapVarScopes                 map[string]int                          // Track scope depth where each heap var was allocated
-	heapVarTypes                  map[string]string                       // Track type of each heap-allocated variable for proper freeing
-	heapArrayOwnsStrings          map[string]bool                         // array var -> true when elements are owned heap strings (split pieces); shell+pieces freed together. Literals borrow static strings: never freed.
-	ownedStructDecls              map[string]map[string]bool              // function-local struct-literal var -> string fields assigned anywhere in the body (pre-pass)
-	ownedStructVars               map[string]bool                         // local struct value whose listed string fields are heap-owned
-	ownedStructFields             map[string][]string                     // local struct value -> owned string field names
-	pendingOwnedLiteralFields     map[string]bool                         // while generating a tracked struct literal: fields to duplicate
-	lastArrayLiteralArena         bool                                    // whether the last generateArrayLiteral used arena allocation (phase 5)
-	scopeDepth                    int                                     // Current scope depth (incremented for loops/ifs/blocks)
-	scopeAllocations              map[int][]string                        // scope depth -> list of variables allocated at that scope
+	orderedIncludes               []string                                 // Keep track of include order
+	variables                     map[string]string                        // variable name -> type (global scope)
+	functionVars                  map[string]string                        // variable name -> type (function scope)
+	nestedScopeVars               map[string]bool                          // variables declared in nested scopes (loops/ifs)
+	varDeclIndent                 map[string]int                           // variable name -> indent level where it was declared
+	constants                     map[string]string                        // constant name -> type
+	declaredConstants             map[string]bool                          // constant name -> declared (for duplicate check)
+	enums                         map[string]map[string]bool               // enum name -> {member names}
+	enumMemberOrder               map[string][]string                      // enum name -> members in declaration order
+	enumMemberValues              map[string]int64                         // "Enum.member" -> numeric value
+	enumOriginalNames             map[string]bool                          // tracks original (lowercase) enum names vs aliases
+	enumMemberTypes               map[string]string                        // "enumName.memberName" -> type
+	enumTypes                     map[string]string                        // enum name -> enum type (int, string, etc.)
+	userFunctions                 map[string]bool                          // user-defined function names (keep snake_case)
+	calledFunctions               map[string]bool                          // functions that are actually called in the program
+	hasError                      bool                                     // Track if error occurred
+	arrayImpls                    bool                                     // Track if we've added array implementation
+	arrayMethods                  map[string]bool                          // Track which array methods are used
+	mathBuiltins                  map[string]bool                          // Track which math/geometry builtins are used
+	fsBuiltins                    map[string]bool                          // Track which fs/path/clock/proc stdlib builtins are used
+	sbBuiltins                    map[string]bool                          // Track which string-builder builtins are used
+	randHelperEmitted             bool                                     // rand/rand_range used: helpers emitted in final assembly
+	stringMethods                 map[string]bool                          // Track which string methods are used
+	dictMethods                   map[string]bool                          // Track which dict methods are used
+	useJSON                       bool                                     // Track if JSON functions are used
+	useJobs                       bool                                     // Track if the job system is used
+	useSpawn                      bool                                     // Track if `ahoy f(...)` tasks are used
+	funcSpawns                    map[string]bool                          // Ahoy function name -> contains a spawn statement
+	topLevelSpawn                 bool                                     // Top-level code contains a spawn statement
+	currentGoGroupVar             string                                   // C local holding the active implicit wait group ("" if none)
+	spawnScopes                   map[int]bool                             // scope depths that contain a spawn and must join before their locals die
+	spawnArgRoots                 map[*ahoy.ASTNode][]string               // spawn node -> argument root names
+	spawnArgShared                map[*ahoy.ASTNode][]bool                 // spawn node -> argument is shared storage
+	spawnArgWrites                map[*ahoy.ASTNode][]bool                 // spawn node -> callee mutates that parameter
+	spawnArgLate                  map[*ahoy.ASTNode][]bool                 // spawn node -> arg must be read after producers finish (task result)
+	spawnHandleVars               map[*ahoy.ASTNode]string                 // spawn node -> C task-handle variable
+	goOwnerScopes                 []map[string]*goRootState                // block scopes -> root name -> reader/writer handles
+	autoJoinBefore                map[*ahoy.ASTNode]bool                   // statement must group-join (static global conflict)
+	autoJoinRoots                 map[*ahoy.ASTNode][]string               // statement waits only these roots' owner tasks
+	currentGoHandles              []string                                 // task-handle locals of the function/top-level being generated
+	inDeferred                    bool                                     // generating deferred code (runs after enclosing joins)
+	topLevelResultFrees           []resultFree                             // owned top-level result locals freed at main exit
+	jobResultTypes                map[string]string                        // job variable -> task result Ahoy type
+	jobTaskFunctions              map[string]bool                          // functions used as job tasks (return values treated as Owned transfer)
+	jsonVariables                 map[string]bool                          // Track which variables hold JSON data
+	jsonStructs                   map[string]bool                          // Track which structs are JSON schemas (not real C structs)
+	loopCounters                  []string                                 // Stack of loop counter variable names
+	currentFile                   string                                   // Source file of the top-level node being generated
+	crashPathRoot                 string                                   // Longest common dir of all sources + trailing sep; stripped from crash-location paths so release binaries don't leak absolute build paths
+	currentFunction               string                                   // Current function being generated
+	currentAhoyFunction           string                                   // Ahoy-level name of currentFunction (for crash reports; currentFunction holds the C name)
+	currentFunctionReturnType     string                                   // Return type of current function
+	currentFunctionHasMultiReturn bool                                     // Whether current function has multiple returns
+	hasMainFunc                   bool                                     // Whether there's an Ahoy main function
+	pendingGlobals                []*ahoy.ASTNode                          // top-level variables to initialize at main entry
+	globalExterns                 strings.Builder                          // extern declarations appended inside main.h
+	arrayElementTypes             map[string]string                        // array variable name -> element type
+	distinctTypes                 map[string]string                        // distinct newtype name -> base Ahoy type
+	reportedElemMismatch          map[string]bool                          // arrays already flagged for tracked-vs-declared element disagreement (dedupes the internal error)
+	dictLoopValueExpr             map[string]string                        // dict-loop value var -> C expression that formats it by its runtime type
+	array2DElementTypes           map[string]string                        // 2D array variable name -> nested element type (element type of inner arrays)
+	structs                       map[string]*StructInfo                   // struct name -> struct info
+	soaStructs                    map[string]bool                          // struct:soa containers (name -> true)
+	soaColTypes                   map[string]string                        // struct element type -> C data type for generated columns
+	soaDestroyed                  map[string]bool                          // SoA type -> destroy helper already emitted
+	useSoa                        bool                                     // emit the SoA empty-array helper
+	contracts                     map[string]*ahoy.ContractDefinition      // contract name -> method set
+	contractGenerated             map[string]map[string]bool               // contract -> target -> table generated
+	currentTypeContext            string                                   // Current type annotation context (e.g., "array[int]")
+	functionReturnTypes           map[string][]string                      // function name -> return types (for inferred functions)
+	methodTable                   map[string]map[string]*ahoy.MethodEntry  // receiver type -> method -> user method
+	deferredStatements            []deferredStmt                           // Stack of deferred statements for current function
+	functionParamTypes            map[string][]string                      // function name -> parameter types
+	functionParamNames            map[string][]string                      // function name -> parameter names
+	functionParamDefaults         map[string][]*ahoy.ASTNode               // function name -> parameter default values
+	closureDecls                  strings.Builder                          // hoisted thunks for lambdas and function references
+	funcRefThunks                 map[string]bool                          // function names whose reference thunk has been emitted
+	closureCaptures               map[string]string                        // captured name -> C expression while generating a thunk body
+	pendingFuncType               string                                   // declared fn(...) type of the lambda being initialized
+	pendingCType                  string                                   // declared C callback typedef of the value being assigned
+	dictSourcedVars               map[string]string                        // variable name -> dict name (for dict-accessed vars)
+	dictSourcedKeys               map[string]string                        // variable name -> key (for dict-accessed vars)
+	generatedTypes                map[string]bool                          // Track which types have been generated
+	sumStructs                    map[string]bool                          // Payload structs generated by `sum` declarations
+	sumVariants                   map[string]map[string][]ahoy.StructField // sum -> variant -> payload fields
+	sumDestroyGenerated           map[string]bool                          // AhoyDestroy_<Sum> already emitted
+	structDestroyGenerated        map[string]bool                          // AhoyDestroy_<Struct> already emitted
+	cFunctionNames                map[string]string                        // snake_case name -> actual C name
+	cNamespaces                   map[string]map[string]string             // namespace -> (snake_case name -> actual C name)
+	cFunctionReturnTypes          map[string]string                        // C function name (snake_case) -> return type
+	cNamespaceReturnTypes         map[string]map[string]string             // namespace -> (snake_case name -> return type)
+	cTypeDefinitions              map[string]bool                          // Track known C types from headers
+	declaredGlobalVars            map[string]bool                          // Track global variables that have been declared in C code
+	declaredFunctionVars          map[string]bool                          // Track function-local variables that have been declared in C code
+	scopeDeclared                 []map[string]bool                        // Stack of open blocks -> names declared in each
+	enableBoundsChecking          bool                                     // Enable runtime array bounds checking
+	enableSignalHandler           bool                                     // Enable signal handler for crash reporting
+	skipBoundsCheck               bool                                     // Temporarily skip bounds check (for lvalue contexts)
+	skipNextScopeMark             bool                                     // next enterScope emits no arena mark (allocation-free loop body)
+	arenaFreeRegions              int                                      // >0 inside an allocation-free loop body: nested scopes skip marks too
+	scopeMarkSkipped              map[int]bool                             // scope depth -> its arena mark was omitted
+	suppressCrashStores           int                                      // >0 inside a loop body: keep #line, skip volatile location stores
+	provenBufferRange             map[string]string                        // buffer var -> loop var whose [lo,hi) guard proved in-bounds
+	provenSoaRange                map[string]string                        // SoA column expression key -> loop var whose guard proved in-bounds
+	sourceFilename                string                                   // Source filename for error messages
+	escapedFiles                  map[string]string                        // source path -> C-string-escaped spelling
+	heapAllocatedVars             map[string]bool                          // Track heap-allocated variables in current function
+	heapVarScopes                 map[string]int                           // Track scope depth where each heap var was allocated
+	heapVarTypes                  map[string]string                        // Track type of each heap-allocated variable for proper freeing
+	heapArrayOwnsStrings          map[string]bool                          // array var -> true when elements are owned heap strings (split pieces); shell+pieces freed together. Literals borrow static strings: never freed.
+	ownedStructDecls              map[string]map[string]bool               // function-local struct-literal var -> string fields assigned anywhere in the body (pre-pass)
+	ownedStructVars               map[string]bool                          // local struct value whose listed string fields are heap-owned
+	ownedStructFields             map[string][]string                      // local struct value -> owned string field names
+	pendingOwnedLiteralFields     map[string]bool                          // while generating a tracked struct literal: fields to duplicate
+	lastArrayLiteralArena         bool                                     // whether the last generateArrayLiteral used arena allocation (phase 5)
+	scopeDepth                    int                                      // Current scope depth (incremented for loops/ifs/blocks)
+	scopeAllocations              map[int][]string                         // scope depth -> list of variables allocated at that scope
 	inReturnExpr                  bool
 	inRetainingLiteral            bool
 	inForeignCall                 bool
@@ -402,97 +407,100 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	savedCrashTracking := CrashLineTracking
 	defer func() { CrashLineTracking = savedCrashTracking }()
 	gen := &CodeGenerator{
-		output:                &strings.Builder{},
-		includes:              make(map[string]bool),
-		orderedIncludes:       make([]string, 0),
-		variables:             make(map[string]string),
-		constants:             make(map[string]string),
-		declaredConstants:     make(map[string]bool),
-		enums:                 make(map[string]map[string]bool),
-		enumMemberOrder:       make(map[string][]string),
-		enumMemberValues:      make(map[string]int64),
-		enumOriginalNames:     make(map[string]bool),
-		enumMemberTypes:       make(map[string]string),
-		enumTypes:             make(map[string]string),
-		userFunctions:         make(map[string]bool),
-		calledFunctions:       make(map[string]bool),
-		hasError:              false,
-		arrayImpls:            false,
-		arrayMethods:          make(map[string]bool),
-		mathBuiltins:          make(map[string]bool),
-		fsBuiltins:            make(map[string]bool),
-		sbBuiltins:            make(map[string]bool),
-		stringMethods:         make(map[string]bool),
-		dictMethods:           make(map[string]bool),
-		hasMainFunc:           false,
-		arrayElementTypes:     make(map[string]string),
-		distinctTypes:         make(map[string]string),
-		array2DElementTypes:   make(map[string]string),
-		structs:               make(map[string]*StructInfo),
-		soaStructs:            make(map[string]bool),
-		soaColTypes:           make(map[string]string),
-		soaDestroyed:          make(map[string]bool),
-		useSoa:                false,
-		contracts:             make(map[string]*ahoy.ContractDefinition),
-		contractGenerated:     make(map[string]map[string]bool),
-		functionReturnTypes:   make(map[string][]string),
-		functionParamTypes:    make(map[string][]string),
-		functionParamNames:    make(map[string][]string),
-		functionParamDefaults: make(map[string][]*ahoy.ASTNode),
-		funcRefThunks:         make(map[string]bool),
-		closureCaptures:       make(map[string]string),
-		dictSourcedVars:       make(map[string]string),
-		dictLoopValueExpr:     make(map[string]string),
-		dictSourcedKeys:       make(map[string]string),
-		nestedScopeVars:       make(map[string]bool),
-		varDeclIndent:         make(map[string]int),
-		cFunctionNames:        make(map[string]string),
-		cNamespaces:           make(map[string]map[string]string),
-		cFunctionReturnTypes:  make(map[string]string),
-		cNamespaceReturnTypes: make(map[string]map[string]string),
-		cTypeDefinitions:      make(map[string]bool),
-		declaredGlobalVars:    make(map[string]bool),
-		declaredFunctionVars:  make(map[string]bool),
-		generatedTypes:        make(map[string]bool),
-		sumStructs:            make(map[string]bool),
-		jsonVariables:         make(map[string]bool),
-		jsonStructs:           make(map[string]bool),
-		enableBoundsChecking:  !noBoundsChecks,
-		enableSignalHandler:   true, // Enable by default for better error messages
-		skipBoundsCheck:       false,
-		sourceFilename:        filename, // Source file for error messages
-		heapAllocatedVars:     make(map[string]bool),
-		ownedStructDecls:      make(map[string]map[string]bool),
-		ownedStructVars:       make(map[string]bool),
-		ownedStructFields:     make(map[string][]string),
-		escapingVars:          make(map[string]bool),
-		storedVars:            make(map[string]bool),
-		deferredUsers:         make(map[string]bool),
-		aliasEdges:            make(map[string]map[string]int),
-		manuallyFreedVars:     make(map[string]bool),
-		autoFreedVars:         make(map[string]bool),
-		loopScopeStack:        make([]int, 0),
-		loopEndLabels:         make([]loopEndLabel, 0),
-		cStructFields:         make(map[string]map[string]string),
-		cTypedefs:             make(map[string]string),
-		cFunctionParamTypes:   make(map[string][]string),
-		cFuncPtrTypedefs:      make(map[string]*ahoy.CFuncPtrTypedef),
-		arenaRouting:          arenaRoutingOn(),
-		arenaMarksEnabled:     arenaMarksEnabled,
-		maxMarkDepth:          0,
-		jobResultTypes:        make(map[string]string),
-		jobTaskFunctions:      make(map[string]bool),
-		funcSpawns:            make(map[string]bool),
-		spawnScopes:           make(map[int]bool),
-		spawnArgRoots:         make(map[*ahoy.ASTNode][]string),
-		spawnArgShared:        make(map[*ahoy.ASTNode][]bool),
-		spawnArgWrites:        make(map[*ahoy.ASTNode][]bool),
-		spawnArgLate:          make(map[*ahoy.ASTNode][]bool),
-		spawnHandleVars:       make(map[*ahoy.ASTNode]string),
-		autoJoinBefore:        make(map[*ahoy.ASTNode]bool),
-		autoJoinRoots:         make(map[*ahoy.ASTNode][]string),
-		goOwnerScopes:         []map[string]*goRootState{{}},
-		parsedCHeaders:        make(map[string]*ahoy.CHeaderInfo),
+		output:                 &strings.Builder{},
+		includes:               make(map[string]bool),
+		orderedIncludes:        make([]string, 0),
+		variables:              make(map[string]string),
+		constants:              make(map[string]string),
+		declaredConstants:      make(map[string]bool),
+		enums:                  make(map[string]map[string]bool),
+		enumMemberOrder:        make(map[string][]string),
+		enumMemberValues:       make(map[string]int64),
+		enumOriginalNames:      make(map[string]bool),
+		enumMemberTypes:        make(map[string]string),
+		enumTypes:              make(map[string]string),
+		userFunctions:          make(map[string]bool),
+		calledFunctions:        make(map[string]bool),
+		hasError:               false,
+		arrayImpls:             false,
+		arrayMethods:           make(map[string]bool),
+		mathBuiltins:           make(map[string]bool),
+		fsBuiltins:             make(map[string]bool),
+		sbBuiltins:             make(map[string]bool),
+		stringMethods:          make(map[string]bool),
+		dictMethods:            make(map[string]bool),
+		hasMainFunc:            false,
+		arrayElementTypes:      make(map[string]string),
+		distinctTypes:          make(map[string]string),
+		array2DElementTypes:    make(map[string]string),
+		structs:                make(map[string]*StructInfo),
+		soaStructs:             make(map[string]bool),
+		soaColTypes:            make(map[string]string),
+		soaDestroyed:           make(map[string]bool),
+		useSoa:                 false,
+		contracts:              make(map[string]*ahoy.ContractDefinition),
+		contractGenerated:      make(map[string]map[string]bool),
+		functionReturnTypes:    make(map[string][]string),
+		functionParamTypes:     make(map[string][]string),
+		functionParamNames:     make(map[string][]string),
+		functionParamDefaults:  make(map[string][]*ahoy.ASTNode),
+		funcRefThunks:          make(map[string]bool),
+		closureCaptures:        make(map[string]string),
+		dictSourcedVars:        make(map[string]string),
+		dictLoopValueExpr:      make(map[string]string),
+		dictSourcedKeys:        make(map[string]string),
+		nestedScopeVars:        make(map[string]bool),
+		varDeclIndent:          make(map[string]int),
+		cFunctionNames:         make(map[string]string),
+		cNamespaces:            make(map[string]map[string]string),
+		cFunctionReturnTypes:   make(map[string]string),
+		cNamespaceReturnTypes:  make(map[string]map[string]string),
+		cTypeDefinitions:       make(map[string]bool),
+		declaredGlobalVars:     make(map[string]bool),
+		declaredFunctionVars:   make(map[string]bool),
+		generatedTypes:         make(map[string]bool),
+		sumStructs:             make(map[string]bool),
+		sumVariants:            make(map[string]map[string][]ahoy.StructField),
+		sumDestroyGenerated:    make(map[string]bool),
+		structDestroyGenerated: make(map[string]bool),
+		jsonVariables:          make(map[string]bool),
+		jsonStructs:            make(map[string]bool),
+		enableBoundsChecking:   !noBoundsChecks,
+		enableSignalHandler:    true, // Enable by default for better error messages
+		skipBoundsCheck:        false,
+		sourceFilename:         filename, // Source file for error messages
+		heapAllocatedVars:      make(map[string]bool),
+		ownedStructDecls:       make(map[string]map[string]bool),
+		ownedStructVars:        make(map[string]bool),
+		ownedStructFields:      make(map[string][]string),
+		escapingVars:           make(map[string]bool),
+		storedVars:             make(map[string]bool),
+		deferredUsers:          make(map[string]bool),
+		aliasEdges:             make(map[string]map[string]int),
+		manuallyFreedVars:      make(map[string]bool),
+		autoFreedVars:          make(map[string]bool),
+		loopScopeStack:         make([]int, 0),
+		loopEndLabels:          make([]loopEndLabel, 0),
+		cStructFields:          make(map[string]map[string]string),
+		cTypedefs:              make(map[string]string),
+		cFunctionParamTypes:    make(map[string][]string),
+		cFuncPtrTypedefs:       make(map[string]*ahoy.CFuncPtrTypedef),
+		arenaRouting:           arenaRoutingOn(),
+		arenaMarksEnabled:      arenaMarksEnabled,
+		maxMarkDepth:           0,
+		jobResultTypes:         make(map[string]string),
+		jobTaskFunctions:       make(map[string]bool),
+		funcSpawns:             make(map[string]bool),
+		spawnScopes:            make(map[int]bool),
+		spawnArgRoots:          make(map[*ahoy.ASTNode][]string),
+		spawnArgShared:         make(map[*ahoy.ASTNode][]bool),
+		spawnArgWrites:         make(map[*ahoy.ASTNode][]bool),
+		spawnArgLate:           make(map[*ahoy.ASTNode][]bool),
+		spawnHandleVars:        make(map[*ahoy.ASTNode]string),
+		autoJoinBefore:         make(map[*ahoy.ASTNode]bool),
+		autoJoinRoots:          make(map[*ahoy.ASTNode][]string),
+		goOwnerScopes:          []map[string]*goRootState{{}},
+		parsedCHeaders:         make(map[string]*ahoy.CHeaderInfo),
 		// lambdaValues is append-only (never reset per function): per-function
 		// sequential generation keeps each function's entries current while
 		// it generates, and stale entries are harmless (their names are no
@@ -1179,6 +1187,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// Function implementations stay in .c.
 	result.WriteString(gen.funcDecls.String())
+	result.WriteString("\n")
+	result.WriteString(gen.destroyDecls.String())
 	result.WriteString("\n")
 
 	// Job runtime stays in .c.
@@ -2837,18 +2847,39 @@ func (gen *CodeGenerator) generateTypeDeclarations(node *ahoy.ASTNode) {
 	// constructor can take ownership of their string payloads.
 	if node.Type == ahoy.NODE_SUM_DECLARATION {
 		gen.sumStructs[node.Value] = true
+		variants := make(map[string][]ahoy.StructField)
+		for _, child := range node.Children {
+			if child.Type != ahoy.NODE_FUNCTION || child.Method == nil || len(child.Children) == 0 {
+				continue
+			}
+			var fields []ahoy.StructField
+			for _, param := range child.Children[0].Children {
+				fields = append(fields, ahoy.StructField{Name: param.Value, Type: param.DataType})
+			}
+			variants[child.Method.Name] = fields
+		}
+		gen.sumVariants[node.Value] = variants
 	}
 
-	// Contracts and impls: record the method set and the implementations so
-	// the constructor dispatch and wrapper generation have them before any
-	// function body is emitted.
+	// Contracts: record the method set so constructor dispatch, default
+	// expansion and wrapper generation have it before any function body is
+	// emitted.
 	if node.Type == ahoy.NODE_CONTRACT_DECLARATION {
 		cd := &ahoy.ContractDefinition{Name: node.Value, Line: node.Line}
 		for _, child := range node.Children {
 			if child.Type != ahoy.NODE_IDENTIFIER {
 				continue
 			}
-			m := ahoy.ContractMethod{Name: child.Value, ReturnType: child.DataType, Line: child.Line}
+			m := ahoy.ContractMethod{Name: child.Value, ReturnType: child.DataType, ReturnTypes: splitReturnTypes(child.DataType), ReturnStruct: child.ReturnStruct, Line: child.Line}
+			if child.DefaultFunc != nil {
+				m.HasDefault = true
+				m.DefaultName = child.DefaultFunc.Value
+				// The generated default thunk calls this function; it is not
+				// present in source call sites, so mark it live explicitly.
+				// Otherwise a default with an untyped (`any`) parameter is
+				// skipped as an unused function.
+				gen.calledFunctions[child.DefaultFunc.Value] = true
+			}
 			for _, p := range child.Children {
 				m.Params = append(m.Params, ahoy.ParameterInfo{Name: p.Value, Type: p.DataType})
 			}
@@ -3573,15 +3604,13 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 		}
 	case ahoy.NODE_CONTRACT_DECLARATION:
 		// The table struct is emitted by generateTypeDeclarations; the
-		// signature nodes are metadata, not executable code.
+		// signature nodes are metadata. Default bodies are real functions
+		// taking the table as `self`.
 		for _, child := range node.Children {
-			if child.Type == ahoy.NODE_STRUCT_DECLARATION {
+			switch child.Type {
+			case ahoy.NODE_STRUCT_DECLARATION:
 				gen.generateStruct(child)
-			}
-		}
-	case ahoy.NODE_IMPL_DECLARATION:
-		for _, child := range node.Children {
-			if child.Type == ahoy.NODE_FUNCTION {
+			case ahoy.NODE_FUNCTION:
 				gen.generateFunction(child)
 			}
 		}
@@ -6414,6 +6443,103 @@ func (gen *CodeGenerator) generateRangeSwitchStatement(node *ahoy.ASTNode) {
 	}
 }
 
+// caseVariantName returns the single variant named by a switch label, or "".
+func caseVariantName(val *ahoy.ASTNode) string {
+	if val == nil {
+		return ""
+	}
+	switch val.Type {
+	case ahoy.NODE_IDENTIFIER:
+		if strings.HasPrefix(val.Value, ".") {
+			return strings.TrimPrefix(val.Value, ".")
+		}
+	case ahoy.NODE_MEMBER_ACCESS:
+		return val.Value
+	}
+	return ""
+}
+
+// emitSumCaseBindings declares case-local aliases for `on .DATA(data, count):`.
+// They are plain aliases into the active payload; no ownership/cleanup is
+// attached, so a binding never frees storage the sum still owns.
+func (gen *CodeGenerator) emitSumCaseBindings(switchNode, caseNode *ahoy.ASTNode) func() {
+	if switchNode == nil || caseNode == nil || len(caseNode.Bindings) == 0 || len(caseNode.Children) == 0 {
+		return func() {}
+	}
+	var subject *ahoy.ASTNode
+	if len(switchNode.Children) > 0 {
+		subject = switchNode.Children[0]
+	}
+	if subject == nil || subject.Type != ahoy.NODE_MEMBER_ACCESS || subject.Value != "kind" ||
+		len(subject.Children) == 0 {
+		return func() {}
+	}
+	base := subject.Children[0]
+	if base == nil || base.Type != ahoy.NODE_IDENTIFIER {
+		return func() {}
+	}
+	sumType := strings.TrimSuffix(strings.TrimPrefix(gen.inferType(base), "struct:"), "*")
+	variant := caseVariantName(caseNode.Children[0])
+	fields := gen.sumVariants[sumType][variant]
+	if len(fields) != len(caseNode.Bindings) {
+		return func() {}
+	}
+
+	baseExpr := gen.bufferedNode(base)
+	ptr := strings.HasSuffix(strings.TrimPrefix(gen.inferType(base), "struct:"), "*")
+	for i, name := range caseNode.Bindings {
+		gen.writeIndent()
+		gen.output.WriteString(gen.mapType(fields[i].Type))
+		gen.output.WriteString(" ")
+		gen.output.WriteString(name)
+		gen.output.WriteString(" = ")
+		gen.output.WriteString(baseExpr)
+		if ptr {
+			gen.output.WriteString("->")
+		} else {
+			gen.output.WriteString(".")
+		}
+		gen.output.WriteString(fields[i].Name)
+		gen.output.WriteString(";\n")
+	}
+
+	// Make the body's type inference see the bindings, without registering
+	// them as owned heap locals (the payload owner remains the sum).
+	type savedVar struct {
+		v   string
+		ok  bool
+		fv  string
+		fok bool
+	}
+	saved := make(map[string]savedVar, len(caseNode.Bindings))
+	for i, name := range caseNode.Bindings {
+		sv := savedVar{}
+		sv.v, sv.ok = gen.variables[name]
+		sv.fv, sv.fok = gen.functionVars[name]
+		saved[name] = sv
+		gen.variables[name] = fields[i].Type
+		if gen.functionVars != nil {
+			gen.functionVars[name] = fields[i].Type
+		}
+	}
+	return func() {
+		for name, sv := range saved {
+			if sv.ok {
+				gen.variables[name] = sv.v
+			} else {
+				delete(gen.variables, name)
+			}
+			if gen.functionVars != nil {
+				if sv.fok {
+					gen.functionVars[name] = sv.fv
+				} else {
+					delete(gen.functionVars, name)
+				}
+			}
+		}
+	}
+}
+
 func (gen *CodeGenerator) generateSwitchStatement(node *ahoy.ASTNode) {
 	switchExpr := node.Children[0]
 	switchExprType := gen.inferType(switchExpr)
@@ -6468,7 +6594,9 @@ func (gen *CodeGenerator) generateSwitchStatement(node *ahoy.ASTNode) {
 				gen.output.WriteString("{\n")
 				gen.indent++
 				gen.enterSwitchCaseScope()
+				restoreBindings := gen.emitSumCaseBindings(node, caseNode)
 				gen.generateNodeInternal(caseNode.Children[1], true) // Case body
+				restoreBindings()
 				cleanup := gen.exitSwitchCaseScope()
 				if cleanup != "" {
 					gen.output.WriteString(cleanup)
@@ -6496,7 +6624,9 @@ func (gen *CodeGenerator) generateSwitchStatement(node *ahoy.ASTNode) {
 
 				gen.indent++
 				gen.enterSwitchCaseScope()
+				restoreBindings := gen.emitSumCaseBindings(node, caseNode)
 				gen.generateNodeInternal(caseNode.Children[1], true) // Case body
+				restoreBindings()
 				cleanup := gen.exitSwitchCaseScope()
 				if cleanup != "" {
 					gen.output.WriteString(cleanup)
@@ -7972,10 +8102,35 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 	// first when a cleanup would otherwise free a variable it reads.
 	// (Multi-value and switch returns keep the direct shape; their mentioned
 	// names stay protected by the leak-safe skip in the cleanup loop.)
+	// A return expression can allocate owned temporaries of its own even
+	// when it mentions no named variable: `return node_find(nodes, n.name +
+	// "_" + suffix)` builds two heap strings inline and nobody frees them
+	// (the concat emitter only frees its own nested operands). The frame
+	// rewind does not touch malloc'd strings, so every such call leaked.
+	// Stash the expression first so the cleanup below can run safely, then
+	// return the already-computed value.
+	returnAllocates := false
+	var scanReturnOwned func(*ahoy.ASTNode)
+	scanReturnOwned = func(n *ahoy.ASTNode) {
+		if n == nil || returnAllocates {
+			return
+		}
+		if n.Type == ahoy.NODE_F_STRING ||
+			(n.Type == ahoy.NODE_BINARY_OP && n.Value == "+" && gen.isStringExpr(n)) {
+			returnAllocates = true
+			return
+		}
+		for _, c := range n.Children {
+			scanReturnOwned(c)
+		}
+	}
+	if len(node.Children) == 1 {
+		scanReturnOwned(node.Children[0])
+	}
 	needTemp := len(node.Children) == 1 && !gen.currentFunctionHasMultiReturn &&
 		node.Children[0].Type != ahoy.NODE_SWITCH_STATEMENT &&
 		gen.currentFunctionReturnType != "" && gen.currentFunctionReturnType != "void" &&
-		(gen.returnWouldFreeMentioned(returnMentioned) || mentionsArena)
+		(gen.returnWouldFreeMentioned(returnMentioned) || mentionsArena || returnAllocates)
 	tmpVar := ""
 	if needTemp {
 		tmpVar = fmt.Sprintf("__ret_%d", gen.varCounter)
@@ -11632,25 +11787,29 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// String cast - convert number to string
 		if len(node.Children) > 0 {
 			argType := gen.inferType(node.Children[0])
-			gen.output.WriteString("({ char* __cast_buf = malloc(32); ")
+			// The old emitter did `char* buf = malloc(32); sprintf(buf,...);
+			// buf;` — the heap buffer was never freed. string() is almost
+			// always a temporary in a concat or call argument, so allocate
+			// it from the frame arena: the per-scope rewind reclaims it.
+			// Stores that must outlive the frame strdup the value anyway.
 
 			switch argType {
 			case "int":
-				gen.output.WriteString("sprintf(__cast_buf, \"%d\", ")
+				gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%d\", ")
 				gen.generateNode(node.Children[0])
-				gen.output.WriteString("); __cast_buf; })")
+				gen.output.WriteString(")")
 			case "float":
-				gen.output.WriteString("sprintf(__cast_buf, \"%f\", ")
+				gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%f\", ")
 				gen.generateNode(node.Children[0])
-				gen.output.WriteString("); __cast_buf; })")
+				gen.output.WriteString(")")
 			case "char":
-				gen.output.WriteString("sprintf(__cast_buf, \"%c\", ")
+				gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%c\", ")
 				gen.generateNode(node.Children[0])
-				gen.output.WriteString("); __cast_buf; })")
+				gen.output.WriteString(")")
 			case "bool":
-				gen.output.WriteString("sprintf(__cast_buf, \"%s\", ")
+				gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%s\", ")
 				gen.generateNode(node.Children[0])
-				gen.output.WriteString(" ? \"true\" : \"false\"); __cast_buf; })")
+				gen.output.WriteString(" ? \"true\" : \"false\")")
 			default:
 				// Already a string or unknown - just pass through
 				gen.generateNode(node.Children[0])
@@ -11750,6 +11909,53 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		gen.output.WriteString(")")
 
 	default:
+		// Owned temporaries built inside an argument (string concat,
+		// f-string, concat call) are not freed by the callee: it borrows
+		// its parameters. Hoist each one into a temp, pass that, then free
+		// it after the call. Without this every `node_find(nodes, n.name +
+		// "_" + suffix)` leaked two strings per invocation.
+		type ownedArg struct {
+			tmp  string
+			arg  *ahoy.ASTNode
+			idx  int
+		}
+		var owned []ownedArg
+		origArgs := node.Children
+		callType := gen.inferType(node)
+		if len(origArgs) > 0 {
+			replaced := make([]*ahoy.ASTNode, len(origArgs))
+			for i, arg := range origArgs {
+				// Only hoist/free genuinely heap-owned values. An f-string
+				// in a plain call argument is arena-allocated (rewound with
+				// the frame arena) — freeing it would be an invalid free.
+				if arg != nil && gen.isOwnedStringExpr(arg) && gen.valueAllocatesString(arg) {
+					t := fmt.Sprintf("__arg_owned_%d", gen.varCounter)
+					gen.varCounter++
+					owned = append(owned, ownedArg{tmp: t, arg: arg, idx: i})
+					replaced[i] = &ahoy.ASTNode{Type: ahoy.NODE_IDENTIFIER, Value: t, DataType: "string"}
+				} else {
+					replaced[i] = arg
+				}
+			}
+			callType := gen.inferType(node)
+			if len(owned) > 0 {
+				gen.output.WriteString("({ ")
+				for _, o := range owned {
+					gen.output.WriteString("char* ")
+					gen.output.WriteString(o.tmp)
+					gen.output.WriteString(" = ")
+					gen.generateNode(o.arg)
+					gen.output.WriteString("; ")
+				}
+				if callType != "void" {
+					gen.output.WriteString(gen.mapType(callType))
+					gen.output.WriteString(" __call_result = ")
+				}
+				node.Children = replaced
+				defer func() { node.Children = origArgs }()
+			}
+		}
+
 		gen.output.WriteString(funcName)
 		gen.output.WriteString("(")
 
@@ -12090,6 +12296,18 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 			}
 		}
 		gen.output.WriteString(")")
+		if len(owned) > 0 {
+			gen.output.WriteString("; ")
+			for _, o := range owned {
+				gen.output.WriteString("free(")
+				gen.output.WriteString(o.tmp)
+				gen.output.WriteString("); ")
+			}
+			if callType != "void" {
+				gen.output.WriteString("__call_result")
+			}
+			gen.output.WriteString("; })")
+		}
 	}
 }
 
@@ -12994,8 +13212,9 @@ func contractTypeKey(t string) string {
 }
 
 // generateContractFrom emits Contract.from(value). The compiler checks the
-// value's method set at this use site (no impl block): every contract method
-// must exist as a receiver method with matching parameters and return type.
+// value's method set at this use site: every required contract method must
+// exist as a receiver method with matching parameters and return type, unless
+// the contract supplies a default body.
 func (gen *CodeGenerator) generateContractFrom(contract string, args *ahoy.ASTNode, line int) {
 	if args == nil || len(args.Children) != 1 {
 		fmt.Fprintf(os.Stderr, "error: %s.from expects exactly one value\n", contract)
@@ -13052,6 +13271,9 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 			e = methods[m.Name]
 		}
 		if e == nil || e.Sig == nil || e.Info == nil || e.Info.Associated {
+			if m.HasDefault {
+				continue
+			}
 			fmt.Fprintf(os.Stderr, "error: type '%s' does not satisfy contract '%s': missing receiver method '%s' (declare it as @ (self %s) %s ... at line %d)\n",
 				target, contract, m.Name, target, m.Name, line)
 			gen.hasError = true
@@ -13079,28 +13301,37 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 				return false
 			}
 		}
-		gotRet := "void"
-		if len(e.Sig.ReturnTypes) > 1 {
-			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' returns multiple values; contract '%s' needs one result (line %d)\n", target, m.Name, contract, line)
+		wantRets := m.ReturnTypes
+		if len(wantRets) == 0 {
+			wantRets = []string{m.ReturnType}
+		}
+		gotRets := e.Sig.ReturnTypes
+		if len(gotRets) == 0 {
+			gotRets = []string{"void"}
+		}
+		if len(gotRets) != len(wantRets) {
+			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' returns %d value(s); contract '%s' requires %d (line %d)\n", target, m.Name, len(gotRets), contract, len(wantRets), line)
 			gen.hasError = true
 			return false
 		}
-		if len(e.Sig.ReturnTypes) == 1 {
-			gotRet = e.Sig.ReturnTypes[0]
-		}
-		if contractTypeKey(gotRet) != contractTypeKey(m.ReturnType) {
-			fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' returns %s; contract '%s' requires %s (line %d)\n",
-				target, m.Name, gotRet, contract, m.ReturnType, line)
-			gen.hasError = true
-			return false
+		for i := range wantRets {
+			if contractTypeKey(gotRets[i]) != contractTypeKey(wantRets[i]) {
+				fmt.Fprintf(os.Stderr, "error: type '%s' method '%s' result %d is %s; contract '%s' requires %s (line %d)\n",
+					target, m.Name, i+1, gotRets[i], contract, wantRets[i], line)
+				gen.hasError = true
+				return false
+			}
 		}
 	}
 
 	cContract := gen.mapType(contract)
 	cTarget := gen.mapType(target)
+	ctor := contractCtorName(contract, target)
+	// Default thunks call the constructor, so its prototype must exist even
+	// though the constructor body is emitted below.
+	gen.funcForwardDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v);\n")
 	for _, m := range cd.Methods {
 		e := methods[m.Name]
-		fnName := e.Sig.Name
 		wrapper := "__ahoy_contract_" + cIdent(contract) + "_" + cIdent(target) + "_" + cIdent(m.Name)
 		var params []string
 		var args []string
@@ -13112,12 +13343,17 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 		if len(params) > 0 {
 			paramList += ", " + strings.Join(params, ", ")
 		}
+		multiRet := len(m.ReturnTypes) > 1
+		contractRetC := ""
 		retC := gen.mapType(m.ReturnType)
-		call := fnName + "(*(" + cTarget + "*)__env"
-		if len(args) > 0 {
-			call += ", " + strings.Join(args, ", ")
+		if multiRet {
+			contractRetC = m.ReturnStruct
+			if contractRetC == "" {
+				contractRetC = ahoy.MangleMethodName(contract, m.Name) + "_return"
+			}
+			retC = gen.mapType(contractRetC)
 		}
-		call += ")"
+
 		gen.funcDecls.WriteString("static ")
 		gen.funcDecls.WriteString(retC)
 		gen.funcDecls.WriteString(" ")
@@ -13125,31 +13361,78 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 		gen.funcDecls.WriteString("(")
 		gen.funcDecls.WriteString(paramList)
 		gen.funcDecls.WriteString(") { ")
-		if retC != "void" {
-			gen.funcDecls.WriteString("return ")
+		if e == nil || e.Sig == nil || e.Info == nil || e.Info.Associated {
+			// Default body: build the contract table over the receiver and
+			// call the contract-level default function. The table is a value;
+			// no allocation and no lifetime of its own.
+			defName := m.DefaultName
+			if defName == "" {
+				defName = ahoy.MangleMethodName(contract, m.Name) + "__default"
+			}
+			gen.funcDecls.WriteString(cContract + " __self = " + ctor + "((" + cTarget + "*)__env); ")
+			if retC != "void" {
+				gen.funcDecls.WriteString("return ")
+			}
+			gen.funcDecls.WriteString(defName)
+			gen.funcDecls.WriteString("(__self")
+			for _, arg := range args {
+				gen.funcDecls.WriteString(", ")
+				gen.funcDecls.WriteString(arg)
+			}
+			gen.funcDecls.WriteString("); }\n")
+			continue
 		}
-		gen.funcDecls.WriteString(call)
-		gen.funcDecls.WriteString("; }\n")
+
+		fnName := e.Sig.Name
+		call := fnName + "(*(" + cTarget + "*)__env"
+		if e.Info.Pointer {
+			// Pointer receiver methods take the receiver address directly;
+			// the table's env already is that address.
+			call = fnName + "((" + cTarget + "*)__env"
+		}
+		if len(args) > 0 {
+			call += ", " + strings.Join(args, ", ")
+		}
+		call += ")"
+		if multiRet {
+			// The target method returns its own generated _return struct;
+			// copy the fields into the contract method's return struct.
+			targetRet := fnName + "_return"
+			gen.funcDecls.WriteString("{ " + targetRet + " __v = " + call + "; " + retC + " __r; ")
+			for i := range m.ReturnTypes {
+				gen.funcDecls.WriteString("__r.ret" + strconv.Itoa(i) + " = __v.ret" + strconv.Itoa(i) + "; ")
+			}
+			gen.funcDecls.WriteString("return __r; } }\n")
+		} else {
+			if retC != "void" {
+				gen.funcDecls.WriteString("return ")
+			}
+			gen.funcDecls.WriteString(call)
+			gen.funcDecls.WriteString("; }\n")
+		}
 	}
 
 	if gen.contractGenerated[contract] == nil {
 		gen.contractGenerated[contract] = make(map[string]bool)
 	}
 	gen.contractGenerated[contract][target] = true
-	ctor := contractCtorName(contract, target)
-	gen.funcForwardDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v);\n")
+	vtableName := cContract + "VTable"
+	vtableVar := "__ahoy_vtable_" + cIdent(contract) + "_" + cIdent(target)
+	gen.funcDecls.WriteString("static const " + vtableName + " " + vtableVar + " = {\n")
+	for _, m := range cd.Methods {
+		wrapper := "__ahoy_contract_" + cIdent(contract) + "_" + cIdent(target) + "_" + cIdent(m.Name)
+		gen.funcDecls.WriteString("    (void(*)(void))")
+		gen.funcDecls.WriteString(wrapper)
+		gen.funcDecls.WriteString(",\n")
+	}
+	gen.funcDecls.WriteString("};\n")
 	gen.funcDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v) {\n")
 	gen.funcDecls.WriteString("    ")
 	gen.funcDecls.WriteString(cContract)
 	gen.funcDecls.WriteString(" __t;\n")
-	for _, m := range cd.Methods {
-		wrapper := "__ahoy_contract_" + cIdent(contract) + "_" + cIdent(target) + "_" + cIdent(m.Name)
-		gen.funcDecls.WriteString("    __t.")
-		gen.funcDecls.WriteString(m.Name)
-		gen.funcDecls.WriteString(" = (AhoyFn){ (void(*)(void))")
-		gen.funcDecls.WriteString(wrapper)
-		gen.funcDecls.WriteString(", __v };\n")
-	}
+	gen.funcDecls.WriteString("    __t.vt = &")
+	gen.funcDecls.WriteString(vtableVar)
+	gen.funcDecls.WriteString(";\n    __t.env = __v;\n")
 	gen.funcDecls.WriteString("    return __t;\n}\n\n")
 	return true
 }
@@ -13708,9 +13991,12 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	}
 
 	// A struct field holding a function value: r.draw_sprite|args| calls
-	// through the stored callback table.
-	if object.Type == ahoy.NODE_IDENTIFIER {
+	// through the stored callback table. This also covers a contract table
+	// reached through a field chain (h.g.greet(...)), since a contract table
+	// is a struct of AhoyFn fields.
+	{
 		objType := strings.TrimPrefix(gen.inferType(object), "struct:")
+		objType = strings.TrimSuffix(objType, "*")
 		if info := gen.structs[objType]; info != nil {
 			for _, f := range info.Fields {
 				fieldType := f.AhoyType
@@ -13718,6 +14004,15 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 					fieldType = f.Type
 				}
 				if f.Name == methodName && ahoy.IsFunctionType(fieldType) {
+					if info.IsContract {
+						gen.generateContractTableCall(object, objType, methodName, fieldType, args)
+						return
+					}
+					// Non-contract callback fields still need a named receiver
+					// unless the expression is a simple access chain.
+					if !isSimpleAccessExpr(object) {
+						break
+					}
 					gen.generateStructCallbackCall(object, methodName, fieldType, args)
 					return
 				}
@@ -13725,8 +14020,8 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		}
 	}
 
-	// Contract constructor: Contract.from(&value) selects the impl by the
-	// argument's type and fills the generated callback table.
+	// Contract constructor: Contract.from(&value) selects the target type
+	// and fills the generated {vtable, env} table.
 	if object.Type == ahoy.NODE_IDENTIFIER && gen.contracts[object.Value] != nil && methodName == "from" {
 		gen.generateContractFrom(object.Value, args, node.Line)
 		return
@@ -13764,11 +14059,11 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	// type) calls an associated function with no receiver. This sits after
 	// callback fields and C namespaces so existing programs keep their exact
 	// behavior; builtins below only see calls no user method claims.
-	if mangled, withRecv, ok := gen.resolveUserMethod(node); ok {
+	if mangled, withRecv, pointerRecv, ok := gen.resolveUserMethod(node); ok {
 		gen.output.WriteString(mangled)
 		gen.output.WriteString("(")
 		if withRecv {
-			gen.generateNode(object)
+			gen.emitMethodReceiver(object, pointerRecv)
 			if len(args.Children) > 0 {
 				gen.output.WriteString(", ")
 			}
@@ -13781,6 +14076,22 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		}
 		gen.output.WriteString(")")
 		return
+	}
+
+	// Explicit sum destructor: m.destroy() frees the payload fields of the
+	// active variant (strings, arrays, dicts, buffers, nested sums). A user
+	// method named destroy on the sum wins above; this is the generated
+	// fallback that makes aggregate payload ownership manageable.
+	if methodName == "destroy" {
+		recvType := strings.TrimSuffix(strings.TrimPrefix(gen.inferType(object), "struct:"), "*")
+		if gen.sumStructs[recvType] {
+			gen.generateSumDestroyCall(object, recvType)
+			return
+		}
+		if info := gen.structs[recvType]; info != nil && !info.IsContract && !gen.soaStructs[recvType] {
+			gen.generateStructDestroyCall(object, recvType)
+			return
+		}
 	}
 
 	// Non-owning views: xs.view(lo, hi) creates an AhoyView over the array
@@ -14305,13 +14616,262 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 
 // generateStructCallbackCall calls a function-typed struct field:
 // ((ret(*)(void*,params))obj.field.fn)(obj.field.env, args...).
+// generateSumDestroyCall emits `m.destroy()` for a generated sum type.
+func (gen *CodeGenerator) generateSumDestroyCall(object *ahoy.ASTNode, sumName string) {
+	gen.ensureSumDestroy(sumName)
+	helper := "AhoyDestroy_" + cIdent(sumName)
+	gen.output.WriteString(helper)
+	gen.output.WriteString("(")
+	if strings.HasSuffix(ahoy.NormalizeReceiverType(gen.inferType(object)), "*") {
+		gen.generateNode(object)
+	} else {
+		gen.output.WriteString("&(")
+		gen.generateNode(object)
+		gen.output.WriteString(")")
+	}
+	gen.output.WriteString(")")
+}
+
+// ensureSumDestroy emits the active-variant destructor for one sum type.
+func (gen *CodeGenerator) ensureSumDestroy(sumName string) {
+	if gen.sumDestroyGenerated[sumName] {
+		return
+	}
+	gen.sumDestroyGenerated[sumName] = true
+	cName := gen.mapType(sumName)
+	helper := "AhoyDestroy_" + cIdent(sumName)
+	gen.funcForwardDecls.WriteString("void " + helper + "(" + cName + "* p);\n")
+
+	variants := gen.sumVariants[sumName]
+	names := make([]string, 0, len(variants))
+	for v := range variants {
+		names = append(names, v)
+	}
+	sort.Strings(names)
+
+	// Emit nested destructors before opening this function: they append to
+	// the same builder, and emitting them mid-body would nest C functions.
+	for _, variant := range names {
+		for _, field := range variants[variant] {
+			ft := strings.TrimSpace(field.Type)
+			if strings.HasSuffix(ft, "*") {
+				continue
+			}
+			if gen.sumStructs[ft] {
+				gen.ensureSumDestroy(ft)
+			} else if gen.soaStructs[ft] {
+				gen.ensureSoaDestroyHelper(ft)
+			} else if info := gen.structs[ft]; info != nil && !info.IsContract {
+				gen.ensureStructDestroy(ft)
+			}
+		}
+	}
+
+	gen.destroyDecls.WriteString("void " + helper + "(" + cName + "* p) {\n")
+	gen.destroyDecls.WriteString("    if (!p) return;\n")
+	gen.destroyDecls.WriteString("    switch (p->kind) {\n")
+	for _, variant := range names {
+		gen.destroyDecls.WriteString("    case " + cIdent(sumName) + "Kind_" + cIdent(variant) + ": {\n")
+		for _, field := range variants[variant] {
+			ft := strings.TrimSpace(field.Type)
+			switch {
+			case isStringLikeType(ft):
+				gen.destroyDecls.WriteString("        if (p->" + field.Name + ") { free(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+			case strings.HasPrefix(ft, "array") || ft == "AhoyArray*":
+				gen.destroyDecls.WriteString("        if (p->" + field.Name + ") { for (int __i = 0; __i < p->" + field.Name + "->length; __i++) { if (p->" + field.Name + "->types && p->" + field.Name + "->types[__i] == AHOY_TYPE_FLOAT && p->" + field.Name + "->data[__i]) free((void*)p->" + field.Name + "->data[__i]); } free(p->" + field.Name + "->data); free(p->" + field.Name + "->types); free(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+			case strings.HasPrefix(ft, "dict"):
+				gen.destroyDecls.WriteString("        if (p->" + field.Name + ") { freeHashMap(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+			case strings.HasPrefix(ft, "buffer["):
+				gen.destroyDecls.WriteString("        if (p->" + field.Name + ") { free(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+			case gen.sumStructs[strings.TrimSuffix(ft, "*")] && !strings.HasSuffix(ft, "*"):
+				nested := strings.TrimSuffix(ft, "*")
+				gen.ensureSumDestroy(nested)
+				gen.destroyDecls.WriteString("        AhoyDestroy_" + cIdent(nested) + "(&p->" + field.Name + ");\n")
+			case gen.soaStructs[ft]:
+				gen.ensureSoaDestroyHelper(ft)
+				gen.useSoa = true
+				gen.destroyDecls.WriteString("        ahoy_soa_" + cIdent(gen.mapType(ft)) + "_destroy(&p->" + field.Name + ");\n")
+			case gen.structs[ft] != nil && !gen.structs[ft].IsContract:
+				gen.ensureStructDestroy(ft)
+				gen.destroyDecls.WriteString("        AhoyDestroy_" + cIdent(ft) + "(&p->" + field.Name + ");\n")
+			}
+		}
+		gen.destroyDecls.WriteString("        break;\n")
+		gen.destroyDecls.WriteString("    }\n")
+	}
+	gen.destroyDecls.WriteString("    default: break;\n")
+	gen.destroyDecls.WriteString("    }\n")
+	gen.destroyDecls.WriteString("}\n\n")
+}
+
+// generateStructDestroyCall emits `s.destroy()` for a user struct.
+func (gen *CodeGenerator) generateStructDestroyCall(object *ahoy.ASTNode, structName string) {
+	gen.ensureStructDestroy(structName)
+	helper := "AhoyDestroy_" + cIdent(structName)
+	gen.output.WriteString(helper)
+	gen.output.WriteString("(")
+	if strings.HasSuffix(ahoy.NormalizeReceiverType(gen.inferType(object)), "*") {
+		gen.generateNode(object)
+	} else {
+		gen.output.WriteString("&(")
+		gen.generateNode(object)
+		gen.output.WriteString(")")
+	}
+	gen.output.WriteString(")")
+}
+
+// ensureStructDestroy emits a deep destructor for a user struct. It mirrors
+// the sum destructor: strings, containers, nested sums and nested structs are
+// released; pointer fields are left alone (their ownership is unknown).
+func (gen *CodeGenerator) ensureStructDestroy(structName string) {
+	if gen.structDestroyGenerated[structName] {
+		return
+	}
+	info := gen.structs[structName]
+	if info == nil || info.IsContract {
+		return
+	}
+	gen.structDestroyGenerated[structName] = true
+	cName := gen.mapType(structName)
+	helper := "AhoyDestroy_" + cIdent(structName)
+	gen.funcForwardDecls.WriteString("void " + helper + "(" + cName + "* p);\n")
+
+	// Nested helpers first; see ensureSumDestroy.
+	for _, field := range info.Fields {
+		ft := strings.TrimSpace(field.AhoyType)
+		if ft == "" {
+			ft = strings.TrimSpace(field.Type)
+		}
+		if strings.HasSuffix(ft, "*") {
+			continue
+		}
+		if gen.sumStructs[ft] {
+			gen.ensureSumDestroy(ft)
+		} else if gen.soaStructs[ft] {
+			gen.ensureSoaDestroyHelper(ft)
+		} else if fi := gen.structs[ft]; fi != nil && !fi.IsContract {
+			gen.ensureStructDestroy(ft)
+		}
+	}
+
+	gen.destroyDecls.WriteString("void " + helper + "(" + cName + "* p) {\n")
+	gen.destroyDecls.WriteString("    if (!p) return;\n")
+	for _, field := range info.Fields {
+		if field.IsStatic {
+			continue
+		}
+		ft := strings.TrimSpace(field.AhoyType)
+		if ft == "" {
+			ft = strings.TrimSpace(field.Type)
+		}
+		switch {
+		case strings.HasSuffix(ft, "*") || ahoy.IsFunctionType(ft):
+			continue
+		case isStringLikeType(ft):
+			// A struct string field may borrow a literal, a parameter, or
+			// another owner's buffer. Unlike sum payload strings (which the
+			// constructor duplicates), it is not safe to free blindly here;
+			// normal string ownership/teardown handles it.
+			continue
+		case strings.HasPrefix(ft, "array") || ft == "AhoyArray*":
+			gen.destroyDecls.WriteString("    if (p->" + field.Name + ") { for (int __i = 0; __i < p->" + field.Name + "->length; __i++) { if (p->" + field.Name + "->types && p->" + field.Name + "->types[__i] == AHOY_TYPE_FLOAT && p->" + field.Name + "->data[__i]) free((void*)p->" + field.Name + "->data[__i]); } free(p->" + field.Name + "->data); free(p->" + field.Name + "->types); free(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+		case strings.HasPrefix(ft, "dict"):
+			gen.destroyDecls.WriteString("    if (p->" + field.Name + ") { freeHashMap(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+		case strings.HasPrefix(ft, "buffer["):
+			gen.destroyDecls.WriteString("    if (p->" + field.Name + ") { free(p->" + field.Name + "); p->" + field.Name + " = NULL; }\n")
+		case gen.sumStructs[ft]:
+			gen.ensureSumDestroy(ft)
+			gen.destroyDecls.WriteString("    AhoyDestroy_" + cIdent(ft) + "(&p->" + field.Name + ");\n")
+		case gen.soaStructs[ft]:
+			gen.ensureSoaDestroyHelper(ft)
+			gen.useSoa = true
+			gen.destroyDecls.WriteString("    ahoy_soa_" + cIdent(gen.mapType(ft)) + "_destroy(&p->" + field.Name + ");\n")
+		case gen.structs[ft] != nil && !gen.structs[ft].IsContract:
+			gen.ensureStructDestroy(ft)
+			gen.destroyDecls.WriteString("    AhoyDestroy_" + cIdent(ft) + "(&p->" + field.Name + ");\n")
+		}
+	}
+	gen.destroyDecls.WriteString("}\n\n")
+}
+
+// contractMethodReturnInfo recognizes a multi-result contract method call used
+// on the right of a tuple assignment.
+func (gen *CodeGenerator) contractMethodReturnInfo(call *ahoy.ASTNode) ([]string, string, bool) {
+	if call == nil || call.Type != ahoy.NODE_METHOD_CALL || len(call.Children) == 0 {
+		return nil, "", false
+	}
+	recvType := strings.TrimSuffix(strings.TrimPrefix(call.RecvType, "struct:"), "*")
+	if recvType == "" {
+		recvType = strings.TrimSuffix(strings.TrimPrefix(gen.inferType(call.Children[0]), "struct:"), "*")
+	}
+	cd := gen.contracts[recvType]
+	if cd == nil {
+		return nil, "", false
+	}
+	for _, m := range cd.Methods {
+		if m.Name != call.Value || len(m.ReturnTypes) < 2 {
+			continue
+		}
+		st := m.ReturnStruct
+		if st == "" {
+			st = ahoy.MangleMethodName(recvType, m.Name) + "_return"
+		}
+		return m.ReturnTypes, st, true
+	}
+	return nil, "", false
+}
+
+// generateContractTableCall emits a call through the fat contract table:
+// ((Ret (*)(void*, params))obj.vt->method)(obj.env, args...).
+func (gen *CodeGenerator) generateContractTableCall(object *ahoy.ASTNode, contractName, methodName, funcType string, args *ahoy.ASTNode) {
+	params, ret, _ := ahoy.ParseFunctionType(funcType)
+	paramList := "void*"
+	for _, p := range params {
+		paramList += ", " + gen.mapType(p)
+	}
+	obj := gen.bufferedNode(object)
+	ptr := strings.HasSuffix(strings.TrimPrefix(gen.inferType(object), "struct:"), "*")
+	gen.output.WriteString("((")
+	gen.output.WriteString(gen.mapType(ret))
+	gen.output.WriteString("(*)(")
+	gen.output.WriteString(paramList)
+	gen.output.WriteString("))")
+	gen.output.WriteString(obj)
+	if ptr {
+		gen.output.WriteString("->vt->")
+	} else {
+		gen.output.WriteString(".vt->")
+	}
+	gen.output.WriteString(methodName)
+	gen.output.WriteString(")(")
+	gen.output.WriteString(obj)
+	if ptr {
+		gen.output.WriteString("->env")
+	} else {
+		gen.output.WriteString(".env")
+	}
+	for _, arg := range args.Children {
+		gen.output.WriteString(", ")
+		gen.generateNode(arg)
+	}
+	gen.output.WriteString(")")
+}
+
+func isSimpleAccessExpr(node *ahoy.ASTNode) bool {
+	switch node.Type {
+	case ahoy.NODE_IDENTIFIER, ahoy.NODE_MEMBER_ACCESS, ahoy.NODE_ARRAY_ACCESS, ahoy.NODE_DICT_ACCESS:
+		return true
+	}
+	return false
+}
+
 func (gen *CodeGenerator) generateStructCallbackCall(object *ahoy.ASTNode, fieldName, funcType string, args *ahoy.ASTNode) {
 	params, ret, _ := ahoy.ParseFunctionType(funcType)
 	paramList := "void*"
 	for _, p := range params {
 		paramList += ", " + gen.mapType(p)
 	}
-	obj := object.Value
+	obj := gen.bufferedNode(object)
 	gen.output.WriteString("((")
 	gen.output.WriteString(gen.mapType(ret))
 	gen.output.WriteString("(*)(")
@@ -16619,6 +17179,14 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		return "struct"
 	case ahoy.NODE_CALL:
+		// A variable holding a function value returns that value's declared
+		// result type. Without this, `f: fn|string|->string = g.greet` and
+		// `s: f("bob")` inferred int and truncated the pointer.
+		if t, ok := gen.functionValueType(node.Value); ok {
+			if _, ret, ok := ahoy.ParseFunctionType(t); ok && ret != "" {
+				return ret
+			}
+		}
 		// Reflection builtins fold to literals; give them their real type so
 		// a folded string is not printed through %d.
 		if rt := ahoy.ReflectionReturnType(node.Value); rt != "" {
@@ -16882,9 +17450,11 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 
 		// A callback-table field (r.draw_sprite|...|) returns the field's own
-		// return type.
-		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
+		// return type. Also covers a contract table reached through a field
+		// chain (h.g.greet(...)).
+		if len(node.Children) > 0 {
 			objType := strings.TrimPrefix(gen.inferType(node.Children[0]), "struct:")
+			objType = strings.TrimSuffix(objType, "*")
 			if info := gen.structs[objType]; info != nil {
 				for _, f := range info.Fields {
 					ft := f.AhoyType
@@ -16904,7 +17474,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		// return type. This mirrors the generateMethodCall dispatch order
 		// (callback fields first, then the method table).
 		if len(node.Children) > 1 {
-			if mangled, _, ok := gen.resolveUserMethod(node); ok {
+			if mangled, _, _, ok := gen.resolveUserMethod(node); ok {
 				if types, exists := gen.functionReturnTypes[mangled]; exists && len(types) > 0 {
 					return types[0]
 				}
@@ -18767,6 +19337,8 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 	var callNode *ahoy.ASTNode
 	funcName := ""
 	isMultiCall := false
+	var contractRetTypes []string
+	var contractRetStruct string
 	if len(rightSide.Children) == 1 {
 		callNode = rightSide.Children[0]
 		funcName = callNode.Value
@@ -18775,6 +19347,12 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 			if nsPath := ahoy.StdlibNamespaceFromNode(callNode.Children[0]); nsPath != "" {
 				if canonical, ok := ahoy.StdlibNamespaceFunction(nsPath, funcName); ok {
 					funcName = canonical
+					isMultiCall = true
+				}
+			}
+			if !isMultiCall {
+				if rets, st, ok := gen.contractMethodReturnInfo(callNode); ok {
+					contractRetTypes, contractRetStruct = rets, st
 					isMultiCall = true
 				}
 			}
@@ -18789,11 +19367,16 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 		gen.writeIndent()
 		// Special case: read_json uses json_read_return struct
 		structName := funcName
-		if funcName == "read_json" {
+		if contractRetStruct != "" {
+			structName = contractRetStruct
+		} else if funcName == "read_json" {
 			structName = "json_read"
 		}
 		gen.output.WriteString(structName)
-		gen.output.WriteString("_return ")
+		if contractRetStruct == "" {
+			gen.output.WriteString("_return")
+		}
+		gen.output.WriteString(" ")
 		gen.output.WriteString(tempVar)
 		gen.output.WriteString(" = ")
 		gen.generateNode(callNode)
@@ -18860,6 +19443,16 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 					}
 					// Register the declared type so later uses (print,
 					// f-strings, assignment checks) do not fall back to int.
+					if gen.functionVars != nil {
+						gen.functionVars[target.Value] = inferredType
+						gen.declaredFunctionVars[target.Value] = true
+					} else {
+						gen.variables[target.Value] = inferredType
+						gen.declaredGlobalVars[target.Value] = true
+					}
+				} else if contractRetTypes != nil && i < len(contractRetTypes) {
+					inferredType = contractRetTypes[i]
+					cType = gen.mapType(inferredType)
 					if gen.functionVars != nil {
 						gen.functionVars[target.Value] = inferredType
 						gen.declaredFunctionVars[target.Value] = true
@@ -18972,15 +19565,27 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 	for i, target := range leftSide.Children {
 		if i < len(temps) {
 			gen.writeIndent()
-			// Check if variable needs to be declared
-			existsInFunc := false
-			existsGlobal := false
+			// Check if variable needs to be declared. Mirror the
+			// multi-call path above: a name is only usable without a fresh
+			// C declaration when it is still visible in an open scope.
+			// Registering it in functionVars alone is not enough - the
+			// normal assignment path consults declaredFunctionVars and the
+			// scope stack, so without those marks a later `x = value`
+			// emitted `double x = value;` inside its block, shadowing the
+			// original (the swarm horde never moved because dx/dz were
+			// written to those shadows).
+			existsInCurrentScope := false
 			if gen.functionVars != nil {
-				_, existsInFunc = gen.functionVars[target.Value]
+				_, existsInCurrentScope = gen.functionVars[target.Value]
+			} else {
+				if gen.currentFunction == "" {
+					_, existsInCurrentScope = gen.declaredGlobalVars[target.Value]
+				}
 			}
-			_, existsGlobal = gen.variables[target.Value]
+			needsRedeclare := existsInCurrentScope && !gen.nameVisibleInOpenScope(target.Value)
 
-			if !existsInFunc && !existsGlobal {
+			if !existsInCurrentScope || needsRedeclare {
+				gen.markDeclaredInCurrentScope(target.Value)
 				// Need to declare variable - infer type from temp
 				tempType := gen.inferType(rightSide.Children[i])
 				cType := gen.mapType(tempType)
@@ -18988,8 +19593,14 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString(" ")
 				if gen.functionVars != nil {
 					gen.functionVars[target.Value] = tempType
+					gen.declaredFunctionVars[target.Value] = true
+					if gen.indent > 1 {
+						gen.nestedScopeVars[target.Value] = true
+						gen.varDeclIndent[target.Value] = gen.indent
+					}
 				} else {
 					gen.variables[target.Value] = tempType
+					gen.declaredGlobalVars[target.Value] = true
 				}
 			}
 			gen.output.WriteString(target.Value)
@@ -19086,12 +19697,37 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 
 	// Generate base struct - write to structDecls instead of output
 	// cStructName already declared above
+	isContract := node.DataType == "contract"
 	structInfo := &StructInfo{
-		Name:   structName,
-		Fields: make([]StructField, 0),
+		Name:       structName,
+		Fields:     make([]StructField, 0),
+		IsContract: isContract,
 	}
 
-	gen.structDecls.WriteString("typedef struct {\n")
+	if isContract {
+		// A contract table is a fat pointer: one shared static vtable per
+		// (contract, target) pair plus the borrowed receiver. Method fields
+		// stay in StructInfo as metadata for calls and conformance.
+		vtableName := cStructName + "VTable"
+		gen.structDecls.WriteString("typedef struct ")
+		gen.structDecls.WriteString(vtableName)
+		gen.structDecls.WriteString(" {\n")
+		for _, field := range baseFields {
+			gen.structDecls.WriteString("    void (*")
+			gen.structDecls.WriteString(field.Value)
+			gen.structDecls.WriteString(")(void);\n")
+		}
+		gen.structDecls.WriteString("} ")
+		gen.structDecls.WriteString(vtableName)
+		gen.structDecls.WriteString(";\n\n")
+		gen.structDecls.WriteString("typedef struct {\n    const ")
+		gen.structDecls.WriteString(vtableName)
+		gen.structDecls.WriteString("* vt;\n    void* env;\n} ")
+		gen.structDecls.WriteString(cStructName)
+		gen.structDecls.WriteString(";\n\n")
+	} else {
+		gen.structDecls.WriteString("typedef struct {\n")
+	}
 
 	// Track static fields separately - they will be generated as global variables
 	var staticFields []*ahoy.ASTNode
@@ -19104,11 +19740,13 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		}
 
 		fieldType := gen.mapType(field.DataType)
-		gen.structDecls.WriteString("    ")
-		gen.structDecls.WriteString(fieldType)
-		gen.structDecls.WriteString(" ")
-		gen.structDecls.WriteString(field.Value)
-		gen.structDecls.WriteString(";\n")
+		if !isContract {
+			gen.structDecls.WriteString("    ")
+			gen.structDecls.WriteString(fieldType)
+			gen.structDecls.WriteString(" ")
+			gen.structDecls.WriteString(field.Value)
+			gen.structDecls.WriteString(";\n")
+		}
 
 		// Track field info with default value
 		defaultValue := gen.generateDefaultValue(field.DefaultValue)
@@ -19122,9 +19760,11 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		})
 	}
 
-	gen.structDecls.WriteString("} ")
-	gen.structDecls.WriteString(cStructName)
-	gen.structDecls.WriteString(";\n\n")
+	if !isContract {
+		gen.structDecls.WriteString("} ")
+		gen.structDecls.WriteString(cStructName)
+		gen.structDecls.WriteString(";\n\n")
+	}
 
 	// A heap allocator for the struct: `ahoy_alloc_NodeVis()` returns a
 	// NodeVis* with the struct's declared field defaults applied. A struct
@@ -19189,19 +19829,43 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.funcForwardDecls.WriteString("(")
 	gen.funcForwardDecls.WriteString(cStructName)
 	gen.funcForwardDecls.WriteString("* p);\n")
-	gen.funcDecls.WriteString("void ")
-	gen.funcDecls.WriteString(releaseName)
-	gen.funcDecls.WriteString("(")
-	gen.funcDecls.WriteString(cStructName)
-	gen.funcDecls.WriteString("* p) { if (p == NULL) return; AhoyPoolSlot_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("* __s = (AhoyPoolSlot_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("*)p; __s->next = AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("; AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" = __s; }\n")
+	var release strings.Builder
+	release.WriteString("void ")
+	release.WriteString(releaseName)
+	release.WriteString("(")
+	release.WriteString(cStructName)
+	release.WriteString("* p) { if (p == NULL) return; ")
+	// A pooled slot is recycled, not freed: any heap value its default
+	// initializer malloc'd must be released first or it leaks on every
+	// recycle (spawn-heavy games churn thousands of components). Only free
+	// fields whose generated default actually allocates — strings with a
+	// static "" default and borrowed pointers stay untouched.
+	for _, f := range structInfo.Fields {
+		if !strings.Contains(f.DefaultValue, "malloc(") {
+			continue
+		}
+		fieldExpr := "p->" + f.Name
+		switch {
+		case strings.HasPrefix(f.AhoyType, "array") || f.AhoyType == "AhoyArray*":
+			fmt.Fprintf(&release,
+				"if (%s) { for (int __i=0; __i<%s->length; __i++) { if (%s->types && (%s->types[__i]==AHOY_TYPE_STRING || %s->types[__i]==AHOY_TYPE_FLOAT) && %s->data[__i]) free((void*)%s->data[__i]); } free(%s->data); free(%s->types); free(%s); } ",
+				fieldExpr, fieldExpr, fieldExpr, fieldExpr, fieldExpr, fieldExpr, fieldExpr, fieldExpr, fieldExpr, fieldExpr)
+		case strings.HasPrefix(f.AhoyType, "buffer["):
+			fmt.Fprintf(&release, "if (%s) free(%s); ", fieldExpr, fieldExpr)
+		case isStringLikeType(f.AhoyType):
+			fmt.Fprintf(&release, "if (%s && %s[0]) free(%s); ", fieldExpr, fieldExpr, fieldExpr)
+		}
+	}
+	release.WriteString("AhoyPoolSlot_")
+	release.WriteString(poolSuffix)
+	release.WriteString("* __s = (AhoyPoolSlot_")
+	release.WriteString(poolSuffix)
+	release.WriteString("*)p; __s->next = AhoyPoolFree_")
+	release.WriteString(poolSuffix)
+	release.WriteString("; AhoyPoolFree_")
+	release.WriteString(poolSuffix)
+	release.WriteString(" = __s; }\n")
+	gen.funcDecls.WriteString(release.String())
 	gen.funcForwardDecls.WriteString(cStructName)
 	gen.funcForwardDecls.WriteString("* ")
 	gen.funcForwardDecls.WriteString(allocName)
@@ -19443,6 +20107,17 @@ func (gen *CodeGenerator) getTypeDefault(cType string) string {
 		if strings.HasSuffix(cType, "*") {
 			return "NULL"
 		}
+		// Aggregate value types (user structs, sum payload structs,
+		// contract tables, views, imported C structs) have no scalar zero
+		// spelling. A C compound literal is the universal zero for them;
+		// leaving this empty generated `(M){.field = }` in sum
+		// constructors whenever another variant omitted the field.
+		if cType == "AhoyView" || strings.HasPrefix(cType, "view[") {
+			return "(AhoyView){0}"
+		}
+		if gen.structs[cType] != nil || gen.cTypeDefinitions[cType] {
+			return "(" + cType + "){0}"
+		}
 		return ""
 	}
 }
@@ -19604,6 +20279,42 @@ func (gen *CodeGenerator) generateMemberAccess(node *ahoy.ASTNode) {
 
 	// Check if object is a HashMap (anonymous object) - need special handling
 	objectType := gen.inferType(object)
+
+	// Lifting a contract method out as a function value: bind the vtable
+	// entry and the table's env into an AhoyFn. The vtable thunks already use
+	// the (void* env, params...) ABI, so the pair is directly callable.
+	{
+		ct := strings.TrimSuffix(strings.TrimPrefix(objectType, "struct:"), "*")
+		if info := gen.structs[ct]; info != nil && info.IsContract {
+			for _, f := range info.Fields {
+				ft := f.AhoyType
+				if ft == "" {
+					ft = f.Type
+				}
+				if f.Name == memberName && ahoy.IsFunctionType(ft) {
+					obj := gen.bufferedNode(object)
+					ptr := strings.HasSuffix(objectType, "*")
+					gen.output.WriteString("(AhoyFn){ (void(*)(void))")
+					gen.output.WriteString(obj)
+					if ptr {
+						gen.output.WriteString("->vt->")
+					} else {
+						gen.output.WriteString(".vt->")
+					}
+					gen.output.WriteString(memberName)
+					gen.output.WriteString(", ")
+					gen.output.WriteString(obj)
+					if ptr {
+						gen.output.WriteString("->env")
+					} else {
+						gen.output.WriteString(".env")
+					}
+					gen.output.WriteString(" }")
+					return
+				}
+			}
+		}
+	}
 
 	// Check if this is JSON object access
 	if objectType == "AhoyJSON*" || objectType == "json" {
@@ -21539,6 +22250,20 @@ func (gen *CodeGenerator) writeStructHelperFunctions() {
 
 		cStructName := toCStructName(structInfo.Name)
 		funcName := toCFuncName(structInfo.Name)
+		if structInfo.IsContract {
+			// Contract tables store {vtable, env}; there are no named method
+			// fields to print. Keep the helper valid for generic printers.
+			gen.funcDecls.WriteString("\n// Print helper for ")
+			gen.funcDecls.WriteString(structInfo.Name)
+			gen.funcDecls.WriteString("\nchar* print_struct_helper_")
+			gen.funcDecls.WriteString(funcName)
+			gen.funcDecls.WriteString("(")
+			gen.funcDecls.WriteString(cStructName)
+			gen.funcDecls.WriteString(" obj) { (void)obj; return strdup(\"")
+			gen.funcDecls.WriteString(structInfo.Name)
+			gen.funcDecls.WriteString("{...}\"); }\n")
+			continue
+		}
 		gen.funcDecls.WriteString("\n// Print helper for ")
 		gen.funcDecls.WriteString(structInfo.Name)
 		gen.funcDecls.WriteString("\n")

@@ -98,6 +98,8 @@ func normaliseSpacing(line string) string {
 	// struct:soa / struct:json / enum:int keep the mode colon tight.
 	tightModeColon := strings.HasPrefix(strings.TrimSpace(code), "struct:") ||
 		strings.HasPrefix(strings.TrimSpace(code), "enum:")
+	// Pointer receiver headers keep `Type*` tight: @ (self Type*) name ...
+	receiverHeader := strings.HasPrefix(strings.TrimSpace(code), "@ (")
 
 	var b strings.Builder
 	b.Grow(len(line) + 8)
@@ -206,6 +208,12 @@ func normaliseSpacing(line string) string {
 		// A binary operator gets one space on each side when a left operand
 		// precedes it; otherwise it is unary or part of a pointer type. A
 		// compound assignment keeps its operator and equals together.
+		if ch == '*' && receiverHeader {
+			trimTrailingSpace(&b)
+			b.WriteRune('*')
+			pendingSpace = false
+			continue
+		}
 		if isBinaryOperatorCandidate(ch) && isOperandEnd(lastNonSpaceRune(&b)) {
 			ensureSpace()
 			b.WriteRune(ch)
@@ -482,8 +490,17 @@ func opensBlock(text string) bool {
 	if strings.HasPrefix(trimmed, "@") {
 		return endsWithSignatureColon(trimmed)
 	}
-	for _, keyword := range []string{"struct ", "struct:", "enum ", "type ", "when ", "contract ", "impl "} {
+	// Contract method default body: `note || string:` opens a block.
+	if isContractMethodHeader(trimmed) {
+		return true
+	}
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "type ", "when ", "contract ", "sum "} {
 		if strings.HasPrefix(trimmed, keyword) {
+			// `type Name = T` is an alias/contract-local type, not a block;
+			// only nested declarations `type Name:` open one.
+			if keyword == "type " && !strings.HasSuffix(strings.TrimSpace(trimmed), ":") {
+				continue
+			}
 			return true
 		}
 	}
@@ -508,6 +525,24 @@ func opensBlock(text string) bool {
 func endsWithSignatureColon(text string) bool {
 	idx := signatureColonIndex(text)
 	return idx >= 0 && idx == len([]rune(strings.TrimRight(text, " ")))-1
+}
+
+// isContractMethodHeader reports whether a line is a contract method
+// signature with a default body: `name |params| ret:`. It must not be a
+// normal declaration (`x: fn|...| = ...`), which does not end in the colon.
+func isContractMethodHeader(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" || strings.HasPrefix(t, "@") || !endsWithSignatureColon(t) {
+		return false
+	}
+	if strings.Count(t, "|") < 2 {
+		return false
+	}
+	// A variable declaration/assignment has `=` before the final colon.
+	if i := strings.Index(t, "="); i >= 0 && i < signatureColonIndex(t) {
+		return false
+	}
+	return true
 }
 
 // signatureColonIndex returns the index of the colon that ends a function
@@ -752,7 +787,10 @@ func canCollapse(header string) bool {
 	if strings.HasPrefix(trimmed, "@") {
 		return isConcreteReturnType(functionReturnType(trimmed))
 	}
-	for _, keyword := range []string{"struct ", "struct:", "enum ", "type ", "switch ", "on ", "when ", "loop ", "while ", "until ", "contract ", "impl "} {
+	if isContractMethodHeader(trimmed) {
+		return false
+	}
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "type ", "switch ", "on ", "when ", "loop ", "while ", "until ", "contract ", "sum "} {
 		if strings.HasPrefix(trimmed, keyword) {
 			return false
 		}

@@ -347,3 +347,27 @@ $
 		t.Fatalf("read_json error was not typed as string:\n%s", c)
 	}
 }
+
+// A variant that omits an aggregate payload must still emit a valid zero for
+// that field. This used to generate `.s = ` (empty expression) and fail in C.
+func TestSumAggregatePayloadUsesZeroCompoundLiteral(t *testing.T) {
+	c := generateForTest(t, `program p
+struct S:
+	x: int
+$
+sum M:
+	A|s: S|
+	B
+$
+@ main ||:
+	m: M = M.B()
+	print(m.kind)
+$
+`)
+	if strings.Contains(c, ".s = }") || strings.Contains(c, ".s = ,") {
+		t.Fatalf("aggregate payload default was empty:\n%s", c)
+	}
+	if !strings.Contains(c, ".s = (S){0}") {
+		t.Fatalf("aggregate payload default was not a zero compound literal:\n%s", c)
+	}
+}

@@ -80,7 +80,7 @@ A language designed for games.
 - **F-Strings**: String interpolation with `f"...{var}..."`
 - **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `when` accepts constant expressions
 - **Sum types**: `sum Name:` declares tagged variants with generated constructors and exhaustive `switch` checking (Rust/Swift-style enums with associated data)
-- **Contracts**: `contract Name:` declares a method set; ordinary `@ (recv Type)` receiver methods satisfy it, checked at `Name.from(value)`; the callback table and constructor are generated behind the scenes
+- **Contracts**: `contract Name:` declares a method set; ordinary `@ (recv Type)` receiver methods satisfy it, checked at `Name.from(value)`; a 16-byte `{vtable, env}` value and constructor are generated behind the scenes. Pointer receivers and default method bodies are supported.
 - **Non-owning views**: `view[T]` is a borrowed window into an `array[T]`; `xs.view(lo, hi)` is O(1), bounds-checked, and never copies or frees
 - **Struct-of-arrays**: `struct:soa Particle:` turns every scalar field into a flat growable column (`double*`/`float*`/`int32_t*`/`char**`/struct values) and generates `Particle.new()`, `.push(...)`, `.length()`, `.clear()` and `.destroy()`
 - **Opt-in CPU profiler**: `-profile` builds with gcc `-pg` and prints a gprof top breakdown after the run; normal builds pay nothing
@@ -439,11 +439,13 @@ text: loader|"file.txt"|              ? a direct call through the pointer
 set_load_file_text_callback(loader)    ? or hand the value to a C API
 ```
 
-### Callback Tables (backend contracts)
+### Hand-written callback tables
 
-A struct whose fields are function values is a contract. Each backend fills in
-the same struct, and engine code only calls the fields, so swapping a backend is
-passing a different value:
+A struct whose fields are function values is a manual dispatch table. This is
+the pre-`contract` pattern; `contract` generates the vtable and constructor
+for you (see Contracts below). Each backend fills in the same struct, and
+engine code only calls the fields, so swapping a backend is passing a different
+value:
 
 ```ahoy
 struct Renderer:
@@ -1092,10 +1094,12 @@ $
 ```
 
 A switch can also produce a value (`out: string = switch x: ...`) or be
-returned directly (`return switch x: ...`). A switch over an enum must handle
-every member unless it has a `_:` case — `_:` is both the catch-all and the
-opt-out, Odin style. Missing members produce a warning that names them.
-See [docs/SWITCH_STATEMENT.md](docs/SWITCH_STATEMENT.md) for the full reference.
+returned directly (`return switch x: ...`). A switch over an ordinary enum
+warns when it misses a member unless it has a `_:` case — `_:` is both the
+catch-all and the opt-out, Odin style. A switch over a **sum tag** is stricter:
+a missing variant is an error even with `_:`, so adding a variant reveals
+every incomplete switch. A switch expression may omit `_:` when it is total
+over the enum. See [docs/SWITCH_STATEMENT.md](docs/SWITCH_STATEMENT.md).
 
 ### Compile-time reflection and sum types
 
@@ -1116,8 +1120,13 @@ n: variant_count(Message)   ? 3
 ```
 
 Payloads are declared with definition syntax (`TEXT|text: string|`) and
-constructed with call syntax (`Message.TEXT("hello")`). Arrays of sums support
-`push`, indexing and `pop` into a sum.
+constructed with call syntax (`Message.TEXT("hello")`). Construction is sealed:
+a direct `Message{...}` literal or a `m.kind = ...` write is an error. Arrays of
+sums support `push`, indexing and `pop` into a sum. Sum-tag switches must be
+exhaustive (a `_:` cannot hide a new variant), and inside `on .DATA:` reading
+another variant's payload is rejected. A case may bind its payload directly:
+`on .DATA(data, count):`. Call `m.destroy()` to free the active variant's
+aggregate payload; ordinary structs also get a container/nested `destroy()`.
 
 See [docs/COMPILETIME.md](docs/COMPILETIME.md) for the full reference.
 
@@ -1126,6 +1135,9 @@ See [docs/COMPILETIME.md](docs/COMPILETIME.md) for the full reference.
 ```ahoy
 contract Greeter:
     greet |name: string| string
+    default_note || string:
+        return "(Read more...)"
+    $
 $
 
 struct English:
@@ -1140,8 +1152,16 @@ g: Greeter = Greeter.from(English{prefix: "hi "})   ? table generated
 ```
 
 Receiver methods are checked against the contract at the `from` call; the
-callback table and constructor are generated, not hand-written. Methods can be
-grouped by backend or by operation — there is no impl block.
+vtable, wrapper thunks and constructor are generated, not hand-written. A
+contract value is a 16-byte `{vtable, env}` fat pointer, so a large contract
+table is not copied by value. Methods can be grouped by backend or by
+operation. There is no `impl` block. A receiver may be a pointer
+(`@ (e English*) greet ...`) to mutate the receiver; contract methods with a
+body are defaults and may be omitted by a target. Contracts compose by listing
+other contract names on a bare line (`Draw, Window`), may declare
+`type Item = string` aliases, and may return multiple values
+(`a, b: w.pair(7)`). Constants are ordinary program globals. Tables borrow
+their receiver; returning `Contract.from(local_value)` is rejected.
 
 `view[T]` is a borrowed window into an `array[T]` or a flat SoA column:
 `v: view[int] = xs.view(1, 4)`, `ps.x.view(0, n)`; reads/writes are
@@ -1439,7 +1459,7 @@ ahoy-lang/
 - ✅ **LSP support**: Real-time linting and diagnostics
 - ✅ **Multiple return values**: `return x, y`
 - ✅ **Struct/object syntax**: `<name: "Alice", age: 30>`
-- ✅ **Contracts**: receiver-method conformance checked at `Contract.from(value)`, with a generated callback table
+- ✅ **Contracts**: receiver-method conformance checked at `Contract.from(value)`, with a generated `{vtable, env}` table, pointer receivers and default methods
 - ✅ **Non-owning views**: `view[T]` + `xs.view(lo, hi)`
 - ✅ **Struct-of-arrays**: `struct:soa Name:` with `.new()`, `.push()`, `.length()`, `.clear()`, `.destroy()` and flat column views
 

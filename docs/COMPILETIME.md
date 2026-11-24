@@ -105,17 +105,44 @@ Notes:
   headers. Constructors still use call syntax (`Message.TEXT("hello")`); a
   variant with no payload is called with `()` (`Message.QUIT()`).
 - Payload fields of all variants live in the generated struct, zero-initialized.
-  This keeps autofree simple (every owned field is always a valid value) and
-  keeps the layout plain C. The trade-off is that each value is as large as its
-  largest payload set, not the size of the active variant.
+  The layout is the union of every distinct field, not the largest variant:
+  a sum with four disjoint scalar payloads is four fields wide plus the tag.
+  This keeps autofree simple and keeps the layout plain C, at the cost of
+  over-allocating variants with small payloads. Document and measure it;
+  per-variant payload structs in a union are the compact alternative.
 - Variants may share a field name when the type is identical; it is stored
   once. Reusing a name with a different type is a compile error (the all-fields
   layout cannot represent two types under one name).
+- **Construction is sealed.** `Message{kind: ..., text: ...}` is rejected; use
+  a variant constructor. Assigning `m.kind` directly is an error too. A literal
+  or tag write could pair a tag with the wrong payload, and the all-fields
+  layout has no runtime check for it.
+- **Exhaustiveness is enforced for sum tags.** A `switch m.kind` missing a
+  variant is an error, even if it has a `_:` default: a default must not hide
+  a newly added variant. Ordinary enums keep the warning + `_:` opt-out.
+- A switch **expression** may omit `_:` when it covers every variant. This is
+  how a total variant-to-value mapping is written:
+  `s: string = switch m.kind: on .TEXT: m.text on .DATA: "data" on .QUIT: "quit" $`.
+- **Narrowing and bindings.** Inside `on .DATA:` of `switch m.kind`, reading a
+  field that belongs only to another variant (`m.text`) is an error. Reading
+  the subject's `.kind` is always allowed. A case may also name the payload
+  fields directly: `on .DATA(data, count):` declares `data` and `count` as
+  aliases of `m.data` and `m.count` for that case. The binding count must match
+  the variant's payload exactly. Bindings are only supported in statement
+  switches. This is flow-sensitive; a helper that takes the sum value again
+  has no narrowing.
 - Arrays of sums support `push`, indexing and `pop` into a sum. String payloads
   are duplicated on construction, so array teardown is safe.
-- The generated tag is a real enum, so the enum exhaustiveness check applies
-  to `switch m.kind:` — adding a variant reveals every switch that forgot it.
-- Constructors pair the tag with its payload, so an invalid combination
-  cannot be built. They do not stop you reading an inactive field; that is a
-  deliberate limitation of the all-fields layout.
+- Aggregate payloads constructed inline (`Msg.DATA([1,2,3], 3)`) are not freed
+  automatically by ordinary scope cleanup. Call `m.destroy()` when the value is
+  no longer needed; it frees the active variant's strings, array/dict/buffer
+  containers, and nested sum payloads. Array elements follow the language's
+  normal shallow-container ownership rules (float boxes are released; element
+  strings/structs are not deep-freed). `destroy()` assumes the sum owns those
+  active containers: do not keep a second owner that also frees them.
+  `destroy()` is idempotent and leaves the tag alone. Autofree still releases string payloads at scope exit; do not call
+  `destroy()` and then rely on the same string being non-empty.
+- Constructors pair the tag with its payload. They do not stop reading an
+  inactive field outside a narrowed switch; that is a deliberate limitation of
+  the all-fields layout, mitigated by narrowing and `destroy()`.
 - `variant_count(Message)` / `variant_name(Message, i)` reflect the variants.

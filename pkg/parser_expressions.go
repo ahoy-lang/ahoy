@@ -813,9 +813,6 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				// This might be a type annotation
 				possibleType := p.current().Value
 
-				// Check for typed collections: array[type]= or dict[key,value]= or dict<key,value>=
-				// or buffer[f32]= (flat POD buffer; buffer stays an identifier
-				// like dict, so no keyword is reserved for it)
 				if (p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE ||
 					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "dict") ||
 					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "buffer") ||

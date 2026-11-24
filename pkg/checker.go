@@ -63,6 +63,10 @@ type checker struct {
 	// membership always means definitely-not-null here. Fresh per
 	// function, like freedNames.
 	nonNull map[string]bool
+	// sumNarrow maps a sum value name to the variant currently matched by
+	// the enclosing `on .VARIANT:` case, so reading another variant's
+	// payload is rejected.
+	sumNarrow map[string]string
 	// inDefer counts enclosing defer statements: free(x) inside one runs at
 	// scope end, so later uses before then are fine and not recorded.
 	inDefer int
@@ -112,10 +116,6 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 	if ast == nil {
 		return
 	}
-	// Contracts may be declared after their impls, and an impl's target
-	// struct may live in a sibling program file (seeded into p.structs
-	// before this call). Validate now that both tables are complete.
-	p.checkContractImpls()
 	c := &checker{
 		p:               p,
 		scopes:          []map[string]bool{{}},
@@ -123,6 +123,7 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 		programNames:    make(map[string]bool, len(programNames)),
 		freedNames:      make(map[string]bool),
 		nonNull:         make(map[string]bool),
+		sumNarrow:       make(map[string]string),
 		movedNames:      make(map[string]bool),
 		errUnchecked:    make(map[string]bool),
 		errChecked:      make(map[string]bool),
@@ -800,8 +801,8 @@ func (c *checker) checkTopLevel(node *ASTNode) {
 		}
 	case NODE_CONTRACT_DECLARATION:
 		// The contract's table struct is registered by the parser; the
-		// signatures are metadata.
-	case NODE_IMPL_DECLARATION:
+		// signatures are metadata. Default bodies are ordinary functions
+		// taking the contract table as `self`, so check them normally.
 		for _, child := range node.Children {
 			if child.Type == NODE_FUNCTION {
 				c.checkFunction(child)
@@ -1244,12 +1245,18 @@ func (c *checker) checkStatement(node *ASTNode) {
 				}
 			}
 			// A sum's tag and payload are one value. Assigning `.kind`
-			// directly can leave the old payload under a new tag; nudge
-			// callers toward a constructor, which sets both.
+			// directly can leave the old payload under a new tag, so it is
+			// an error: construct a new value with a variant constructor.
 			if target.Value == "kind" && len(target.Children) > 0 {
 				t := strings.TrimSuffix(c.inferNodeType(target.Children[0]), "*")
-				if c.p.sums[t] {
-					c.warningAt(node, "assigning the tag of sum '%s' directly can leave its payload inconsistent; build a new value with a variant constructor", t)
+				isSum := c.p.sums[t]
+				if !isSum {
+					if sd := c.p.structs[t]; sd != nil && sd.IsSum {
+						isSum = true
+					}
+				}
+				if isSum {
+					c.errorAt(node, "cannot assign the tag of sum '%s' directly; build a new value with a variant constructor", t)
 				}
 			}
 		}
@@ -1452,9 +1459,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 
 	case NODE_SWITCH_STATEMENT:
 		c.checkExpr(childAt(node, 0))
-		for _, caseNode := range node.Children[1:] {
-			c.checkSwitchCase(caseNode)
-		}
+		c.checkSwitchCases(node)
 		c.checkSwitchDuplicates(node)
 		c.checkSwitchExhaustiveness(node)
 
@@ -1470,6 +1475,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 			}
 		}
 		c.safetyCheckFallibleReturn(node)
+		c.checkContractTableReturn(node)
 		// Returning an f-string hands out the shared format buffer: the next
 		// call overwrites what the caller holds. Return a concatenation or
 		// bind-then-return instead (bound f-strings own their copy).
@@ -1546,6 +1552,131 @@ func (c *checker) checkStatement(node *ASTNode) {
 
 	default:
 		c.checkExpr(node)
+	}
+}
+
+func sumVariantHasField(sd *SumDefinition, variant, field string) bool {
+	for _, v := range sd.Variants {
+		if v.Name != variant {
+			continue
+		}
+		for _, f := range v.Fields {
+			if f.Name == field {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sumCaseVariant returns the single variant a case label names, or "" when
+// the label is a default/list/range and no single variant is known.
+func sumCaseVariant(val *ASTNode) string {
+	if val == nil {
+		return ""
+	}
+	switch val.Type {
+	case NODE_IDENTIFIER:
+		if strings.HasPrefix(val.Value, ".") {
+			return strings.TrimPrefix(val.Value, ".")
+		}
+	case NODE_MEMBER_ACCESS:
+		return val.Value
+	}
+	return ""
+}
+
+// switchSumSubject recognizes `switch m.kind:` where m is a sum value.
+func (c *checker) switchSumSubject(node *ASTNode) (base, sumType string, sd *SumDefinition) {
+	subject := childAt(node, 0)
+	if subject == nil || subject.Type != NODE_MEMBER_ACCESS || subject.Value != "kind" {
+		return "", "", nil
+	}
+	obj := childAt(subject, 0)
+	if obj == nil || obj.Type != NODE_IDENTIFIER {
+		return "", "", nil
+	}
+	sumType = strings.TrimSuffix(c.lookupType(obj.Value), "*")
+	if sumType == "" {
+		sumType = strings.TrimSuffix(c.p.inferType(obj), "*")
+	}
+	if sumType == "" {
+		return "", "", nil
+	}
+	return obj.Value, sumType, c.p.sumDefs[sumType]
+}
+
+// checkSwitchCases checks every case body, narrowing payload reads when the
+// switch subject is `m.kind` and the case names one sum variant.
+func sumVariantFields(sd *SumDefinition, variant string) []StructField {
+	for _, v := range sd.Variants {
+		if v.Name == variant {
+			return v.Fields
+		}
+	}
+	return nil
+}
+
+func switchHasBindings(node *ASTNode) bool {
+	if node == nil {
+		return false
+	}
+	for _, caseNode := range node.Children[1:] {
+		if caseNode != nil && len(caseNode.Bindings) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *checker) checkSwitchCases(node *ASTNode) {
+	base, _, sd := c.switchSumSubject(node)
+	for _, caseNode := range node.Children[1:] {
+		saved, had := c.sumNarrow[base]
+		variant := ""
+		var fields []StructField
+		if caseNode != nil && len(caseNode.Children) > 0 {
+			variant = sumCaseVariant(caseNode.Children[0])
+		}
+		if base != "" && sd != nil && variant != "" {
+			c.sumNarrow[base] = variant
+			fields = sumVariantFields(sd, variant)
+		} else {
+			delete(c.sumNarrow, base)
+		}
+
+		if caseNode != nil && len(caseNode.Bindings) > 0 {
+			if base == "" || sd == nil || variant == "" {
+				c.errorAt(caseNode, "payload bindings need a single-variant case on a sum: on .VARIANT(name, ...):")
+			} else if len(caseNode.Bindings) != len(fields) {
+				c.errorAt(caseNode, "variant '%s' of sum '%s' has %d payload field(s), but %d binding(s) were given", variant, sd.Name, len(fields), len(caseNode.Bindings))
+			} else {
+				c.pushScope()
+				seen := map[string]bool{}
+				for i, name := range caseNode.Bindings {
+					if seen[name] {
+						c.errorAt(caseNode, "binding '%s' is declared twice in this case", name)
+					}
+					seen[name] = true
+					c.declareTyped(name, fields[i].Type)
+				}
+				c.checkSwitchCase(caseNode)
+				c.popScope()
+				if had {
+					c.sumNarrow[base] = saved
+				} else {
+					delete(c.sumNarrow, base)
+				}
+				continue
+			}
+		}
+
+		c.checkSwitchCase(caseNode)
+		if had {
+			c.sumNarrow[base] = saved
+		} else {
+			delete(c.sumNarrow, base)
+		}
 	}
 }
 
@@ -1959,6 +2090,20 @@ func (c *checker) checkExpr(node *ASTNode) {
 		// Arrays, dicts (key lookup), structs and enums keep their routing.
 		if node.Type == NODE_MEMBER_ACCESS {
 			if obj := childAt(node, 0); obj != nil && obj.Type == NODE_IDENTIFIER {
+				// Sum narrowing: inside `on .DATA:` of `switch m.kind`,
+				// reading m.text (a TEXT-only field) is a bug the all-fields
+				// layout cannot catch at runtime.
+				if variant, narrowed := c.sumNarrow[obj.Value]; narrowed && node.Value != "kind" {
+					sumType := strings.TrimSuffix(c.lookupType(obj.Value), "*")
+					if sumType == "" {
+						sumType = strings.TrimSuffix(c.p.inferType(obj), "*")
+					}
+					if sd := c.p.sumDefs[sumType]; sd != nil {
+						if !sumVariantHasField(sd, variant, node.Value) {
+							c.errorAt(node, "field '%s' is not part of variant '%s' of sum '%s'; read it only in the case that matches that variant", node.Value, variant, sumType)
+						}
+					}
+				}
 				// `Type.method` without `()` is a field read; an associated
 				// function (including a zero-payload sum constructor) is a
 				// call. Without this the codegen emitted invalid C such as
@@ -2009,13 +2154,20 @@ func (c *checker) checkExpr(node *ASTNode) {
 		// (this used to compile silently). Statement-position switches need
 		// no default - they simply do nothing on no match.
 		c.checkExpr(childAt(node, 0))
-		for _, caseNode := range node.Children[1:] {
-			c.checkSwitchCase(caseNode)
+		if switchHasBindings(node) {
+			c.errorAt(node, "payload bindings are only supported in statement switches; write `switch m.kind:` with `on .VARIANT(name):` cases and close with `$`")
 		}
+		c.checkSwitchCases(node)
 		c.checkSwitchDuplicates(node)
-		c.checkSwitchExhaustiveness(node)
+		enumName, missing, checked := c.checkSwitchExhaustiveness(node)
 		if !switchHasDefault(node) {
-			c.errorAt(node, "switch expression has no default case (' _: ...'); add one so every value is covered")
+			// A switch expression may omit `_:` when it is total over a
+			// resolved enum. For a sum tag, a missing variant already got a
+			// specific exhaustiveness error above, so don't pile on.
+			sumTagMissing := checked && len(missing) > 0 && c.sumTagEnum(enumName)
+			if !(checked && len(missing) == 0) && !sumTagMissing {
+				c.errorAt(node, "switch expression has no default case (' _: ...'); add one so every value is covered")
+			}
 		}
 
 	default:
@@ -2808,8 +2960,133 @@ func (c *checker) checkMethodDeclaration(node *ASTNode) {
 // prefers the parse-time record on the call node (scopes are accurate during
 // parsing, reset afterwards), falling back to inference.
 // checkContractSatisfaction enforces a contract at the Contract.from(value)
-// use site. There is no impl block: a type satisfies a contract when its
-// receiver methods match the contract's names, parameters and return type.
+// use site. A type satisfies a contract structurally when its receiver
+// methods match the contract's names, parameters and return type; a contract
+// method with a default body may be omitted.
+// checkContractTableReturn rejects returning a contract table that borrows a
+// receiver which dies at the function boundary. `from(value)` stores a pointer
+// to value; returning the table then leaves a dangling receiver. A pointer
+// receiver or a global is safe (the caller/global keeps it alive).
+func (c *checker) checkContractTableReturn(ret *ASTNode) {
+	if ret == nil {
+		return
+	}
+	var walk func(n *ASTNode)
+	walk = func(n *ASTNode) {
+		if n == nil {
+			return
+		}
+		if n.Type == NODE_METHOD_CALL && n.Value == "from" && len(n.Children) >= 2 &&
+			n.Children[0] != nil && n.Children[0].Type == NODE_IDENTIFIER {
+			cn := n.Children[0].Value
+			if c.p.contracts[cn] != nil || (c.p.structs[cn] != nil && c.p.structs[cn].IsContract) {
+				args := n.Children[1]
+				if args != nil && len(args.Children) == 1 && c.contractReceiverDiesAtReturn(args.Children[0]) {
+					c.errorAt(n, "contract table '%s.from(%s)' would outlive its receiver; the table borrows the receiver. Keep the receiver in the caller or use a global/heap receiver (e.g. from(&heap_value))", cn, exprName(args.Children[0]))
+				}
+			}
+		}
+		for _, child := range n.Children {
+			walk(child)
+		}
+	}
+	walk(ret)
+}
+
+func exprName(n *ASTNode) string {
+	if n == nil {
+		return "value"
+	}
+	if n.Type == NODE_IDENTIFIER {
+		return n.Value
+	}
+	if n.Type == NODE_OBJECT_LITERAL {
+		return n.Value + "{...}"
+	}
+	if n.Type == NODE_UNARY_OP && n.Value == "&" && len(n.Children) == 1 {
+		return "&" + exprName(n.Children[0])
+	}
+	if n.Value != "" {
+		return n.Value
+	}
+	return "value"
+}
+
+func (c *checker) contractReceiverDiesAtReturn(arg *ASTNode) bool {
+	if arg == nil {
+		return false
+	}
+	t := ""
+	if arg.Type == NODE_IDENTIFIER {
+		t = c.lookupType(arg.Value)
+	}
+	if t == "" {
+		t = c.p.inferType(arg)
+	}
+	t = strings.TrimSpace(t)
+	if strings.HasSuffix(t, "*") {
+		return false
+	}
+	switch arg.Type {
+	case NODE_IDENTIFIER:
+		if c.isGlobalName(arg.Value) {
+			return false
+		}
+		return true
+	case NODE_OBJECT_LITERAL:
+		return true
+	case NODE_UNARY_OP:
+		if arg.Value == "&" && len(arg.Children) == 1 {
+			inner := arg.Children[0]
+			if inner != nil && inner.Type == NODE_IDENTIFIER && c.isGlobalName(inner.Value) {
+				return false
+			}
+			return true
+		}
+	case NODE_MEMBER_ACCESS, NODE_ARRAY_ACCESS, NODE_DICT_ACCESS:
+		if root := contractAccessRoot(arg); root != "" {
+			if c.isGlobalName(root) {
+				return false
+			}
+			// A field reached through a pointer points at storage the caller
+			// (or a heap owner) keeps alive; do not reject it.
+			if strings.HasSuffix(c.lookupType(root), "*") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *checker) isGlobalName(name string) bool {
+	if name == "" {
+		return false
+	}
+	if _, ok := c.p.globalVars[name]; ok {
+		return true
+	}
+	return c.programNames[name]
+}
+
+// contractAccessRoot walks an access chain to its base identifier.
+func contractAccessRoot(n *ASTNode) string {
+	for n != nil {
+		if n.Type == NODE_IDENTIFIER {
+			return n.Value
+		}
+		if (n.Type == NODE_MEMBER_ACCESS || n.Type == NODE_ARRAY_ACCESS || n.Type == NODE_DICT_ACCESS) &&
+			n.Value != "" {
+			return n.Value
+		}
+		if len(n.Children) == 0 {
+			return ""
+		}
+		n = n.Children[0]
+	}
+	return ""
+}
+
 func (c *checker) checkContractSatisfaction(call *ASTNode, contractName string, value *ASTNode) {
 	cd := c.p.contractDefinition(contractName)
 	if cd == nil {
@@ -2832,6 +3109,9 @@ func (c *checker) checkContractSatisfaction(call *ASTNode, contractName string, 
 			e = methods[want.Name]
 		}
 		if e == nil || e.Sig == nil || e.Info == nil || e.Info.Associated {
+			if want.HasDefault {
+				continue
+			}
 			c.errorAt(call, "Type '%s' does not satisfy contract '%s': missing receiver method '%s' (declare it as @ (self %s) %s ...)", target, contractName, want.Name, target, want.Name)
 			return
 		}
@@ -2852,42 +3132,49 @@ func (c *checker) checkContractSatisfaction(call *ASTNode, contractName string, 
 				return
 			}
 		}
-		gotRet := "void"
-		if len(e.Sig.ReturnTypes) > 1 {
-			c.errorAt(call, "Type '%s' method '%s' returns multiple values; contract '%s' needs one result", target, want.Name, contractName)
+		wantRets := want.ReturnTypes
+		if len(wantRets) == 0 {
+			wantRets = []string{want.ReturnType}
+		}
+		gotRets := e.Sig.ReturnTypes
+		if len(gotRets) == 0 {
+			gotRets = []string{"void"}
+		}
+		if len(gotRets) != len(wantRets) {
+			c.errorAt(call, "Type '%s' method '%s' returns %d value(s); contract '%s' requires %d", target, want.Name, len(gotRets), contractName, len(wantRets))
 			return
 		}
-		if len(e.Sig.ReturnTypes) == 1 {
-			gotRet = e.Sig.ReturnTypes[0]
-		}
-		if contractTypeKey(gotRet) != contractTypeKey(want.ReturnType) {
-			c.errorAt(call, "Type '%s' method '%s' returns %s; contract '%s' requires %s", target, want.Name, gotRet, contractName, want.ReturnType)
-			return
+		for i := range wantRets {
+			if contractTypeKey(gotRets[i]) != contractTypeKey(wantRets[i]) {
+				c.errorAt(call, "Type '%s' method '%s' result %d is %s; contract '%s' requires %s", target, want.Name, i+1, gotRets[i], contractName, wantRets[i])
+				return
+			}
 		}
 	}
 }
 
-func (c *checker) resolveMethodCall(call *ASTNode) (string, bool, bool) {
+func (c *checker) resolveMethodCall(call *ASTNode) (string, bool, bool, bool) {
 	if call == nil || len(call.Children) < 1 {
-		return "", false, false
+		return "", false, false, false
 	}
 	object := call.Children[0]
 	method := call.Value
 	// Associated call: the receiver position names a type, not a value.
 	if object != nil && object.Type == NODE_IDENTIFIER && c.isTypeName(object.Value) {
 		if e, ok := c.methods[object.Value][method]; ok && e.Info.Associated {
-			return MangleMethodName(object.Value, method), false, true
+			return MangleMethodName(object.Value, method), false, false, true
 		}
-		return "", false, false
+		return "", false, false, false
 	}
 	recvType := call.RecvType
 	if recvType == "" {
 		recvType = NormalizeReceiverType(c.p.inferType(object))
 	}
+	recvType = strings.TrimSuffix(recvType, "*")
 	if e, ok := c.methods[recvType][method]; ok && !e.Info.Associated {
-		return MangleMethodName(recvType, method), true, true
+		return MangleMethodName(recvType, method), true, e.Info.Pointer, true
 	}
-	return "", false, false
+	return "", false, false, false
 }
 
 // structFieldIsFunction reports whether the named field of the struct holds a
@@ -2959,8 +3246,8 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	}
 
 	// Contract table constructor: Contract.from(&value). The argument type
-	// is checked loosely here; codegen selects the impl and rejects a
-	// missing one by name.
+	// is checked loosely here; codegen selects the target and rejects a
+	// missing required method by name.
 	if object != nil && object.Type == NODE_IDENTIFIER && method == "from" &&
 		(c.p.contracts[object.Value] != nil ||
 			(c.p.structs[object.Value] != nil && c.p.structs[object.Value].IsContract)) {
@@ -3087,11 +3374,40 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	// is a call the generator cannot make: it reads the callback out of a
 	// named struct. Say so, instead of calling it a missing method.
 	if object.Type != NODE_IDENTIFIER {
-		fieldRecvType := node.RecvType
+		fieldRecvType := NormalizeReceiverType(strings.TrimSuffix(node.RecvType, "*"))
 		if fieldRecvType == "" {
 			fieldRecvType = NormalizeReceiverType(c.p.inferType(object))
 		}
+		fieldRecvType = strings.TrimSuffix(fieldRecvType, "*")
 		if c.structFieldIsFunction(fieldRecvType, method) {
+			// A contract table stored in a struct/sum field is a normal
+			// value; `h.g.greet(...)` must dispatch through its table. Raw
+			// callback fields reached through an arbitrary expression still
+			// need a local binding.
+			if sd := c.p.structs[fieldRecvType]; sd != nil && sd.IsContract {
+				c.checkExpr(object)
+				args := childAt(node, 1)
+				if args != nil {
+					for _, arg := range args.Children {
+						c.checkExpr(arg)
+					}
+				}
+				for _, f := range sd.Fields {
+					if f.Name == method {
+						if params, _, ok := ParseFunctionType(f.Type); ok {
+							got := 0
+							if args != nil {
+								got = len(args.Children)
+							}
+							if got != len(params) {
+								c.errorAt(node, "'%s.%s' expects %d argument(s), got %d", fieldRecvType, method, len(params), got)
+							}
+						}
+						break
+					}
+				}
+				return
+			}
 			c.errorAt(node, "'%s' is a callback field: bind the value to a name first (ready: fn|...|->... = nodes[i].ready; ready(...))", method)
 			return
 		}
@@ -3110,7 +3426,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	// User-defined method or associated function: validate the call with the
 	// receiver prepended (methods) or as written (associated), reusing the
 	// ordinary argument checking (arity, defaults, named arguments).
-	if mangled, withRecv, ok := c.resolveMethodCall(node); ok {
+	if mangled, withRecv, pointerRecv, ok := c.resolveMethodCall(node); ok {
 		var callArgs []*ASTNode
 		if len(node.Children) > 1 && node.Children[1] != nil {
 			callArgs = node.Children[1].Children
@@ -3118,8 +3434,61 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 		if withRecv {
 			callArgs = append([]*ASTNode{object}, callArgs...)
 		}
+		// A pointer receiver's declared parameter is `T*`, while the call
+		// site usually passes a value. Validate against the pointer spelling
+		// so `c.inc()` on a Counter value does not look like a type error.
+		if withRecv && pointerRecv {
+			recvType := strings.TrimSuffix(node.RecvType, "*")
+			if recvType == "" {
+				recvType = NormalizeReceiverType(c.p.inferType(object))
+			}
+			if recvType != "" {
+				if sig := c.p.functions[mangled]; sig != nil && sig.FunctionNode != nil &&
+					len(sig.FunctionNode.Children) > 0 && len(sig.FunctionNode.Children[0].Children) > 0 {
+					p0 := sig.FunctionNode.Children[0].Children[0]
+					old := p0.DataType
+					p0.DataType = recvType + "*"
+					c.checkArguments(node, mangled, callArgs)
+					p0.DataType = old
+					return
+				}
+			}
+		}
 		c.checkArguments(node, mangled, callArgs)
 		return
+	}
+
+	// Generated sum destructor: m.destroy() frees the active variant's
+	// aggregate payload fields. A user-defined destroy method wins above.
+	if method == "destroy" {
+		rt := ""
+		if object != nil && object.Type == NODE_IDENTIFIER {
+			rt = c.lookupType(object.Value)
+		}
+		if rt == "" {
+			rt = c.p.inferType(object)
+		}
+		rt = strings.TrimSuffix(strings.TrimPrefix(rt, "struct:"), "*")
+		isSum := c.p.sums[rt]
+		if !isSum {
+			if sd := c.p.structs[rt]; sd != nil && sd.IsSum {
+				isSum = true
+			}
+		}
+		if isSum {
+			c.checkExpr(object)
+			if args := childAt(node, 1); args != nil && len(args.Children) > 0 {
+				c.errorAt(node, "sum '%s'.destroy() takes no arguments", rt)
+			}
+			return
+		}
+		if sd := c.p.structs[rt]; sd != nil && !sd.IsContract && !c.p.soaStructs[rt] {
+			c.checkExpr(object)
+			if args := childAt(node, 1); args != nil && len(args.Children) > 0 {
+				c.errorAt(node, "struct '%s'.destroy() takes no arguments", rt)
+			}
+			return
+		}
 	}
 
 	c.checkExpr(object)
@@ -3288,6 +3657,10 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 	typeName := NormalizeReceiverType(node.Value)
 	structDef, ok := c.p.structs[typeName]
 	if !ok {
+		return
+	}
+	if structDef.IsSum && !node.IsSumConstructor {
+		c.errorAt(node, "sum '%s' must be built with a variant constructor (%s.VARIANT(...)), not a struct literal; a literal can pair a tag with the wrong payload", structDef.Name, structDef.Name)
 		return
 	}
 	present := map[string]*ASTNode{}

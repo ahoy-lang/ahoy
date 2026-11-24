@@ -59,7 +59,6 @@ const (
 	NODE_ALIAS_DECLARATION
 	NODE_DISTINCT_DECLARATION
 	NODE_CONTRACT_DECLARATION // contract Name: method signatures $
-	NODE_IMPL_DECLARATION     // impl Contract for Type: @ methods $
 	NODE_METHOD_CALL
 	NODE_MEMBER_ACCESS
 	NODE_STATIC_MEMBER_ACCESS // StructType.#static_field access
@@ -94,6 +93,22 @@ type ASTNode struct {
 	IsMutable    bool        // For enum members marked as mutable
 	IsStatic     bool        // For struct fields prefixed with # (static/shared)
 	IsConst      bool        // For struct fields in SCREAMING_SNAKE_CASE (immutable)
+	// IsSumConstructor marks the object literal generated inside a sum
+	// variant constructor. User-written literals of a sum payload struct are
+	// rejected: they could pair a tag with the wrong payload.
+	IsSumConstructor bool
+	// IsDefault marks a generated contract table field whose method has a
+	// default implementation.
+	IsDefault bool
+	// Bindings names the payload fields bound by a sum switch case:
+	// `on .DATA(data, count):` stores ["data", "count"].
+	Bindings []string
+	// ReturnStruct is the generated C struct used by a multi-return
+	// contract method's signature node / table field.
+	ReturnStruct string
+	// DefaultFunc points from a contract method signature node to the
+	// generated free function that holds its default body.
+	DefaultFunc *ASTNode
 	// Condition is the parsed expression of a `when COND then` statement.
 	// Value keeps the legacy single-flag spelling for -D/platform checks.
 	Condition *ASTNode
@@ -108,6 +123,7 @@ type StructField struct {
 	DefaultValue *ASTNode
 	IsStatic     bool // Field prefixed with # is static (shared across instances)
 	IsConst      bool // Field is SCREAMING_SNAKE_CASE (immutable)
+	IsDefault    bool // Contract table field with a default implementation
 }
 
 type StructDefinition struct {
@@ -116,6 +132,7 @@ type StructDefinition struct {
 	Parent     string // For nested types like smoke_particle extends particle
 	Line       int    // Line where struct is declared
 	IsContract bool   // generated contract table (fields are method signatures)
+	IsSum      bool   // generated sum payload struct (variant payload fields)
 }
 
 // EnumDefinition stores information about an enum
@@ -125,29 +142,45 @@ type EnumDefinition struct {
 	Line    int // Line where enum is declared
 }
 
+// SumVariant is one arm of a sum declaration, retained for type narrowing.
+type SumVariant struct {
+	Name   string
+	Fields []StructField
+}
+
+// SumDefinition describes a sum's variants so the checker can reject reads
+// of a payload field that is inactive in the matched variant.
+type SumDefinition struct {
+	Name     string
+	Variants []SumVariant
+	Line     int
+}
+
 // ContractMethod is one method signature in a contract declaration.
 type ContractMethod struct {
-	Name       string
-	Params     []ParameterInfo
-	ReturnType string
-	Line       int
+	Name         string
+	Params       []ParameterInfo
+	ReturnType   string
+	ReturnTypes  []string // one per result; ReturnType is the joined spelling
+	ReturnStruct string   // generated struct for a multi-result method
+	Line         int
+	HasDefault   bool   // a body was supplied in the contract declaration
+	DefaultName  string // generated free function holding that body
 }
 
 // ContractDefinition is a parsed contract: a named method set. The code
 // generator also emits a matching table struct, so a contract can be used
 // both as a compile-time conformance constraint and as a runtime value.
 type ContractDefinition struct {
-	Name    string
-	Methods []ContractMethod
-	Line    int
-}
-
-// ImplDefinition is one `impl Contract for Type` block.
-type ImplDefinition struct {
-	Contract string
-	Target   string
-	Node     *ASTNode
-	Line     int
+	Name        string
+	Methods     []ContractMethod
+	TypeAliases map[string]string // contract-local type names used in signatures
+	Embeds      []string          // contracts whose required methods are included
+	Line        int
+	// Parser-only links used to expand `extends` after the file is parsed.
+	TableNode      *ASTNode
+	ContainerNode  *ASTNode
+	SignatureNodes map[string]*ASTNode
 }
 
 // FunctionSignature stores information about a function
@@ -262,8 +295,9 @@ type Parser struct {
 	structs             map[string]*StructDefinition   // Track struct definitions
 	soaStructs          map[string]bool                // struct:soa containers (name -> true)
 	contracts           map[string]*ContractDefinition // contract name -> method set
-	impls               []*ImplDefinition              // impl blocks in source order
+	contractsExpanded   bool                           // extends clauses resolved
 	sums                map[string]bool                // Sum type payload structs (name -> true)
+	sumDefs             map[string]*SumDefinition      // Sum variants for payload narrowing
 	enums               map[string]*EnumDefinition     // Track enum definitions
 	typeAliases         map[string]string              // Track type aliases
 	distinctTypes       map[string]string              // Distinct newtypes: name -> base type
@@ -1396,16 +1430,19 @@ func (p *Parser) copyASTNode(node *ASTNode) *ASTNode {
 	}
 
 	return p.newNode(ASTNode{
-		Type:         node.Type,
-		Value:        node.Value,
-		Children:     children,
-		DataType:     node.DataType,
-		Line:         node.Line,
-		DefaultValue: defaultValue,
-		EnumType:     node.EnumType,
-		IsMutable:    node.IsMutable,
-		IsStatic:     node.IsStatic,
-		IsConst:      node.IsConst,
+		Type:             node.Type,
+		Value:            node.Value,
+		Children:         children,
+		DataType:         node.DataType,
+		Line:             node.Line,
+		DefaultValue:     defaultValue,
+		EnumType:         node.EnumType,
+		IsMutable:        node.IsMutable,
+		IsStatic:         node.IsStatic,
+		IsConst:          node.IsConst,
+		IsDefault:        node.IsDefault,
+		IsSumConstructor: node.IsSumConstructor,
+		DefaultFunc:      node.DefaultFunc,
 	})
 }
 
@@ -1477,9 +1514,21 @@ func (p *Parser) parseProgram() *ASTNode {
 		}
 	}
 
+	p.orderTypeDeclarations(program)
+
+	// `contract X: extends A, B` needs every contract declaration in the
+	// file. Expand the method sets before type/format consumers see them.
+	p.expandContractComposition()
+
 	// struct:soa can name a struct declared later in the file. Now that
 	// every declaration is known, promote the remaining boxed columns.
 	p.finalizeSoaColumns(program)
+
+	// C needs a complete typedef before it sees a by-value field of that
+	// type. Order top-level type declarations by dependency (stable for
+	// independent types), which also keeps pointer-only typedefs in source
+	// order.
+	p.orderTypeDeclarations(program)
 
 	return program
 }
@@ -1517,4 +1566,135 @@ func (p *Parser) finalizeSoaColumns(node *ASTNode) {
 	for _, child := range node.Children {
 		p.finalizeSoaColumns(child)
 	}
+}
+
+// orderTypeDeclarations topologically sorts top-level type declarations by
+// by-value dependencies. C requires a complete typedef before a struct field
+// of that type. Independent declarations keep their source order (pointer
+// fields still need the typedef first); enums have no dependencies.
+func (p *Parser) orderTypeDeclarations(program *ASTNode) {
+	if program == nil || program.Type != NODE_PROGRAM {
+		return
+	}
+	isTypeDecl := func(n *ASTNode) bool {
+		if n == nil {
+			return false
+		}
+		switch n.Type {
+		case NODE_STRUCT_DECLARATION, NODE_ENUM_DECLARATION, NODE_SUM_DECLARATION, NODE_CONTRACT_DECLARATION:
+			return true
+		}
+		return false
+	}
+	nodes := make(map[string]*ASTNode)
+	for _, child := range program.Children {
+		if isTypeDecl(child) {
+			if _, exists := nodes[child.Value]; !exists {
+				nodes[child.Value] = child
+			}
+		}
+	}
+	if len(nodes) < 2 {
+		return
+	}
+
+	deps := make(map[string][]string, len(nodes))
+	for name, node := range nodes {
+		var fields []*ASTNode
+		switch node.Type {
+		case NODE_STRUCT_DECLARATION:
+			fields = node.Children
+		case NODE_SUM_DECLARATION, NODE_CONTRACT_DECLARATION:
+			for _, child := range node.Children {
+				if child.Type == NODE_STRUCT_DECLARATION {
+					fields = child.Children
+					break
+				}
+			}
+		}
+		for _, f := range fields {
+			if f == nil || f.Type != NODE_IDENTIFIER {
+				continue
+			}
+			t := strings.TrimSpace(f.DataType)
+			t = strings.TrimPrefix(t, "own ")
+			t = strings.TrimPrefix(t, "struct:")
+			if strings.HasSuffix(t, "*") ||
+				strings.HasPrefix(t, "array") || strings.HasPrefix(t, "view[") ||
+				strings.HasPrefix(t, "dict") || strings.HasPrefix(t, "buffer[") ||
+				ahoyIsFunctionType(t) {
+				continue
+			}
+			if _, ok := nodes[t]; ok && t != name {
+				deps[name] = append(deps[name], t)
+			}
+		}
+	}
+
+	var ordered []*ASTNode
+	state := map[string]int{} // 1 visiting, 2 done
+	var visit func(string)
+	visit = func(name string) {
+		if state[name] == 2 {
+			return
+		}
+		if state[name] == 1 {
+			return // by-value cycles are impossible; leave the source order
+		}
+		state[name] = 1
+		for _, dep := range deps[name] {
+			visit(dep)
+		}
+		state[name] = 2
+		if n := nodes[name]; n != nil {
+			ordered = append(ordered, n)
+		}
+	}
+	// Stable root order: source order for independent types, dependencies
+	// first. Pointer-only references still need the typedef, so alphabetical
+	// sorting can put `Node` before `NodeVis*` and break the C header.
+	names := make([]string, 0, len(nodes))
+	seen := map[string]bool{}
+	for _, child := range program.Children {
+		if isTypeDecl(child) && !seen[child.Value] {
+			seen[child.Value] = true
+			names = append(names, child.Value)
+		}
+	}
+	for _, name := range names {
+		visit(name)
+	}
+
+	// Keep program/import statements first, then the ordered types, then the
+	// remaining top-level statements in their original relative order.
+	children := make([]*ASTNode, 0, len(program.Children))
+	seenType := map[string]bool{}
+	for _, child := range program.Children {
+		if child != nil && (child.Type == NODE_PROGRAM_DECLARATION || child.Type == NODE_IMPORT_STATEMENT) {
+			children = append(children, child)
+		}
+	}
+	for _, n := range ordered {
+		children = append(children, n)
+		seenType[n.Value] = true
+	}
+	for _, child := range program.Children {
+		if child == nil {
+			continue
+		}
+		if child.Type == NODE_PROGRAM_DECLARATION || child.Type == NODE_IMPORT_STATEMENT {
+			continue
+		}
+		if isTypeDecl(child) && seenType[child.Value] {
+			continue
+		}
+		children = append(children, child)
+	}
+	program.Children = children
+}
+
+// ahoyIsFunctionType is the parser-side fn(...) test (the exported helper
+// lives in pkg/function_types.go but keeps the parser free of codegen deps).
+func ahoyIsFunctionType(t string) bool {
+	return t == "fn" || strings.HasPrefix(t, "fn|")
 }

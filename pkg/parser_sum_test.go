@@ -141,7 +141,7 @@ $
 	}
 }
 
-func TestSumTagAssignmentWarns(t *testing.T) {
+func TestSumTagAssignmentRejected(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum M:
 	A
@@ -153,8 +153,24 @@ $
 	print(m.kind)
 $
 `)
-	if !hasSumError(errs, "assigning the tag of sum 'M' directly") {
-		t.Fatalf("tag assignment warning missing: %v", errs)
+	if !hasSumError(errs, "cannot assign the tag of sum 'M' directly") {
+		t.Fatalf("tag assignment error missing: %v", errs)
+	}
+}
+
+func TestSumStructLiteralRejected(t *testing.T) {
+	errs := sumLintErrors(`program p
+sum M:
+	A|x: int|
+	B
+$
+@ main ||:
+	m: M = M{kind: MKind.A, x: 1}
+	print(m.kind)
+$
+`)
+	if !hasSumError(errs, "must be built with a variant constructor") {
+		t.Fatalf("sum struct literal was not rejected: %v", errs)
 	}
 }
 

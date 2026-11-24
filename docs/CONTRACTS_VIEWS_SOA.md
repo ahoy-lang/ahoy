@@ -4,15 +4,18 @@
 
 ## 1. Contracts (`contract` + receiver methods)
 
-A contract is a compile-time method-set declaration. You do **not** write an
-`impl` block: ordinary Go-style receiver methods satisfy it, and the compiler
-checks the method set at `Contract.from(value)`. The callback table and its
-constructor are generated.
+A contract is a compile-time method-set declaration plus a generated runtime
+table. You do **not** write an `impl` block: ordinary receiver methods satisfy
+it, and the compiler checks the method set at `Contract.from(value)`. The
+`impl` form was removed; write the methods directly, grouped by backend or by
+operation.
 
 ```ahoy
 contract Greeter:
     greet |name: string| string
-    number || int
+    default_note || string:
+        return "(Read more...)"
+    $
 $
 
 struct English:
@@ -23,15 +26,11 @@ $
     return e.prefix + name
 $
 
-@ (e English) number || int:
-    return 42
-$
-
 @ main ||:
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)   ? checked here
     s: g.greet("bob")
-    n: g.number()
+    n: g.default_note()            ? default body
 $
 ```
 
@@ -39,6 +38,26 @@ Methods may be declared anywhere in the program. They can be grouped by
 backend (all raylib methods together, all SDL methods together) or by operation
 (`draw_rect` for GL, SDL and null next to each other). Only the method table
 matters, so the organization is free.
+
+### Table representation
+
+A contract value is a fat pointer:
+
+```c
+typedef struct {
+    const GreeterVTable* vt;
+    void* env;
+} Greeter;
+```
+
+- One static vtable is generated per `(contract, type)` pair used by a
+  `from` call, with one plain function pointer per method.
+- `env` is the receiver pointer. The table borrows the receiver; it does not
+  copy or own it.
+- The value is two words regardless of the method count. Bell's 123-method
+  `Renderer` table is 16 bytes, not 123 callback pairs.
+- Calls go through `vt->method(env, ...)`. Every call is dynamic; contracts
+  are not a generic/static-dispatch mechanism.
 
 ### What is checked at the use site
 
@@ -49,40 +68,168 @@ method to exist as a receiver method with:
 - the same parameter count and type spellings (`any` is a wildcard);
 - the same single return type (`void` for no result).
 
-A missing or mismatched method is a lint error at the `from` call:
+A missing or mismatched method is an error at the `from` call:
 
 ```text
 Type 'English' does not satisfy contract 'Greeter': missing receiver method 'number' (declare it as @ (self English) number ...)
 Type 'S' method 'greet' parameter 'name' is int; contract 'Greeter' requires string
 ```
 
-### What is generated
+A method with a default body may be omitted; see below.
 
-For each `(contract, type)` used in a `from` call, the compiler emits:
+### Value and pointer receivers
 
-- one static wrapper per method, with the `(void* env, params...)` calling
-  convention function values use;
-- a constructor `Greeter_from_English(English* value)` that fills one `AhoyFn`
-  per contract method with the wrapper and the receiver pointer;
-- a prototype for the constructor in the generated header.
+Receiver methods use Go-style receivers. A value receiver gets a copy; a
+pointer receiver gets the address and can mutate the original:
 
-No table literal or constructor is hand-written.
+```ahoy
+@ (c Counter) value || int:       ? copy: c.n = ... would not persist
+    return c.n
+$
+
+@ (c Counter*) inc || void:       ? pointer: mutations persist
+    c.n = c.n + 1
+$
+```
+
+`c.inc()` on a value local passes `&c`; on a `Counter*` it passes the pointer.
+The contract table stores `&value`, so a pointer-receiver method called through
+the contract mutates the original receiver too. A value receiver called through
+the contract still copies.
+
+A pointer receiver call needs an addressable receiver: a name, field, array
+element, pointer, or compound literal. A call result cannot be a pointer
+receiver; bind it to a local first.
+
+### Default methods
+
+A contract method may provide a body. The body is compiled as an ordinary Ahoy
+function taking the contract table as `self`, so it can call the other contract
+methods:
+
+```ahoy
+contract Greeter:
+    greet |name: string| string
+    greet_twice |name: string| string:
+        return self.greet(name) + self.greet(name)
+    $
+$
+```
+
+For a `(contract, type)` pair, a method the type defines wins. A method the
+type omits gets a generated thunk that builds the table over the receiver and
+calls the default function. Defaults may call other defaults; dispatch stays
+through the table, so an overridden method is used. A default body cannot read
+the concrete type's fields directly (the contract does not know them); use
+contract methods instead. Recursive default calls are ordinary infinite
+recursion.
+
+### Composition
+
+A bare contract-name line includes another contract's required methods:
+
+```ahoy
+contract Draw:
+    draw_rect |x: float| void
+$
+
+contract Window:
+    open || void
+    close || void
+$
+
+contract Renderer:
+    Draw, Window
+    clear || void
+$
+```
+
+The composed contract has all three method sets. The composing contract's own
+method wins on a name collision. The list is expanded after the whole file is
+parsed, so the embedded contracts may be declared before or after the composing
+contract in that file. Default methods are not inherited: their bodies take the
+base contract's table type as `self`, so a composed target implements them
+explicitly (or the composing contract declares its own default).
+
+### Contract type aliases
+
+A contract may declare a local type alias used in its signatures:
+
+```ahoy
+contract Store:
+    type Item = string
+    get || Item
+    put |v: Item| void
+$
+```
+
+`Item` is substituted in every signature of that contract, so implementations
+and callers use `string`. The alias is contract-local and shared by every
+implementation; it is not a per-implementation associated type. Aliases are
+inherited through composition.
+
+Constants are ordinary program globals (`MAX_ITEMS:: int = 128`) declared
+outside the contract; they are not contract members.
+
+### Multiple results
+
+A contract method may return more than one value:
+
+```ahoy
+contract Worker:
+    pair |x: int| int, string
+$
+
+a, s: w.pair(7)
+```
+
+The vtable signature uses a generated `Worker_pair_return` struct; the wrapper
+copies the target method's `_return` struct into it. Multi-result defaults are
+not supported yet (a default method may return one value).
+
+### Struct destructors
+
+Sum types and ordinary user structs have an explicit `destroy()`:
+
+- A sum destructor frees the active variant's strings, array/dict/buffer
+  containers and nested sum payloads.
+- A struct destructor frees array/dict/buffer containers and recursively
+  destroys nested sums/structs. String fields are **not** freed by the struct
+  destructor: a struct string may borrow a literal, parameter or another
+  owner; normal string ownership handles it. Mark/own strings explicitly if
+  you need a deeper policy.
+- Destructors assume the value owns those containers; do not keep a second
+  owner that frees them.
+
+### Hot reload
+
+Contract tables cache raw function pointers. Hot reload keeps old modules
+mapped instead of `dlclose`ing them, so tables, callback fields and stored
+function values that survive a reload remain valid. The trade-off is a
+dev-only module/code leak per reload.
 
 ### Semantics and limits
 
 - Receiver methods are ordinary methods: `e.greet(...)` also works directly;
-  `g.greet(...)` is the generated table call.
-- The method set is checked at the `from` call. A type with a matching method
-  set can satisfy several contracts; no declaration/registration is needed.
-- The generated table is a value type (a struct of `AhoyFn` fields). It borrows
-  the receiver: `Greeter.from(e)` stores `&e`. Keep `e` alive while the table
-  is used. This is deliberate — the table does not take ownership or copy the
-  backend. `from(Type{...})` uses a C compound literal, whose lifetime is the
-  enclosing block; `from(&global_or_heap_value)` is the safe escape hatch.
+  `g.greet(...)` is the table call.
+- A type with a matching method set can satisfy several contracts; no
+  declaration or registration is needed.
 - A contract table can be stored in a struct, passed to a function, or put in a
-  `sum` variant. It is a normal value.
+  `sum` variant. Calls through a stored table work: `h.g.greet(...)` and
+  `m.g.greet(...)` dispatch through the table.
+- **Lifetime:** the table borrows the receiver. Keep it alive while the table
+  is used. Returning `Contract.from(local_value)` is a compile error; use a
+  global or heap receiver (`from(&heap_value)`) if the table must escape. The
+  check is conservative: it catches returned tables built from a value local,
+  parameter or compound literal, but not every possible alias.
 - A contract also registers a table struct with the contract's name. A
-  pre-existing `struct Greeter` with the same name conflicts.
+  pre-existing struct with the same name conflicts.
+- Contract methods may return one value or a fixed list of values. There are
+  no generic methods or generic contracts, no per-implementation associated
+  types (contract type aliases are shared), no runtime capability query, and
+  no static methods. `from` is reserved for the generated constructor.
+- `impl Contract for Type:` is gone. If you see it in old code, remove the
+  wrapper and the indentation around the `@` methods.
 
 ## 2. Non-owning views (`view[T]`)
 
@@ -217,6 +364,16 @@ data-oriented path for future GPU work.
 - flat numeric, string (`AhoyColStr`) and struct (`AhoyCol_<T>`) SoA columns,
   `.new()`, `.push()`, `.length()`, `.clear()`, column access/writes, raw
   `Type{}` lazy columns, `.destroy()`, and scope-exit autofree;
-- implicit receiver-method conformance, `from(value)`/`from(&value)`, generated
-  wrapper/table symbols, and the missing-method/signature/arity diagnostics at
-  the `from` use site.
+- implicit receiver-method conformance, `from(value)`/`from(&value)`, the
+  generated `{vtable, env}` table and wrappers, pointer receivers that mutate
+  the original, default method bodies (including calls to other defaults and
+  per-type overrides), bare-name composition, contract type aliases,
+  multi-result methods, tables nested in structs/sums, the receiver-escape
+  diagnostic, and the missing-method/signature/arity diagnostics at the
+  `from` use site;
+- struct `destroy()` for array/dict/buffer and nested sum/struct fields;
+- sum aggregate payloads, sealed construction, sum-destroy, payload bindings
+  and narrowing of inactive payload reads, and sum-tag exhaustiveness errors
+  (including with a `_:` default);
+- bare-name composition, contract type aliases, multi-result contract
+  methods, and struct `destroy()`.

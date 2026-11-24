@@ -28,20 +28,26 @@ type exhaustiveEnum struct {
 	members []exhaustiveMember
 }
 
-// checkSwitchExhaustiveness warns when a switch over an enum can finish with
-// no case matched. A `_:` default is the escape hatch: it catches the leftovers
-// and says "I knowingly handle only some members". Ranges make coverage
-// ambiguous, so switches using one are left alone.
-func (c *checker) checkSwitchExhaustiveness(node *ASTNode) {
+// checkSwitchExhaustiveness checks whether a switch over an enum covers every
+// member. It returns the enum name, the missing members, and whether a single
+// enum universe was resolved (checked == false means the subject is not a
+// resolvable enum or a case range made coverage ambiguous).
+//
+// A `_:` default is the opt-out for ordinary enums: it catches leftovers and
+// deliberately silences the warning. Sum tag enums are different: the promise
+// is that adding a variant reveals every switch that forgot it, so a missing
+// sum variant is an error even when a default case exists. `_:` can still be
+// written for an exhaustive sum switch, but it cannot hide a new variant.
+func (c *checker) checkSwitchExhaustiveness(node *ASTNode) (enumName string, missing []string, checked bool) {
 	if node == nil || len(node.Children) < 2 {
-		return
+		return "", nil, false
 	}
-	if switchHasDefault(node) || switchHasCaseRange(node) {
-		return
+	if switchHasCaseRange(node) {
+		return "", nil, false
 	}
 	e := c.switchEnum(node)
 	if e == nil || len(e.members) == 0 {
-		return
+		return "", nil, false
 	}
 
 	covered := map[string]bool{}
@@ -54,14 +60,14 @@ func (c *checker) checkSwitchExhaustiveness(node *ASTNode) {
 		}
 	}
 
-	missing := make([]string, 0, len(e.members))
+	missing = make([]string, 0, len(e.members))
 	for _, m := range e.members {
 		if !covered[m.value] {
 			missing = append(missing, m.name)
 		}
 	}
 	if len(missing) == 0 {
-		return
+		return e.name, nil, true
 	}
 
 	shown := missing
@@ -72,9 +78,35 @@ func (c *checker) checkSwitchExhaustiveness(node *ASTNode) {
 	if len(missing) > len(shown) {
 		tail = fmt.Sprintf(" and %d more", len(missing)-len(shown))
 	}
-	c.warningAt(node,
-		"switch over enum %s is not exhaustive: missing %s%s; add an 'on' case for each member or a '_:' default",
-		e.name, strings.Join(shown, ", "), tail)
+
+	if c.sumTagEnum(e.name) {
+		sum := strings.TrimSuffix(e.name, "Kind")
+		c.errorAt(node,
+			"switch over sum '%s' is not exhaustive: missing %s%s; add an 'on' case for every variant (a '_:' default cannot hide a new variant)",
+			sum, strings.Join(shown, ", "), tail)
+		return e.name, missing, true
+	}
+	if !switchHasDefault(node) {
+		c.warningAt(node,
+			"switch over enum %s is not exhaustive: missing %s%s; add an 'on' case for each member or a '_:' default",
+			e.name, strings.Join(shown, ", "), tail)
+	}
+	return e.name, missing, true
+}
+
+// sumTagEnum reports whether an enum name is the generated tag enum of a sum
+// (NameKind for sum Name). User enums that merely end in "Kind" are not
+// affected unless a matching sum payload struct exists.
+func (c *checker) sumTagEnum(name string) bool {
+	if !strings.HasSuffix(name, "Kind") {
+		return false
+	}
+	base := strings.TrimSuffix(name, "Kind")
+	if c.p.sums[base] {
+		return true
+	}
+	sd := c.p.structs[base]
+	return sd != nil && sd.IsSum
 }
 
 // switchHasCaseRange reports whether any label uses `lo to hi`. Ranges are

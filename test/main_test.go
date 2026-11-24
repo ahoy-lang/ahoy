@@ -187,7 +187,7 @@ func TestConsolidatedFiles(t *testing.T) {
 		testName = strings.Title(testName) + " Test"
 
 		t.Run(testName, func(t *testing.T) {
-				output, err := compileAndRun(t, file, compilerPath)
+			output, err := compileAndRun(t, file, compilerPath)
 			if err != nil {
 				t.Fatalf("Failed to compile and run: %v", err)
 			}
@@ -328,10 +328,14 @@ func compileAndRun(t *testing.T, ahoyFile string, compilerPath string) (string, 
 	os.Remove(filepath.Join(outputDir, baseName))
 	os.Remove(filepath.Join(outputDir, "main.h"))
 	if matches, _ := filepath.Glob(filepath.Join(outputDir, "main_*.c")); matches != nil {
-		for _, m := range matches { os.Remove(m) }
+		for _, m := range matches {
+			os.Remove(m)
+		}
 	}
 	if matches, _ := filepath.Glob(filepath.Join(outputDir, "main_*.h")); matches != nil {
-		for _, m := range matches { os.Remove(m) }
+		for _, m := range matches {
+			os.Remove(m)
+		}
 	}
 
 	cFile := filepath.Join(outputDir, baseName+".c")

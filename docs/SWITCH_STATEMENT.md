@@ -139,10 +139,10 @@ branches appending for one value): split those into separate switches.
 
 ## Enum switches are checked for exhaustiveness
 
-When the subject is an enum, a switch without a `_:` case must handle every
+When the subject is an enum, a switch without a `_:` case should handle every
 member. Coverage is by discriminant value (so `.UP` and `Direction.UP` are the
-same case, and two members sharing an explicit value need only one case). A
-missing member is a warning, not an error:
+same case, and two members sharing an explicit value need only one case). For
+an ordinary enum, a missing member is a warning, not an error:
 
 ```ahoy
 enum Direction:
@@ -167,8 +167,25 @@ often typed `int` and switch on `Kind.X` labels; those are checked too. The
 enum is inferred from the labels, unless labels from two different enums
 appear (in which case there is no single set of members to check).
 
-`_:` is the escape hatch — it is both the catch-all and the explicit statement
-that you only handle some members, so no directive or attribute is needed:
+**Sum tags are stricter.** A switch over `m.kind` (the generated `NameKind`
+enum) is an error when it misses a variant, and `_:` does not silence it. The
+point of a closed sum is that adding a variant reveals every incomplete
+switch; a catch-all would defeat that. An exhaustive sum switch may still have
+a `_` case, but it cannot cover a missing variant.
+
+A switch **expression** may omit `_:` when it covers every member. This is the
+intended way to write a total mapping:
+
+```ahoy
+kind_name: string = switch m.kind:
+	on .TEXT: "text"
+	on .DATA: "data"
+	on .QUIT: "quit"
+$
+```
+
+For an ordinary enum, `_:` remains the escape hatch — the catch-all and the
+explicit statement that you only handle some members:
 
 ```ahoy
 @ dx :: |d:Direction| int:
@@ -180,9 +197,45 @@ $
 ```
 
 Switches using a range (`on 1 to 5:`) are not checked: a range can cover
-members without naming them, so a "missing" report would be misleading. A
-switch expression already requires a `_:` default, so the escape hatch is
-always present there.
+members without naming them, so a "missing" report would be misleading.
+
+## Sum payload narrowing
+
+When the subject is `m.kind` and a case names one variant, the checker narrows
+`m` inside that case. Reading a payload field that belongs to another variant
+is an error:
+
+```ahoy
+switch m.kind:
+	on .TEXT:
+		print(m.text)      ? ok
+	on .DATA:
+		print(m.text)      ? error: text is not part of DATA
+		print(m.data)      ? ok
+	on .QUIT:
+		print("quit")
+$
+```
+
+A case may bind the payload fields directly. The names are aliases into the
+active payload, in declaration order:
+
+```ahoy
+switch m.kind:
+	on .TEXT(text):
+		print(text)
+	on .DATA(data, count):
+		print(data[0])
+		print(count)
+	on .QUIT:
+		print("quit")
+$
+```
+
+The binding count must match the variant's payload exactly. Bindings are
+supported in statement switches, not in switch expressions. The narrowing is
+flow-sensitive and only applies inside the case body; pass the value to a
+helper and the checker no longer knows which variant it is.
 
 ## Dedented lines still belong to the block
 

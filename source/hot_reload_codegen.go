@@ -398,7 +398,11 @@ int load_game_library(const char* lib_path, int is_reload) {
         return -1;
     }
 
-    /* Swap in the new library, then release the old one. */
+    /* Swap in the new library. Old modules stay mapped: contract vtables,
+       callback tables and stored function values cache raw code pointers
+       into the module that created them. dlclose would leave those pointers
+       dangling after a reload. The old handle/path is intentionally kept
+       alive for the process lifetime (dev-only leak, bounded by reloads). */
     void* old_handle = g_lib.handle;
     char old_path[800];
     snprintf(old_path, sizeof(old_path), "%s", g_lib.loaded_path);
@@ -423,7 +427,8 @@ int load_game_library(const char* lib_path, int is_reload) {
     }
 
     if (old_handle) {
-        dlclose(old_handle);
+        /* Do not dlclose: cached code pointers may still point into it. */
+        (void)old_handle;
         if (old_path[0]) remove(old_path);
     }
 

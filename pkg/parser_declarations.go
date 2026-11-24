@@ -1518,7 +1518,7 @@ func isReservedFieldKeyword(tt TokenType) bool {
 		TOKEN_WHEN, TOKEN_AHOY, TOKEN_PRINT, TOKEN_LOG, TOKEN_PANIC,
 		TOKEN_IS, TOKEN_NOT, TOKEN_OR, TOKEN_AND, TOKEN_THEN, TOKEN_ON,
 		TOKEN_TRUE, TOKEN_FALSE, TOKEN_NULL, TOKEN_ENUM, TOKEN_STRUCT, TOKEN_TYPE,
-		TOKEN_ALIAS, TOKEN_DISTINCT, TOKEN_CONTRACT, TOKEN_IMPL, TOKEN_DO, TOKEN_HALT,
+		TOKEN_ALIAS, TOKEN_DISTINCT, TOKEN_CONTRACT, TOKEN_DO, TOKEN_HALT,
 		TOKEN_NEXT, TOKEN_GOTO, TOKEN_ASSERT, TOKEN_DEFER, TOKEN_INFER,
 		TOKEN_VOID, TOKEN_ANY_TYPE,
 		TOKEN_BAND, TOKEN_BOR, TOKEN_BXOR, TOKEN_BNOT, TOKEN_SHL, TOKEN_SHR:
@@ -2357,6 +2357,7 @@ func (p *Parser) storeStructDefinition(struc *ASTNode, startLine int) {
 		Fields:     []StructField{},
 		Line:       startLine,
 		IsContract: struc.DataType == "contract",
+		IsSum:      struc.DataType == "sum",
 	}
 
 	// Process all fields and nested types
@@ -2394,6 +2395,7 @@ func (p *Parser) storeStructDefinition(struc *ASTNode, startLine int) {
 					DefaultValue: field.DefaultValue,
 					IsStatic:     field.IsStatic,
 					IsConst:      field.IsConst,
+					IsDefault:    field.IsDefault,
 				})
 			}
 
@@ -2409,6 +2411,7 @@ func (p *Parser) storeStructDefinition(struc *ASTNode, startLine int) {
 				DefaultValue: child.DefaultValue,
 				IsStatic:     child.IsStatic,
 				IsConst:      child.IsConst,
+				IsDefault:    child.IsDefault,
 			})
 		}
 	}
