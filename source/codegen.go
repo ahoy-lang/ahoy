@@ -293,6 +293,7 @@ type CodeGenerator struct {
 	inReturnExpr                  bool
 	inRetainingLiteral            bool
 	inForeignCall                 bool
+	poolSuffixes                  []string                                 // struct pool names, for live/high-water accounting
 	varAllocClass                 map[string]AllocationClass
 	loopScopeStack                []int                            // Stack of scope depths where loops begin (for break/continue cleanup)
 	arenaRouting                  bool                             // Whether arena routing is enabled (phase 3+)
@@ -1184,6 +1185,22 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		}
 	}
 	gen.header.WriteString("\n")
+
+	// Pool accounting dump: call from a game (engine_pool_dump) to see which
+	// struct pool's high-water keeps climbing across a scene restart.
+	if len(gen.poolSuffixes) > 0 {
+		var dump strings.Builder
+		dump.WriteString("void ahoy_pool_dump(const char* label) {\n")
+		dump.WriteString("    if (!label) label = \"pool\";\n")
+		for _, suffix := range gen.poolSuffixes {
+			fmt.Fprintf(&dump,
+				"    fprintf(stderr, \"POOL %%s %s live=%%d high=%%d chunks=%%d rel=%%d\\n\", label, AhoyPoolLive_%s, AhoyPoolHigh_%s, AhoyPoolChunkCount_%s, AhoyPoolRelease_%s);\n",
+				suffix, suffix, suffix, suffix, suffix)
+		}
+		dump.WriteString("}\n\n")
+		gen.funcForwardDecls.WriteString("void ahoy_pool_dump(const char* label);\n")
+		gen.funcDecls.WriteString(dump.String())
+	}
 
 	// Function implementations stay in .c.
 	result.WriteString(gen.funcDecls.String())
@@ -19784,6 +19801,7 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	// changes.
 	allocName := snakeToPascal(ahoy.AllocPrefix + structName)
 	poolSuffix := strings.TrimPrefix(allocName, "AhoyAlloc")
+	gen.poolSuffixes = append(gen.poolSuffixes, poolSuffix)
 	releaseName := "AhoyRelease" + poolSuffix
 	gen.structDecls.WriteString("typedef union AhoyPoolSlot_")
 	gen.structDecls.WriteString(poolSuffix)
@@ -19811,6 +19829,15 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.structDecls.WriteString("* AhoyPoolChunks_")
 	gen.structDecls.WriteString(poolSuffix)
 	gen.structDecls.WriteString(" = NULL;\n")
+	gen.structDecls.WriteString("static int AhoyPoolLive_")
+	gen.structDecls.WriteString(poolSuffix)
+	gen.structDecls.WriteString(" = 0;\nstatic int AhoyPoolHigh_")
+	gen.structDecls.WriteString(poolSuffix)
+	gen.structDecls.WriteString(" = 0;\nstatic int AhoyPoolChunkCount_")
+	gen.structDecls.WriteString(poolSuffix)
+	gen.structDecls.WriteString(" = 0;\nstatic int AhoyPoolRelease_")
+	gen.structDecls.WriteString(poolSuffix)
+	gen.structDecls.WriteString(" = 0;\n")
 	gen.structDecls.WriteString(cStructName)
 	gen.structDecls.WriteString("* ")
 	gen.structDecls.WriteString(allocName)
@@ -19856,7 +19883,13 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 			fmt.Fprintf(&release, "if (%s && %s[0]) free(%s); ", fieldExpr, fieldExpr, fieldExpr)
 		}
 	}
-	release.WriteString("AhoyPoolSlot_")
+	release.WriteString("AhoyPoolRelease_")
+	release.WriteString(poolSuffix)
+	release.WriteString("++; if (AhoyPoolLive_")
+	release.WriteString(poolSuffix)
+	release.WriteString(" > 0) AhoyPoolLive_")
+	release.WriteString(poolSuffix)
+	release.WriteString("--; AhoyPoolSlot_")
 	release.WriteString(poolSuffix)
 	release.WriteString("* __s = (AhoyPoolSlot_")
 	release.WriteString(poolSuffix)
@@ -19891,6 +19924,9 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.funcDecls.WriteString("        AhoyPoolChunks_")
 	gen.funcDecls.WriteString(poolSuffix)
 	gen.funcDecls.WriteString(" = __c;\n")
+	gen.funcDecls.WriteString("        AhoyPoolChunkCount_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString("++;\n")
 	gen.funcDecls.WriteString("        int __i;\n")
 	gen.funcDecls.WriteString("        for (__i = 63; __i >= 0; __i--) { __c->items[__i].next = AhoyPoolFree_")
 	gen.funcDecls.WriteString(poolSuffix)
@@ -19908,6 +19944,17 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.funcDecls.WriteString(" = (AhoyPoolSlot_")
 	gen.funcDecls.WriteString(poolSuffix)
 	gen.funcDecls.WriteString("*)__s->next;\n")
+	gen.funcDecls.WriteString("    AhoyPoolLive_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString("++; if (AhoyPoolLive_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString(" > AhoyPoolHigh_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString(") AhoyPoolHigh_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString(" = AhoyPoolLive_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString(";\n")
 	gen.funcDecls.WriteString("    ")
 	gen.funcDecls.WriteString(cStructName)
 	gen.funcDecls.WriteString("* __v = &__s->item;\n")
