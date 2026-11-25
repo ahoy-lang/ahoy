@@ -443,7 +443,9 @@ func findCrossCompiler(target string, ahoyDir string) (*CrossCompileTarget, erro
 			// huge; inlining pushes it past the limit and Chrome kills the
 			// renderer (SIGTRAP/SIGILL) the first time the loader calls it.
 			// Without inlining it stays around 31k locals and runs.
-			Args:      []string{"-O3", "-fno-inline", "-s", "WASM=1", "-Wno-int-conversion", "-Wno-format", "-Wno-parentheses-equality"},
+			// Link-only Emscripten settings must not be passed to `-c`
+			// compilations: emcc warns that each one was ignored.
+			Args:      []string{"-O3", "-fno-inline", "-Wno-int-conversion", "-Wno-format", "-Wno-parentheses-equality"},
 			Extension: ".html",
 		}, nil
 
@@ -1044,7 +1046,13 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 	ldflags := []string{}
 	addCompile := func(f ...string) { cflags = append(cflags, f...) }
 	addLink := func(f ...string) { ldflags = append(ldflags, f...) }
-	addBoth := func(f ...string) { cflags = append(cflags, f...); ldflags = append(ldflags, f...) }
+
+	if target.Name == "web" {
+		// These select the output format and runtime layout. Emscripten
+		// accepts them only while linking; passing them to every `-c` call
+		// produces a stream of ignored-linker-setting warnings.
+		addLink("-s", "WASM=1")
+	}
 
 	if hasRaylib {
 		raylibFlags, err := getRaylibFlags(target, raylibPath, sourceDir)
@@ -1065,10 +1073,11 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 					addLink(raylibFlags[i])
 				}
 			case strings.HasPrefix(f, "-s"):
-				addBoth(f)
+				// Emscripten runtime/linker settings are not compile flags.
+				addLink(f)
 				if i+1 < len(raylibFlags) && !strings.HasPrefix(raylibFlags[i+1], "-") {
 					i++
-					addBoth(raylibFlags[i])
+					addLink(raylibFlags[i])
 				}
 			case strings.HasPrefix(f, "--"):
 				addLink(f)
@@ -1101,7 +1110,7 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 			}
 		}
 		if target.Name == "web" {
-			addBoth("-sUSE_SDL=3")
+			addLink("-sUSE_SDL=3")
 		}
 	}
 	if hasBox2D {
@@ -1452,6 +1461,7 @@ func main() {
 	coldReloadFlag := flag.Bool("coldreload", false, "Enable cold reload (auto-recompile and restart on file changes) - development only")
 	singleTUFlag := flag.Bool("single-tu", false, "Force single-translation-unit codegen (legacy fallback)")
 	outputNameFlag := flag.String("o", "", "Override output executable name (default: input file basename)")
+	outputDirFlag := flag.String("output-dir", "", "Directory for generated C/header files (default: output)")
 	arenaRoutingFlag := flag.String("arena-routing", "off", "Arena routing level: off|temps|locals|all")
 	arenaMarksFlag := flag.Bool("arena-marks", true, "Emit watermark marks/rewinds")
 	fstringLegacyFlag := flag.Bool("fstring-legacy", false, "Use legacy static f-string buffers")
@@ -2053,6 +2063,12 @@ func main() {
 	if strings.Contains(sourceDir, "test/input") || strings.Contains(sourceDir, "test\\input") {
 		// If source is in test/input, output to test/output
 		outputDir = filepath.Join(filepath.Dir(filepath.Dir(sourceDir)), "test", "output")
+	}
+	if *outputDirFlag != "" {
+		// Parallel exports need independent main.c/main.h/TU files. The
+		// executable still goes to build/<target>; only generated sources
+		// are redirected so targets cannot overwrite each other mid-build.
+		outputDir = *outputDirFlag
 	}
 
 	// The intermediate C file is per target: the same program can be built
@@ -3052,6 +3068,7 @@ func showHelp() {
 	fmt.Println("  -emit-manifest <path>  Write the -emit-c build manifest JSON")
 	fmt.Println("  -D NAME       Define NAME for `when NAME then` blocks (repeatable, comma-separated)")
 	fmt.Println("  -o NAME       Override output executable name (default: input file basename)")
+	fmt.Println("  -output-dir DIR  Generated C/header directory (default: output)")
 	fmt.Println("  -hotreload    Enable hot code reloading (development only, keeps window open)")
 	fmt.Println("  -coldreload   Enable cold reload (development only, auto-recompile and restart)")
 	fmt.Println("  -h            Show this help message")

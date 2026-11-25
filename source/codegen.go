@@ -241,6 +241,7 @@ type CodeGenerator struct {
 	useSoa                        bool                                     // emit the SoA empty-array helper
 	contracts                     map[string]*ahoy.ContractDefinition      // contract name -> method set
 	contractGenerated             map[string]map[string]bool               // contract -> target -> table generated
+	contractImplDecls             strings.Builder                          // late-emitted contract thunks/vtables (top level even in unity builds)
 	currentTypeContext            string                                   // Current type annotation context (e.g., "array[int]")
 	functionReturnTypes           map[string][]string                      // function name -> return types (for inferred functions)
 	methodTable                   map[string]map[string]*ahoy.MethodEntry  // receiver type -> method -> user method
@@ -293,7 +294,7 @@ type CodeGenerator struct {
 	inReturnExpr                  bool
 	inRetainingLiteral            bool
 	inForeignCall                 bool
-	poolSuffixes                  []string                                 // struct pool names, for live/high-water accounting
+	poolSuffixes                  []string // struct pool names, for live/high-water accounting
 	varAllocClass                 map[string]AllocationClass
 	loopScopeStack                []int                            // Stack of scope depths where loops begin (for break/continue cleanup)
 	arenaRouting                  bool                             // Whether arena routing is enabled (phase 3+)
@@ -1202,7 +1203,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.funcDecls.WriteString(dump.String())
 	}
 
-	// Function implementations stay in .c.
+	// Function implementations stay in .c. Contract implementations are
+	// emitted while generating a function body (at the first Contract.from
+	// call), so they live in a separate top-level buffer. Appending them to
+	// funcDecls here would nest function definitions inside that caller in
+	// single-TU builds, where funcDecls is also the active body target.
+	result.WriteString(gen.contractImplDecls.String())
 	result.WriteString(gen.funcDecls.String())
 	result.WriteString("\n")
 	result.WriteString(gen.destroyDecls.String())
@@ -11932,9 +11938,9 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// it after the call. Without this every `node_find(nodes, n.name +
 		// "_" + suffix)` leaked two strings per invocation.
 		type ownedArg struct {
-			tmp  string
-			arg  *ahoy.ASTNode
-			idx  int
+			tmp string
+			arg *ahoy.ASTNode
+			idx int
 		}
 		var owned []ownedArg
 		origArgs := node.Children
@@ -11956,6 +11962,12 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 			}
 			callType := gen.inferType(node)
 			if len(owned) > 0 {
+				if callType == "void" {
+					// A statement-expression still has a value in C. Cast
+					// void calls so an expression statement does not trigger
+					// -Wunused-value after the owned arguments are freed.
+					gen.output.WriteString("(void)")
+				}
 				gen.output.WriteString("({ ")
 				for _, o := range owned {
 					gen.output.WriteString("char* ")
@@ -13371,13 +13383,13 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 			retC = gen.mapType(contractRetC)
 		}
 
-		gen.funcDecls.WriteString("static ")
-		gen.funcDecls.WriteString(retC)
-		gen.funcDecls.WriteString(" ")
-		gen.funcDecls.WriteString(wrapper)
-		gen.funcDecls.WriteString("(")
-		gen.funcDecls.WriteString(paramList)
-		gen.funcDecls.WriteString(") { ")
+		gen.contractImplDecls.WriteString("static ")
+		gen.contractImplDecls.WriteString(retC)
+		gen.contractImplDecls.WriteString(" ")
+		gen.contractImplDecls.WriteString(wrapper)
+		gen.contractImplDecls.WriteString("(")
+		gen.contractImplDecls.WriteString(paramList)
+		gen.contractImplDecls.WriteString(") { ")
 		if e == nil || e.Sig == nil || e.Info == nil || e.Info.Associated {
 			// Default body: build the contract table over the receiver and
 			// call the contract-level default function. The table is a value;
@@ -13386,17 +13398,17 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 			if defName == "" {
 				defName = ahoy.MangleMethodName(contract, m.Name) + "__default"
 			}
-			gen.funcDecls.WriteString(cContract + " __self = " + ctor + "((" + cTarget + "*)__env); ")
+			gen.contractImplDecls.WriteString(cContract + " __self = " + ctor + "((" + cTarget + "*)__env); ")
 			if retC != "void" {
-				gen.funcDecls.WriteString("return ")
+				gen.contractImplDecls.WriteString("return ")
 			}
-			gen.funcDecls.WriteString(defName)
-			gen.funcDecls.WriteString("(__self")
+			gen.contractImplDecls.WriteString(defName)
+			gen.contractImplDecls.WriteString("(__self")
 			for _, arg := range args {
-				gen.funcDecls.WriteString(", ")
-				gen.funcDecls.WriteString(arg)
+				gen.contractImplDecls.WriteString(", ")
+				gen.contractImplDecls.WriteString(arg)
 			}
-			gen.funcDecls.WriteString("); }\n")
+			gen.contractImplDecls.WriteString("); }\n")
 			continue
 		}
 
@@ -13415,17 +13427,17 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 			// The target method returns its own generated _return struct;
 			// copy the fields into the contract method's return struct.
 			targetRet := fnName + "_return"
-			gen.funcDecls.WriteString("{ " + targetRet + " __v = " + call + "; " + retC + " __r; ")
+			gen.contractImplDecls.WriteString("{ " + targetRet + " __v = " + call + "; " + retC + " __r; ")
 			for i := range m.ReturnTypes {
-				gen.funcDecls.WriteString("__r.ret" + strconv.Itoa(i) + " = __v.ret" + strconv.Itoa(i) + "; ")
+				gen.contractImplDecls.WriteString("__r.ret" + strconv.Itoa(i) + " = __v.ret" + strconv.Itoa(i) + "; ")
 			}
-			gen.funcDecls.WriteString("return __r; } }\n")
+			gen.contractImplDecls.WriteString("return __r; } }\n")
 		} else {
 			if retC != "void" {
-				gen.funcDecls.WriteString("return ")
+				gen.contractImplDecls.WriteString("return ")
 			}
-			gen.funcDecls.WriteString(call)
-			gen.funcDecls.WriteString("; }\n")
+			gen.contractImplDecls.WriteString(call)
+			gen.contractImplDecls.WriteString("; }\n")
 		}
 	}
 
@@ -13435,22 +13447,22 @@ func (gen *CodeGenerator) ensureContractImpl(contract, target string, line int) 
 	gen.contractGenerated[contract][target] = true
 	vtableName := cContract + "VTable"
 	vtableVar := "__ahoy_vtable_" + cIdent(contract) + "_" + cIdent(target)
-	gen.funcDecls.WriteString("static const " + vtableName + " " + vtableVar + " = {\n")
+	gen.contractImplDecls.WriteString("static const " + vtableName + " " + vtableVar + " = {\n")
 	for _, m := range cd.Methods {
 		wrapper := "__ahoy_contract_" + cIdent(contract) + "_" + cIdent(target) + "_" + cIdent(m.Name)
-		gen.funcDecls.WriteString("    (void(*)(void))")
-		gen.funcDecls.WriteString(wrapper)
-		gen.funcDecls.WriteString(",\n")
+		gen.contractImplDecls.WriteString("    (void(*)(void))")
+		gen.contractImplDecls.WriteString(wrapper)
+		gen.contractImplDecls.WriteString(",\n")
 	}
-	gen.funcDecls.WriteString("};\n")
-	gen.funcDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v) {\n")
-	gen.funcDecls.WriteString("    ")
-	gen.funcDecls.WriteString(cContract)
-	gen.funcDecls.WriteString(" __t;\n")
-	gen.funcDecls.WriteString("    __t.vt = &")
-	gen.funcDecls.WriteString(vtableVar)
-	gen.funcDecls.WriteString(";\n    __t.env = __v;\n")
-	gen.funcDecls.WriteString("    return __t;\n}\n\n")
+	gen.contractImplDecls.WriteString("};\n")
+	gen.contractImplDecls.WriteString(cContract + " " + ctor + "(" + cTarget + "* __v) {\n")
+	gen.contractImplDecls.WriteString("    ")
+	gen.contractImplDecls.WriteString(cContract)
+	gen.contractImplDecls.WriteString(" __t;\n")
+	gen.contractImplDecls.WriteString("    __t.vt = &")
+	gen.contractImplDecls.WriteString(vtableVar)
+	gen.contractImplDecls.WriteString(";\n    __t.env = __v;\n")
+	gen.contractImplDecls.WriteString("    return __t;\n}\n\n")
 	return true
 }
 
@@ -22043,7 +22055,9 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 	case "clear":
 		// xs.clear||: drop every element. Length goes to zero; the slots
 		// are left for scope exit to reclaim (leak direction, never dangle).
-		gen.output.WriteString("({ AhoyArray* __a = ")
+		// clear is a void operation; discard the statement-expression value
+		// explicitly so bare `xs.clear()` calls compile without -Wunused-value.
+		gen.output.WriteString("(void)({ AhoyArray* __a = ")
 		gen.generateNodeInternal(object, false)
 		gen.output.WriteString("; __a->length = 0; __a; })")
 	case "dup", "dupe":
@@ -22426,6 +22440,8 @@ func (gen *CodeGenerator) writeRandHelperFunctions() {
 	if !gen.randHelperEmitted {
 		return
 	}
+	gen.funcForwardDecls.WriteString("int ahoy_rand(void);\n")
+	gen.funcForwardDecls.WriteString("int ahoy_rand_range(int lo, int hi);\n")
 	gen.funcDecls.WriteString("int ahoy_rand(void) { return rand(); }\n\n")
 	gen.funcDecls.WriteString("int ahoy_rand_range(int lo, int hi) { if (hi <= lo) return lo; return lo + rand() % (hi - lo + 1); }\n\n")
 }
