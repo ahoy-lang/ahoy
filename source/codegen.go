@@ -302,7 +302,8 @@ type CodeGenerator struct {
 	inReturnExpr                  bool
 	inRetainingLiteral            bool
 	inForeignCall                 bool
-	poolSuffixes                  []string // struct pool names, for live/high-water accounting
+	poolSuffixes                  []string          // struct pool names, for live/high-water accounting
+	rawPoolAllocFuncs             map[string]string // C struct type -> AhoyAlloc<X>Raw (pool slot, no defaults)
 	varAllocClass                 map[string]AllocationClass
 	loopScopeStack                []int                            // Stack of scope depths where loops begin (for break/continue cleanup)
 	arenaRouting                  bool                             // Whether arena routing is enabled (phase 3+)
@@ -479,6 +480,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		distinctTypes:          make(map[string]string),
 		array2DElementTypes:    make(map[string]string),
 		structs:                make(map[string]*StructInfo),
+		rawPoolAllocFuncs:      make(map[string]string),
 		soaStructs:             make(map[string]bool),
 		soaColTypes:            make(map[string]string),
 		soaDestroyed:           make(map[string]bool),
@@ -14594,11 +14596,7 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 				}
 
 				if needsHeapAlloc {
-					gen.output.WriteString("({ ")
-					gen.output.WriteString(structType)
-					gen.output.WriteString("* __tmp = malloc(sizeof(")
-					gen.output.WriteString(structType)
-					gen.output.WriteString(")); *__tmp = ")
+					gen.writeStructShellAlloc(structType)
 					savedOwned := gen.ownPushedStructLiteralFields(arg)
 					gen.generateNodeInternal(arg, false)
 					gen.pendingOwnedLiteralFields = savedOwned
@@ -14727,11 +14725,7 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 							}
 
 							if needsHeapAlloc {
-								gen.output.WriteString("({ ")
-								gen.output.WriteString(structType)
-								gen.output.WriteString("* __tmp = malloc(sizeof(")
-								gen.output.WriteString(structType)
-								gen.output.WriteString(")); *__tmp = ")
+								gen.writeStructShellAlloc(structType)
 								savedOwned := gen.ownPushedStructLiteralFields(arg)
 								gen.generateNodeInternal(arg, false)
 								gen.pendingOwnedLiteralFields = savedOwned
@@ -16777,11 +16771,8 @@ func (gen *CodeGenerator) generateChainedArrayAssignment(node *ahoy.ASTNode) {
 			gen.generateNode(innerAccess)
 			gen.output.WriteString(")->data[")
 			gen.generateNode(outerIndex)
-			gen.output.WriteString("] = (intptr_t)({ ")
-			gen.output.WriteString(structType)
-			gen.output.WriteString("* __tmp = malloc(sizeof(")
-			gen.output.WriteString(structType)
-			gen.output.WriteString(")); *__tmp = ")
+			gen.output.WriteString("] = (intptr_t)")
+			gen.writeStructShellAlloc(structType)
 			savedOwned := gen.ownPushedStructLiteralFields(valueNode)
 			gen.generateNode(valueNode)
 			gen.pendingOwnedLiteralFields = savedOwned
@@ -19904,6 +19895,11 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	poolSuffix := strings.TrimPrefix(allocName, "AhoyAlloc")
 	gen.poolSuffixes = append(gen.poolSuffixes, poolSuffix)
 	releaseName := "AhoyRelease" + poolSuffix
+	// Raw slot allocator: same pool, no declared defaults. Array elements are
+	// overwritten wholesale right after allocation, so applying defaults here
+	// would leak their heap values. Used by array[Struct] push code.
+	rawName := allocName + "Raw"
+	gen.rawPoolAllocFuncs[cStructName] = rawName
 	gen.structDecls.WriteString("typedef union AhoyPoolSlot_")
 	gen.structDecls.WriteString(poolSuffix)
 	gen.structDecls.WriteString(" { ")
@@ -19943,6 +19939,10 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.structDecls.WriteString("* ")
 	gen.structDecls.WriteString(allocName)
 	gen.structDecls.WriteString("(void);\n")
+	gen.structDecls.WriteString(cStructName)
+	gen.structDecls.WriteString("* ")
+	gen.structDecls.WriteString(rawName)
+	gen.structDecls.WriteString("(void);\n")
 	gen.structDecls.WriteString("void ")
 	gen.structDecls.WriteString(releaseName)
 	gen.structDecls.WriteString("(")
@@ -19957,6 +19957,10 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.funcForwardDecls.WriteString("(")
 	gen.funcForwardDecls.WriteString(cStructName)
 	gen.funcForwardDecls.WriteString("* p);\n")
+	gen.funcForwardDecls.WriteString(cStructName)
+	gen.funcForwardDecls.WriteString("* ")
+	gen.funcForwardDecls.WriteString(rawName)
+	gen.funcForwardDecls.WriteString("(void);\n")
 	var release strings.Builder
 	release.WriteString("void ")
 	release.WriteString(releaseName)
@@ -20004,77 +20008,87 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	gen.funcForwardDecls.WriteString("* ")
 	gen.funcForwardDecls.WriteString(allocName)
 	gen.funcForwardDecls.WriteString("(void);\n")
-	gen.funcDecls.WriteString(cStructName)
-	gen.funcDecls.WriteString("* ")
-	gen.funcDecls.WriteString(allocName)
-	gen.funcDecls.WriteString("(void) {\n")
-	gen.funcDecls.WriteString("    if (AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" == NULL) {\n")
-	gen.funcDecls.WriteString("        AhoyPoolChunk_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("* __c = (AhoyPoolChunk_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("*)malloc(sizeof(AhoyPoolChunk_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("));\n")
-	gen.funcDecls.WriteString("        if (__c == NULL) return NULL;\n")
-	gen.funcDecls.WriteString("        __c->next = AhoyPoolChunks_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(";\n")
-	gen.funcDecls.WriteString("        AhoyPoolChunks_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" = __c;\n")
-	gen.funcDecls.WriteString("        AhoyPoolChunkCount_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("++;\n")
-	gen.funcDecls.WriteString("        int __i;\n")
-	gen.funcDecls.WriteString("        for (__i = 63; __i >= 0; __i--) { __c->items[__i].next = AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("; AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" = &__c->items[__i]; }\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    AhoyPoolSlot_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("* __s = AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(";\n")
-	gen.funcDecls.WriteString("    AhoyPoolFree_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" = (AhoyPoolSlot_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("*)__s->next;\n")
-	gen.funcDecls.WriteString("    AhoyPoolLive_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString("++; if (AhoyPoolLive_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" > AhoyPoolHigh_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(") AhoyPoolHigh_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(" = AhoyPoolLive_")
-	gen.funcDecls.WriteString(poolSuffix)
-	gen.funcDecls.WriteString(";\n")
-	gen.funcDecls.WriteString("    ")
-	gen.funcDecls.WriteString(cStructName)
-	gen.funcDecls.WriteString("* __v = &__s->item;\n")
-	gen.funcDecls.WriteString("    memset(__v, 0, sizeof(")
-	gen.funcDecls.WriteString(cStructName)
-	gen.funcDecls.WriteString("));\n")
-	// The declared defaults: a calloc leaves a string field NULL, and the
-	// default is what the rest of the program expects to find.
-	for _, f := range structInfo.Fields {
-		if f.DefaultValue == "" || f.DefaultValue == "0" {
-			continue
-		}
-		gen.funcDecls.WriteString("__v->")
-		gen.funcDecls.WriteString(f.Name)
-		gen.funcDecls.WriteString(" = ")
-		gen.funcDecls.WriteString(f.DefaultValue)
+	// One body template for both allocators: the normal one applies declared
+	// defaults; Raw only zeroes the slot. Array elements are overwritten
+	// wholesale right after allocation, so defaults there would just leak.
+	for _, alloc := range []struct {
+		name     string
+		defaults bool
+	}{{allocName, true}, {rawName, false}} {
+		gen.funcDecls.WriteString(cStructName)
+		gen.funcDecls.WriteString("* ")
+		gen.funcDecls.WriteString(alloc.name)
+		gen.funcDecls.WriteString("(void) {\n")
+		gen.funcDecls.WriteString("    if (AhoyPoolFree_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(" == NULL) {\n")
+		gen.funcDecls.WriteString("        AhoyPoolChunk_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("* __c = (AhoyPoolChunk_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("*)malloc(sizeof(AhoyPoolChunk_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("));\n")
+		gen.funcDecls.WriteString("        if (__c == NULL) return NULL;\n")
+		gen.funcDecls.WriteString("        __c->next = AhoyPoolChunks_")
+		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString(";\n")
+		gen.funcDecls.WriteString("        AhoyPoolChunks_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(" = __c;\n")
+		gen.funcDecls.WriteString("        AhoyPoolChunkCount_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("++;\n")
+		gen.funcDecls.WriteString("        int __i;\n")
+		gen.funcDecls.WriteString("        for (__i = 63; __i >= 0; __i--) { __c->items[__i].next = AhoyPoolFree_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("; AhoyPoolFree_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(" = &__c->items[__i]; }\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    AhoyPoolSlot_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("* __s = AhoyPoolFree_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(";\n")
+		gen.funcDecls.WriteString("    AhoyPoolFree_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(" = (AhoyPoolSlot_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("*)__s->next;\n")
+		gen.funcDecls.WriteString("    AhoyPoolLive_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("++; if (AhoyPoolLive_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(" > AhoyPoolHigh_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(") AhoyPoolHigh_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(" = AhoyPoolLive_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(";\n")
+		gen.funcDecls.WriteString("    ")
+		gen.funcDecls.WriteString(cStructName)
+		gen.funcDecls.WriteString("* __v = &__s->item;\n")
+		gen.funcDecls.WriteString("    memset(__v, 0, sizeof(")
+		gen.funcDecls.WriteString(cStructName)
+		gen.funcDecls.WriteString("));\n")
+		if alloc.defaults {
+			// The declared defaults: a calloc leaves a string field NULL,
+			// and the default is what the rest of the program expects.
+			for _, f := range structInfo.Fields {
+				if f.DefaultValue == "" || f.DefaultValue == "0" {
+					continue
+				}
+				gen.funcDecls.WriteString("__v->")
+				gen.funcDecls.WriteString(f.Name)
+				gen.funcDecls.WriteString(" = ")
+				gen.funcDecls.WriteString(f.DefaultValue)
+				gen.funcDecls.WriteString(";\n")
+			}
+		}
+		gen.funcDecls.WriteString("return __v; }\n\n")
 	}
-	gen.funcDecls.WriteString("return __v; }\n\n")
 
 	// Generate static fields as global variables
 	for _, field := range staticFields {
@@ -20112,6 +20126,28 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 }
 
 // Helper to generate C code for a default value
+// writeStructShellAlloc emits the allocation half of a heap shell for a
+// struct value stored in an array. Pooled Ahoy structs take a raw pool slot
+// (no declared defaults) so the AhoyReleaseX emitted by struct-array teardown
+// recycles the very same slot. Plain malloc here left every released shell
+// stranded on a free list that AhoyAllocX never consumed — one leaked shell
+// per node death in spawn-heavy games. C structs without a generated pool
+// keep the malloc path.
+func (gen *CodeGenerator) writeStructShellAlloc(cStructName string) {
+	gen.output.WriteString("({ ")
+	gen.output.WriteString(cStructName)
+	gen.output.WriteString("* __tmp = ")
+	if raw, ok := gen.rawPoolAllocFuncs[cStructName]; ok && raw != "" {
+		gen.output.WriteString(raw)
+		gen.output.WriteString("(); ")
+	} else {
+		gen.output.WriteString("malloc(sizeof(")
+		gen.output.WriteString(cStructName)
+		gen.output.WriteString(")); ")
+	}
+	gen.output.WriteString("*__tmp = ")
+}
+
 func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 	if node == nil {
 		return ""
