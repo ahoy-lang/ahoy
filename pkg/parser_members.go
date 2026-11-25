@@ -113,6 +113,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			// Decrement depth
 			p.inFunctionCall--
 
+			recvType := p.methodReceiverType(object)
 			object = p.newNode(ASTNode{
 				Type:     NODE_METHOD_CALL,
 				Value:    member.Value,
@@ -120,8 +121,8 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 				Children: []*ASTNode{object, args},
 				// Record the receiver type now: parse-time scopes are
 				// accurate, while check/generate-time maps have been reset.
-				RecvType: p.methodReceiverType(object),
 			})
+			object.SetRecvType(recvType)
 		} else {
 			// Check if this is the special .type property
 			if member.Value == "type" {

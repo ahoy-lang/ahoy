@@ -88,8 +88,6 @@ type ASTNode struct {
 	File         string      // Source file; set on top-level nodes only (see stampNodeFiles)
 	DefaultValue *ASTNode    // For default parameter values
 	Method       *MethodInfo // Non-nil for method/associated function declarations
-	RecvType     string      // Method calls: receiver type recorded at parse time ("" if unknown)
-	EnumType     string      // Type of enum (int, string, color, etc.) or "" for mixed
 	IsMutable    bool        // For enum members marked as mutable
 	IsStatic     bool        // For struct fields prefixed with # (static/shared)
 	IsConst      bool        // For struct fields in SCREAMING_SNAKE_CASE (immutable)
@@ -100,18 +98,141 @@ type ASTNode struct {
 	// IsDefault marks a generated contract table field whose method has a
 	// default implementation.
 	IsDefault bool
-	// Bindings names the payload fields bound by a sum switch case:
-	// `on .DATA(data, count):` stores ["data", "count"].
-	Bindings []string
-	// ReturnStruct is the generated C struct used by a multi-return
-	// contract method's signature node / table field.
-	ReturnStruct string
-	// DefaultFunc points from a contract method signature node to the
-	// generated free function that holds its default body.
-	DefaultFunc *ASTNode
-	// Condition is the parsed expression of a `when COND then` statement.
-	// Value keeps the legacy single-flag spelling for -D/platform checks.
-	Condition *ASTNode
+	// extra holds rarely-set fields. ASTNode is copied once per node into the
+	// parser's chunk allocator; keeping these out of the common path shrinks
+	// the struct from 208 to 128 bytes (~21 MB on the Bell editor) and cuts
+	// both newNode copies and GC scanning.
+	extra *ASTNodeExtra
+}
+
+// ASTNodeExtra holds fields that only a small fraction of nodes use. Access
+// through the methods below so most nodes never allocate one.
+type ASTNodeExtra struct {
+	RecvType     string   // Method call receiver type recorded at parse time
+	EnumType     string   // Enum element type (int, string, color, ...)
+	Bindings     []string // Payload names bound by `on .VARIANT(a, b):`
+	ReturnStruct string   // Generated struct for a multi-return contract method
+	DefaultFunc  *ASTNode // Contract default implementation free function
+	Condition    *ASTNode // Parsed condition of `when COND then`
+}
+
+func (n *ASTNode) ensureExtra() *ASTNodeExtra {
+	if n.extra == nil {
+		n.extra = &ASTNodeExtra{}
+	}
+	return n.extra
+}
+
+// RecvType reports the method receiver type recorded at parse time.
+func (n *ASTNode) RecvType() string {
+	if n == nil || n.extra == nil {
+		return ""
+	}
+	return n.extra.RecvType
+}
+
+func (n *ASTNode) SetRecvType(v string) {
+	if v == "" {
+		if n.extra != nil {
+			n.extra.RecvType = ""
+		}
+		return
+	}
+	n.ensureExtra().RecvType = v
+}
+
+func (n *ASTNode) EnumType() string {
+	if n == nil || n.extra == nil {
+		return ""
+	}
+	return n.extra.EnumType
+}
+
+func (n *ASTNode) SetEnumType(v string) {
+	if v == "" {
+		if n.extra != nil {
+			n.extra.EnumType = ""
+		}
+		return
+	}
+	n.ensureExtra().EnumType = v
+}
+
+func (n *ASTNode) Bindings() []string {
+	if n == nil || n.extra == nil {
+		return nil
+	}
+	return n.extra.Bindings
+}
+
+func (n *ASTNode) SetBindings(v []string) {
+	if len(v) == 0 {
+		if n.extra != nil {
+			n.extra.Bindings = nil
+		}
+		return
+	}
+	n.ensureExtra().Bindings = v
+}
+
+func (n *ASTNode) ReturnStruct() string {
+	if n == nil || n.extra == nil {
+		return ""
+	}
+	return n.extra.ReturnStruct
+}
+
+func (n *ASTNode) SetReturnStruct(v string) {
+	if v == "" {
+		if n.extra != nil {
+			n.extra.ReturnStruct = ""
+		}
+		return
+	}
+	n.ensureExtra().ReturnStruct = v
+}
+
+func (n *ASTNode) DefaultFunc() *ASTNode {
+	if n == nil || n.extra == nil {
+		return nil
+	}
+	return n.extra.DefaultFunc
+}
+
+func (n *ASTNode) SetDefaultFunc(v *ASTNode) {
+	if v == nil {
+		if n.extra != nil {
+			n.extra.DefaultFunc = nil
+		}
+		return
+	}
+	n.ensureExtra().DefaultFunc = v
+}
+
+func (n *ASTNode) Condition() *ASTNode {
+	if n == nil || n.extra == nil {
+		return nil
+	}
+	return n.extra.Condition
+}
+
+func (n *ASTNode) SetCondition(v *ASTNode) {
+	if v == nil {
+		if n.extra != nil {
+			n.extra.Condition = nil
+		}
+		return
+	}
+	n.ensureExtra().Condition = v
+}
+
+func (n *ASTNode) cloneExtra() *ASTNodeExtra {
+	if n == nil || n.extra == nil {
+		return nil
+	}
+	c := *n.extra
+	c.Bindings = append([]string(nil), n.extra.Bindings...)
+	return &c
 }
 
 // ParseError, its File/Severity fields and stampErrorFiles live in
@@ -1429,21 +1550,21 @@ func (p *Parser) copyASTNode(node *ASTNode) *ASTNode {
 		defaultValue = p.copyASTNode(node.DefaultValue)
 	}
 
-	return p.newNode(ASTNode{
+	n := p.newNode(ASTNode{
 		Type:             node.Type,
 		Value:            node.Value,
 		Children:         children,
 		DataType:         node.DataType,
 		Line:             node.Line,
 		DefaultValue:     defaultValue,
-		EnumType:         node.EnumType,
 		IsMutable:        node.IsMutable,
 		IsStatic:         node.IsStatic,
 		IsConst:          node.IsConst,
 		IsDefault:        node.IsDefault,
 		IsSumConstructor: node.IsSumConstructor,
-		DefaultFunc:      node.DefaultFunc,
 	})
+	n.extra = node.cloneExtra()
+	return n
 }
 
 // Skip optional newlines and indents

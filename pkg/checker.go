@@ -1622,7 +1622,7 @@ func switchHasBindings(node *ASTNode) bool {
 		return false
 	}
 	for _, caseNode := range node.Children[1:] {
-		if caseNode != nil && len(caseNode.Bindings) > 0 {
+		if caseNode != nil && len(caseNode.Bindings()) > 0 {
 			return true
 		}
 	}
@@ -1645,15 +1645,15 @@ func (c *checker) checkSwitchCases(node *ASTNode) {
 			delete(c.sumNarrow, base)
 		}
 
-		if caseNode != nil && len(caseNode.Bindings) > 0 {
+		if caseNode != nil && len(caseNode.Bindings()) > 0 {
 			if base == "" || sd == nil || variant == "" {
 				c.errorAt(caseNode, "payload bindings need a single-variant case on a sum: on .VARIANT(name, ...):")
-			} else if len(caseNode.Bindings) != len(fields) {
-				c.errorAt(caseNode, "variant '%s' of sum '%s' has %d payload field(s), but %d binding(s) were given", variant, sd.Name, len(fields), len(caseNode.Bindings))
+			} else if len(caseNode.Bindings()) != len(fields) {
+				c.errorAt(caseNode, "variant '%s' of sum '%s' has %d payload field(s), but %d binding(s) were given", variant, sd.Name, len(fields), len(caseNode.Bindings()))
 			} else {
 				c.pushScope()
 				seen := map[string]bool{}
-				for i, name := range caseNode.Bindings {
+				for i, name := range caseNode.Bindings() {
 					if seen[name] {
 						c.errorAt(caseNode, "binding '%s' is declared twice in this case", name)
 					}
@@ -3166,7 +3166,7 @@ func (c *checker) resolveMethodCall(call *ASTNode) (string, bool, bool, bool) {
 		}
 		return "", false, false, false
 	}
-	recvType := call.RecvType
+	recvType := call.RecvType()
 	if recvType == "" {
 		recvType = NormalizeReceiverType(c.p.inferType(object))
 	}
@@ -3279,7 +3279,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 		return
 	}
 	{
-		rt := node.RecvType
+		rt := node.RecvType()
 		if rt == "" {
 			rt = NormalizeReceiverType(c.p.inferType(object))
 		}
@@ -3335,7 +3335,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	// out of a named struct, so `nodes[i].ready(...)` is not a call the
 	// generator can make (it would read the field off the array, not off
 	// the element). Bind the element to a local first.
-	fieldRecvType := node.RecvType
+	fieldRecvType := node.RecvType()
 	if fieldRecvType == "" {
 		fieldRecvType = NormalizeReceiverType(c.p.inferType(object))
 	}
@@ -3374,7 +3374,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	// is a call the generator cannot make: it reads the callback out of a
 	// named struct. Say so, instead of calling it a missing method.
 	if object.Type != NODE_IDENTIFIER {
-		fieldRecvType := NormalizeReceiverType(strings.TrimSuffix(node.RecvType, "*"))
+		fieldRecvType := NormalizeReceiverType(strings.TrimSuffix(node.RecvType(), "*"))
 		if fieldRecvType == "" {
 			fieldRecvType = NormalizeReceiverType(c.p.inferType(object))
 		}
@@ -3438,7 +3438,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 		// site usually passes a value. Validate against the pointer spelling
 		// so `c.inc()` on a Counter value does not look like a type error.
 		if withRecv && pointerRecv {
-			recvType := strings.TrimSuffix(node.RecvType, "*")
+			recvType := strings.TrimSuffix(node.RecvType(), "*")
 			if recvType == "" {
 				recvType = NormalizeReceiverType(c.p.inferType(object))
 			}
@@ -3502,7 +3502,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	// Builtin method validation: string.anything() / array.anything() must fail here,
 	// not as obscure C link errors. Unknown receivers stay silent (lenient).
 	{
-		rt := node.RecvType
+		rt := node.RecvType()
 		if rt == "" {
 			rt = NormalizeReceiverType(c.p.inferType(object))
 			if rt == "" && object.Type == NODE_IDENTIFIER {
@@ -3561,7 +3561,7 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 		c.errorAt(node, "Type '%s' has no associated function '%s'", object.Value, method)
 		return
 	}
-	recvType := node.RecvType
+	recvType := node.RecvType()
 	if recvType == "" {
 		recvType = NormalizeReceiverType(c.p.inferType(object))
 	}

@@ -233,11 +233,11 @@ func (p *Parser) buildSumDeclarations(name string, line int, variants []sumVaria
 
 	// 1. tag enum
 	enum := p.newNode(ASTNode{
-		Type:     NODE_ENUM_DECLARATION,
-		Value:    kindName,
-		EnumType: "int",
-		Line:     line,
+		Type:  NODE_ENUM_DECLARATION,
+		Value: kindName,
+		Line:  line,
 	})
+	enum.SetEnumType("int")
 	var enumMembers []*ASTNode
 	for _, v := range variants {
 		m := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: v.name, Line: v.line, Children: []*ASTNode{}})

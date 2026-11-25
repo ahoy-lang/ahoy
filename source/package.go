@@ -421,25 +421,48 @@ func (pm *PackageManager) LoadPackageFromDirectory(dirPath string) (*Package, er
 	}
 	loadFailures := []loadFailure{}
 
+	// Load every .ahoy file in parallel, then group in directory order. This
+	// mirrors LoadPackageFromFile; imported engine directories can contain
+	// dozens of files, and the sequential loop made `imports=` the largest
+	// front-end phase on the editor.
+	type dirFile struct {
+		name string
+		pf   *PackageFile
+		err  error
+	}
+	var ahoyFiles []string
 	for _, file := range files {
 		if file.IsDir() || !strings.HasSuffix(file.Name(), ".ahoy") {
 			continue
 		}
+		ahoyFiles = append(ahoyFiles, file.Name())
+	}
+	loaded := make([]dirFile, len(ahoyFiles))
+	var wg sync.WaitGroup
+	for i, name := range ahoyFiles {
+		wg.Add(1)
+		go func(idx int, fileName string) {
+			defer wg.Done()
+			filePath := filepath.Join(dirPath, fileName)
+			pf, err := pm.LoadFile(filePath)
+			loaded[idx] = dirFile{name: fileName, pf: pf, err: err}
+		}(i, name)
+	}
+	wg.Wait()
 
-		filePath := filepath.Join(dirPath, file.Name())
-		pf, err := pm.LoadFile(filePath)
-		if err != nil {
+	for _, res := range loaded {
+		if res.err != nil {
 			// Skip files that fail to parse; the warning waits until
 			// grouping below, when we know which programs this import
 			// actually includes.
-			loadFailures = append(loadFailures, loadFailure{name: file.Name(), peek: peekProgramName(filePath), err: err})
+			filePath := filepath.Join(dirPath, res.name)
+			loadFailures = append(loadFailures, loadFailure{name: res.name, peek: peekProgramName(filePath), err: res.err})
 			continue
 		}
-
-		if pf.ProgramName == "" {
-			standaloneFiles = append(standaloneFiles, *pf)
+		if res.pf.ProgramName == "" {
+			standaloneFiles = append(standaloneFiles, *res.pf)
 		} else {
-			packageFiles[pf.ProgramName] = append(packageFiles[pf.ProgramName], *pf)
+			packageFiles[res.pf.ProgramName] = append(packageFiles[res.pf.ProgramName], *res.pf)
 		}
 	}
 

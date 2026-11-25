@@ -85,11 +85,11 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 	}
 
 	enum := p.newNode(ASTNode{
-		Type:     NODE_ENUM_DECLARATION,
-		Value:    name.Value,
-		Line:     name.Line,
-		EnumType: enumType,
+		Type:  NODE_ENUM_DECLARATION,
+		Value: name.Value,
+		Line:  name.Line,
 	})
+	enum.SetEnumType(enumType)
 
 	// Parse enum members based on type
 	for p.current().Type != TOKEN_END && p.current().Type != TOKEN_DEDENT && p.current().Type != TOKEN_EOF {
@@ -592,7 +592,10 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 				ownPrefix = "own "
 				p.advance()
 			}
-			// Type is optional - if not present, treat as any
+			// Type is required. Untyped parameters used to mean `any` and
+			// triggered a whole-program call-site inference pass; that made
+			// every compile pay for a feature almost no real code used.
+			// `:any` remains as the explicit opt-in to generic handling.
 			if p.isTypeToken(p.current().Type) {
 				// Parse complex types like array[int] or dict<string,int>
 				paramType = p.parseComplexReturnType()
@@ -600,7 +603,7 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 					paramType = ownPrefix + paramType
 				}
 			} else {
-				// No type specified - any (generic) parameter
+				p.recordErrorAtLine(fmt.Sprintf("Parameter '%s' must have an explicit type (write ': any' if you really want an untyped/generic parameter)", paramName.Value), paramName.Line)
 				paramType = "any"
 				if ownPrefix != "" {
 					// `own` without a type means own any.
@@ -608,7 +611,7 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 				}
 			}
 		} else {
-			// No colon, no type - any (generic) parameter
+			p.recordErrorAtLine(fmt.Sprintf("Parameter '%s' must have an explicit type (write ': any' if you really want an untyped/generic parameter)", paramName.Value), paramName.Line)
 			paramType = "any"
 		}
 

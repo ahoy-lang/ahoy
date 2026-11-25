@@ -23,22 +23,23 @@ import (
 // modes fall back to the ordinary pipeline.
 
 type fastRunFlags struct {
-	SourceFile  string
-	AbsPath     string
-	OutputName  string
-	Target      string
-	Inc         bool
-	Run         bool
-	EmitC       bool
-	HotReload   bool
-	ColdReload  bool
-	Sea         bool
-	Release     bool
-	ShowLeaks   bool
-	Fast        bool
-	NoSemantics bool
-	Strict      bool
-	Profile     bool
+	SourceFile   string
+	AbsPath      string
+	OutputName   string
+	Target       string
+	Inc          bool
+	Run          bool
+	EmitC        bool
+	HotReload    bool
+	ColdReload   bool
+	Sea          bool
+	Release      bool
+	ShowLeaks    bool
+	Fast         bool
+	NoCrashLines bool
+	NoSemantics  bool
+	Strict       bool
+	Profile      bool
 }
 
 func (f fastRunFlags) eligible() bool {
@@ -79,9 +80,9 @@ func fastRunCacheKey(f fastRunFlags) string {
 		b.WriteString(d)
 		b.WriteByte('\x00')
 	}
-	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nosem=%t;strict=%t;release=%t;sea=%t",
+	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t",
 		singleTU, arenaRoutingLevel, arenaMarksEnabled, fstringLegacy,
-		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoSemantics, f.Strict, f.Release, f.Sea)
+		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea)
 	b.WriteString("\x00go:")
 	b.WriteString(runtime.Version())
 	b.WriteString("\x00codegen:")
@@ -160,7 +161,11 @@ func runFastCachedBuild(f fastRunFlags) (int, bool) {
 // saveFastRunCache is called after a successful default debug compile+link,
 // before the program runs.
 func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package, executable string, linkArgs []string) {
+	debug := os.Getenv("AHOY_RUNCACHE_DEBUG") != ""
 	if !f.eligible() || executable == "" {
+		if debug {
+			fmt.Fprintf(os.Stderr, "runcache: not eligible (eligible=%v exe=%q)\n", f.eligible(), executable)
+		}
 		return
 	}
 	programName := pkg.Name
@@ -174,7 +179,13 @@ func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package,
 	key := fastRunCacheKey(f)
 	files, dirs, ok := collectFastRunStamps(pkg, imports, linkArgs)
 	if !ok {
+		if debug {
+			fmt.Fprintf(os.Stderr, "runcache: collectFastRunStamps rejected\n")
+		}
 		return
+	}
+	if debug {
+		fmt.Fprintf(os.Stderr, "runcache: stamps files=%d dirs=%d\n", len(files), len(dirs))
 	}
 	cachedExe := fastRunExePath(program, key)
 	if err := copyFastRunFile(executable, cachedExe); err != nil {
@@ -191,6 +202,9 @@ func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package,
 		return
 	}
 	manifestPath := fastRunManifestPath(program, key)
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0755); err != nil {
+		return
+	}
 	tmp := manifestPath + ".tmp"
 	if err := os.WriteFile(tmp, data, 0644); err != nil {
 		return
@@ -203,6 +217,7 @@ func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package,
 }
 
 func collectFastRunStamps(pkg *Package, imports map[string]*Package, linkArgs []string) ([]fastRunFileStamp, []fastRunDirStamp, bool) {
+	debug := os.Getenv("AHOY_RUNCACHE_DEBUG") != ""
 	files := make(map[string]fastRunFileStamp)
 	dirs := make(map[string]fastRunDirStamp)
 
@@ -270,10 +285,16 @@ func collectFastRunStamps(pkg *Package, imports map[string]*Package, linkArgs []
 		}
 		visitedHeaders[abs] = true
 		headerCount++
-		if headerCount > 512 {
+		if headerCount > 4096 {
+			if os.Getenv("AHOY_RUNCACHE_DEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "runcache: header cap exceeded at %s\n", abs)
+			}
 			return false
 		}
 		if !addFile(abs) || !addDir(filepath.Dir(abs)) {
+			if os.Getenv("AHOY_RUNCACHE_DEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "runcache: cannot stamp header %s\n", abs)
+			}
 			return false
 		}
 		// System headers are effectively immutable per machine and can pull
@@ -292,11 +313,12 @@ func collectFastRunStamps(pkg *Package, imports map[string]*Package, linkArgs []
 			}
 			resolved, ok := resolveFastRunInclude(inc, filepath.Dir(abs), includeDirs, angle)
 			if !ok {
-				// A missing quoted include means the C compiler would not
-				// find it either; skip caching this build. Missing angle
-				// includes are usually conditional/system paths.
-				if !angle {
-					return false
+				// Inactive conditional includes are common (raylib's
+				// rlsw.h references ESP-only headers under #ifdef). A
+				// missing *active* quoted include would have failed the C
+				// compile before we got here, so skip rather than reject.
+				if debug {
+					fmt.Fprintf(os.Stderr, "runcache: skipping unresolved include %q from %s\n", inc, abs)
 				}
 				continue
 			}

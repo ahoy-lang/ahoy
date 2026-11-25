@@ -236,7 +236,7 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 			}
 			p.storeStructDefinition(retStruct, methodName.Line)
 			container.Children = append(container.Children, retStruct)
-			sig.ReturnStruct = returnStruct
+			sig.SetReturnStruct(returnStruct)
 			fieldRet = returnStruct
 		}
 
@@ -271,7 +271,7 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 			}
 			p.advance() // ':'
 			defFn := p.parseContractDefaultFunction(name.Value, methodName.Value, params, ret, methodName.Line)
-			sig.DefaultFunc = defFn
+			sig.SetDefaultFunc(defFn)
 			method.HasDefault = true
 			method.DefaultName = defFn.Value
 			field.IsDefault = true

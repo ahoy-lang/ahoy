@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"ahoy"
@@ -224,9 +225,16 @@ type CodeGenerator struct {
 	crashPathRoot                 string                                   // Longest common dir of all sources + trailing sep; stripped from crash-location paths so release binaries don't leak absolute build paths
 	currentFunction               string                                   // Current function being generated
 	currentAhoyFunction           string                                   // Ahoy-level name of currentFunction (for crash reports; currentFunction holds the C name)
+	lastCrashFile                 string                                   // crash store: last emitted __ahoy_file
+	lastCrashFunc                 string                                   // crash store: last emitted __ahoy_func
+	crashLocDirty                 bool                                     // a call may have overwritten __ahoy_file/__ahoy_func
 	currentFunctionReturnType     string                                   // Return type of current function
 	currentFunctionHasMultiReturn bool                                     // Whether current function has multiple returns
 	hasMainFunc                   bool                                     // Whether there's an Ahoy main function
+	hasUntypedParams              bool                                     // Any function parameter without an explicit type (enables call-site inference)
+	funcHasStructLiteral          map[string]bool                          // function name -> body declares a Type{...} literal
+	parallelEmittedRefThunks      map[string]bool                          // parallel codegen: &func thunk names already emitted
+	parallelCapture               bool                                     // parallel codegen: body goes to a small per-function buffer
 	pendingGlobals                []*ahoy.ASTNode                          // top-level variables to initialize at main entry
 	globalExterns                 strings.Builder                          // extern declarations appended inside main.h
 	arrayElementTypes             map[string]string                        // array variable name -> element type
@@ -400,6 +408,32 @@ var fstringLegacy bool
 
 func arenaRoutingOn() bool { return arenaRoutingLevel != "off" }
 
+func newCodeBuilder(capacity int) *strings.Builder {
+	b := &strings.Builder{}
+	if capacity > 0 {
+		b.Grow(capacity)
+	}
+	return b
+}
+
+// sourceBuilderCapacity estimates a generated-C buffer size for one source
+// file. Ahoy emits roughly 6-10x its input size as C; reserving that up front
+// avoids the repeated grow-and-copy passes for large TUs (the editor's
+// inspector.ahoy alone produces ~1.5 MB). Fall back to the old fixed size if
+// the source cannot be stat'ed.
+func sourceBuilderCapacity(path string) int {
+	if path != "" {
+		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+			capacity := int(info.Size()) * 5
+			if capacity < outputBuilderInitialSize {
+				capacity = outputBuilderInitialSize
+			}
+			return capacity
+		}
+	}
+	return outputBuilderInitialSize
+}
+
 func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	SpawnUsed = false
 	// Crash-location tracking writes three process-wide globals from every
@@ -408,8 +442,16 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// the setting afterwards for the next compile in a watch process.
 	savedCrashTracking := CrashLineTracking
 	defer func() { CrashLineTracking = savedCrashTracking }()
+	traceCodegen := os.Getenv("AHOY_CODEGEN_TRACE") != ""
+	traceLast := time.Now()
+	traceMark := func(name string) {
+		if traceCodegen {
+			fmt.Fprintf(os.Stderr, "codegen %-28s %v\n", name, time.Since(traceLast))
+			traceLast = time.Now()
+		}
+	}
 	gen := &CodeGenerator{
-		output:                 &strings.Builder{},
+		output:                 newCodeBuilder(256 * 1024),
 		includes:               make(map[string]bool),
 		orderedIncludes:        make([]string, 0),
 		variables:              make(map[string]string),
@@ -432,6 +474,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		stringMethods:          make(map[string]bool),
 		dictMethods:            make(map[string]bool),
 		hasMainFunc:            false,
+		funcHasStructLiteral:   make(map[string]bool),
 		arrayElementTypes:      make(map[string]string),
 		distinctTypes:          make(map[string]string),
 		array2DElementTypes:    make(map[string]string),
@@ -515,6 +558,23 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		constantValues:          make(map[string]interface{}),
 		globalConstantGetters:   make(map[string]ConstantInfo),
 	}
+
+	// Generated C is large and append-heavy: the editor emits ~15 MB across
+	// ~90 TUs. Grow the shared buffers once so the hot codegen path does not
+	// repeatedly reallocate and copy them. Per-source-file builders are sized
+	// from their input file in funcImplTarget.
+	gen.header.Grow(512 * 1024)
+	gen.funcDecls.Grow(2 * 1024 * 1024)
+	gen.funcForwardDecls.Grow(256 * 1024)
+	gen.funcReturnStructs.Grow(64 * 1024)
+	gen.constantDecls.Grow(64 * 1024)
+	gen.enumDecls.Grow(16 * 1024)
+	gen.structDecls.Grow(128 * 1024)
+	gen.destroyDecls.Grow(64 * 1024)
+	gen.closureDecls.Grow(64 * 1024)
+	gen.contractImplDecls.Grow(64 * 1024)
+	gen.globalExterns.Grow(16 * 1024)
+
 	// Add standard includes
 	gen.includes["stdio.h"] = true
 	gen.orderedIncludes = append(gen.orderedIncludes, "stdio.h")
@@ -535,40 +595,39 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// Generate hash map implementation
 	gen.writeHashMapImplementation()
+	traceMark("hashmap-impl")
 
 	// First pass: scan imports to populate C type definitions BEFORE code generation
 	gen.scanImports(ast)
+	traceMark("scan-imports")
 
 	// Second pass: scan all enums, structs, and constants for forward declaration
 	gen.scanTypeDeclarations(ast)
+	traceMark("scan-types")
 	// A struct:soa field can name a struct declared in another file; now
-	// that every type is known, promote the remaining boxed columns.
+	// that every type is known, promote the remaining boxed columns. The same
+	// walk records every flat column type for the header.
 	gen.promoteSoaStructColumns(ast)
-	// Record every flat column type (including struct columns) before the
-	// header emits typedefs.
-	gen.collectSoaColumnTypes(ast)
+	traceMark("soa")
 
 	// Method table: user-defined methods (@ (recv T) name, @ T.name) keyed by
 	// receiver type, built once from the whole (possibly merged) program AST.
-	gen.methodTable = ahoy.CollectMethods(ast)
+	// Function signatures, C-header types and spawn discovery are independent
+	// (disjoint maps), so run the four passes together. They only read the
+	// merged AST and the completed type tables.
+	var prepWG sync.WaitGroup
+	prepWG.Add(4)
+	go func() { defer prepWG.Done(); gen.methodTable = ahoy.CollectMethods(ast) }()
+	go func() { defer prepWG.Done(); gen.scanFunctionSignatures(ast) }()
+	go func() { defer prepWG.Done(); gen.scanCHeaderTypes(ast) }()
+	go func() { defer prepWG.Done(); gen.scanSpawnUsage(ast) }()
+	prepWG.Wait()
+	traceMark("prep-parallel")
 
-	// Third pass: check if there's a main function and collect function signatures
-	gen.checkForMainFunction(ast)
-
-	// Fourth pass: infer return types for all functions with infer keyword
-	gen.inferAllFunctionReturnTypes(ast)
-
-	// Fourth-and-a-half pass: record every function's signature. A `&name`
-	// reference to a function defined later in the file needs the parameter
-	// types now; recording them only while generating that function's own body
-	// produced thunks with no parameters at all, which the C compiler rejected.
-	gen.scanFunctionSignatures(ast)
-
-	// Fifth pass: scan variable declarations to populate type information
-	// Imported C headers first: the variable-type pre-pass needs to know a
-	// callback typedef (LogCallback) before it types a variable holding one.
-	gen.scanCHeaderTypes(ast)
+	// Fifth pass: scan variable declarations to populate type information.
+	// Needs C callback typedefs and function signatures from the group above.
 	gen.scanVariableTypes(ast)
+	traceMark("scan-vars")
 
 	// Crash locations are reported relative to the longest common directory
 	// of the program's sources, so shipped binaries don't embed absolute
@@ -577,12 +636,13 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// Sixth pass: infer parameter types from function call sites
 	gen.inferParameterTypesFromCalls(ast)
+	traceMark("infer-params")
 
-	// Sixth pass: scan for method calls to determine which helper functions we need
-	gen.scanForMethodCalls(ast)
-
-	// Sixth-and-a-half pass: scan for function calls to track which functions are actually used
-	gen.scanForFunctionCalls(ast)
+	// Sixth pass: scan method/function call usage to determine which helper
+	// functions and JSON/job facilities the program needs. These used to be
+	// two full AST walks; they touch disjoint maps, so one walk does both.
+	gen.scanCallUsage(ast)
+	traceMark("scan-calls")
 
 	// Concurrency pass: find `ahoy f(...)` spawns, then reject shared mutable
 	// state that could race. Both use the whole-program AST, so the checks are
@@ -591,7 +651,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// function can hand a task the caller's array, and the claim must land
 	// on the real storage.
 	gen.collectFuncBodies(ast)
-	gen.scanSpawnUsage(ast)
+	traceMark("collect-bodies")
 	SpawnUsed = gen.useSpawn
 	if gen.useSpawn {
 		CrashLineTracking = false
@@ -603,14 +663,17 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.currentGoGroupVar = "__ahoy_go_group_top"
 	}
 	gen.checkConcurrency(ast)
+	traceMark("check-concurrency")
 
 	// Seventh pass: Generate all type declarations (enums, structs) first
 	gen.generateTypeDeclarations(ast)
+	traceMark("gen-types")
 
 	// Record function bodies for alias-return analysis (passthrough calls):
 	// a callee returning its parameter/global/field aliases it, so callers
 	// must not track the result as fresh. Pre-pass covers forward refs.
 	gen.collectFuncBodies(ast)
+	traceMark("collect-bodies")
 
 	if gen.topLevelSpawn {
 		// Hoist task-handle locals for top-level writer spawns, matching the
@@ -636,9 +699,15 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// Top-level variables become persistent package globals. They are
 	// declared at file scope and initialized once at the start of ahoy_main.
 	gen.collectGlobalVariables(ast)
+	traceMark("collect-globals")
 
 	// Generate main code (skipping type declarations since they're already generated)
-	gen.generateNode(ast)
+	if parallelCodegenEnabled() && !singleTU {
+		generateProgramParallel(gen, ast)
+	} else {
+		gen.generateNode(ast)
+	}
+	traceMark("generate-bodies")
 
 	// Check if there were any errors
 	if gen.hasError {
@@ -680,6 +749,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// Generate JSON helper functions if JSON is used
 	gen.writeJSONHelperFunctions()
+	traceMark("write-helpers")
 
 	// Build final output. In multi-TU mode the type/forward-decl portion is
 	// also written to gen.header so it can become main.h; the single .c still
@@ -687,6 +757,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// main.h alongside for tooling/PCH. Engine headers (glue.h, sdl_platform.h)
 	// stay in the .c only.
 	var result strings.Builder
+	// main.c contains the shared runtime plus main(); ~320 KB on the editor,
+	// but reserve from the already-built function buffer so this does not
+	// depend on the program shape.
+	result.Grow(gen.funcDecls.Len() + 2*1024*1024)
 
 	// Fix raylib/raymath include order - raylib.h must come before raymath.h
 	// to avoid duplicate Vector2/Vector3/Vector4/Matrix definitions
@@ -715,6 +789,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// the task runtime can add task/spawn attribution when the failure came
 	// from a spawned task. The default (no task runtime) prints and exits.
 	gen.header.WriteString("void ahoy_fatal_exit_at(const char* file, int line);\n\n")
+	gen.header.WriteString("void ahoy_bounds_fail(const char* file, int line, const char* message, const char* label, const char* name, int idx, int len);\n\n")
 	// Arena globals (defined in main.c).
 	gen.header.WriteString("typedef struct AhoyArena AhoyArena;\n")
 	// tcc (the embedded backend used by `ahoy -r` / bell/run.sh) implements
@@ -1318,6 +1393,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 			}
 			slug := slugForSource(src)
 			var per strings.Builder
+			per.Grow(b.Len() + 1024)
 			per.WriteString("#include \"main.h\"\n\n")
 			for _, inc := range engineIncludes {
 				if strings.HasSuffix(inc, ".h") && (strings.HasPrefix(inc, "/") || strings.HasPrefix(inc, ".")) {
@@ -1337,6 +1413,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		}
 	}
 
+	traceMark("assemble")
 	return gen.header.String(), files
 }
 
@@ -1493,6 +1570,21 @@ void ahoy_fatal_exit_at(const char* file, int line) {
     }
     fflush(stderr);
     exit(1);
+}
+
+/* Bounds failures used to be expanded as six fprintf calls per access site
+ * (6.5k of them in the Bell editor, ~2.5 MB of generated C). One call keeps
+ * the same report while making the generated C dramatically smaller. */
+void ahoy_bounds_fail(const char* file, int line, const char* message, const char* label, const char* name, int idx, int len) {
+    fprintf(stderr, "RUNTIME ERROR: %s\n", message);
+    if (file != NULL && file[0] != '\0') fprintf(stderr, "  File: %s\n", file);
+    if (line > 0) fprintf(stderr, "  Line: %d\n", line);
+    if (label != NULL && label[0] != '\0' && name != NULL && name[0] != '\0') {
+        fprintf(stderr, "  %s: %s\n", label, name);
+    }
+    if (idx >= 0) fprintf(stderr, "  Index: %d\n", idx);
+    if (len >= 0) fprintf(stderr, "  Valid range: 0 to %d\n", len - 1);
+    ahoy_fatal_exit_at(NULL, 0);
 }
 
 AhoyArena* ahoy_arena_new(size_t blockSize) {
@@ -2021,28 +2113,6 @@ func (gen *CodeGenerator) getHashMapDeclarations() string {
 	return decls.String()
 }
 
-// checkForMainFunction scans the AST for a main function and registers all user functions
-func (gen *CodeGenerator) checkForMainFunction(node *ahoy.ASTNode) {
-	if node == nil {
-		return
-	}
-
-	if node.Type == ahoy.NODE_FUNCTION {
-		// Register this as a user-defined function
-		funcName := node.Value
-		gen.userFunctions[funcName] = true
-
-		// Check if it's the main function
-		if funcName == "main" {
-			gen.hasMainFunc = true
-		}
-	}
-
-	for _, child := range node.Children {
-		gen.checkForMainFunction(child)
-	}
-}
-
 // collectGlobalVariables turns top-level variable declarations into package
 // globals. They are defined once at file scope (with an extern in main.h for
 // multi-TU builds) and initialized at the start of ahoy_main.
@@ -2252,50 +2322,71 @@ func commonSourceRoot(ast *ahoy.ASTNode, filename string) string {
 
 // scanCHeaderTypes parses imported C headers before the variable-type
 // pre-pass, registering callback typedefs and C type names. The generator
-// caches parsed headers, so the real import processing reuses this work.
+// caches parsed headers and this pass sees the same header once per file that
+// imports it, so dedupe by resolved path: the merged editor AST repeats its
+// 11 headers 239 times.
 func (gen *CodeGenerator) scanCHeaderTypes(node *ahoy.ASTNode) {
 	if node == nil {
 		return
 	}
-	if node.Type == ahoy.NODE_IMPORT_STATEMENT {
-		headerName := node.Value
-		if strings.HasSuffix(headerName, ".h") {
-			resolved := headerName
-			if strings.HasPrefix(headerName, "./") || strings.HasPrefix(headerName, "../") {
-				if abs, err := filepath.Abs(filepath.Join(filepath.Dir(gen.sourceFilename), headerName)); err == nil {
-					if _, statErr := os.Stat(abs); statErr == nil {
-						resolved = abs
+	seen := make(map[string]bool)
+	var walk func(*ahoy.ASTNode)
+	walk = func(n *ahoy.ASTNode) {
+		if n == nil {
+			return
+		}
+		if n.Type == ahoy.NODE_IMPORT_STATEMENT {
+			headerName := n.Value
+			if strings.HasSuffix(headerName, ".h") {
+				resolved := headerName
+				if strings.HasPrefix(headerName, "./") || strings.HasPrefix(headerName, "../") {
+					if abs, err := filepath.Abs(filepath.Join(filepath.Dir(gen.sourceFilename), headerName)); err == nil {
+						if _, statErr := os.Stat(abs); statErr == nil {
+							resolved = abs
+						}
 					}
 				}
-			}
-			headerPath := resolved
-			if !strings.HasPrefix(resolved, "/") {
-				for _, loc := range []string{resolved, "/usr/include/" + resolved, "/usr/local/include/" + resolved, "repos/raylib/src/" + resolved} {
-					if _, err := os.Stat(loc); err == nil {
-						headerPath = loc
-						break
+				headerPath := resolved
+				if !strings.HasPrefix(resolved, "/") {
+					for _, loc := range []string{resolved, "/usr/include/" + resolved, "/usr/local/include/" + resolved, "repos/raylib/src/" + resolved} {
+						if _, err := os.Stat(loc); err == nil {
+							headerPath = loc
+							break
+						}
 					}
 				}
-			}
-			if info := gen.getOrParseCHeader(headerPath); info != nil {
-				for name, td := range info.FuncPtrTypedefs {
-					gen.cFuncPtrTypedefs[name] = td
-				}
-				for typeName := range info.Structs {
-					gen.cTypeDefinitions[typeName] = true
-					gen.cTypeDefinitions[strings.ToLower(typeName)] = true
+				if !seen[headerPath] {
+					seen[headerPath] = true
+					if info := gen.getOrParseCHeader(headerPath); info != nil {
+						for name, td := range info.FuncPtrTypedefs {
+							gen.cFuncPtrTypedefs[name] = td
+						}
+						for typeName := range info.Structs {
+							gen.cTypeDefinitions[typeName] = true
+							gen.cTypeDefinitions[strings.ToLower(typeName)] = true
+						}
+					}
 				}
 			}
 		}
+		for _, child := range n.Children {
+			walk(child)
+		}
 	}
-	for _, child := range node.Children {
-		gen.scanCHeaderTypes(child)
-	}
+	walk(node)
 }
 
 // inferParameterTypesFromCalls analyzes function calls to infer parameter types
 func (gen *CodeGenerator) inferParameterTypesFromCalls(node *ahoy.ASTNode) {
 	if node == nil {
+		return
+	}
+	// Only an explicit `:any` (or legacy `:generic`) parameter needs call-site
+	// inference. Real programs annotate parameters, and the editor has zero
+	// such parameters; the pass builds a params map plus a local-variable map
+	// for every function and walks the whole AST twice. scanFunctionSignatures
+	// sets this flag while it is already visiting every parameter.
+	if !gen.hasUntypedParams {
 		return
 	}
 
@@ -2501,6 +2592,7 @@ func (gen *CodeGenerator) scanImports(node *ahoy.ASTNode) {
 		index      int
 	}
 	var headerImports []headerImport
+	seenHeaderImports := make(map[string]bool)
 
 	var collectImports func(n *ahoy.ASTNode)
 	collectImports = func(n *ahoy.ASTNode) {
@@ -2508,11 +2600,19 @@ func (gen *CodeGenerator) scanImports(node *ahoy.ASTNode) {
 			return
 		}
 		if n.Type == ahoy.NODE_IMPORT_STATEMENT && strings.HasSuffix(n.Value, ".h") {
-			headerImports = append(headerImports, headerImport{
-				headerName: n.Value,
-				namespace:  n.DataType,
-				index:      len(headerImports),
-			})
+			// A merged program repeats the same header import in every file
+			// that uses it (the editor has 239 import statements for 11
+			// distinct headers). Parsing/processing each repeat is pure
+			// duplicate work; the generated metadata is identical.
+			key := n.Value + "\x00" + n.DataType
+			if !seenHeaderImports[key] {
+				seenHeaderImports[key] = true
+				headerImports = append(headerImports, headerImport{
+					headerName: n.Value,
+					namespace:  n.DataType,
+					index:      len(headerImports),
+				})
+			}
 		}
 		for _, child := range n.Children {
 			collectImports(child)
@@ -2592,11 +2692,20 @@ func (gen *CodeGenerator) scanImports(node *ahoy.ASTNode) {
 	// Wait for all goroutines to complete
 	wg.Wait()
 
+	// Different spellings (`raylib.h`, `./raylib.h`) can still resolve to the
+	// same header; process each resolved path+namespace once.
+	seenResolved := make(map[string]bool, len(results))
+
 	// Process results in original order
 	for _, result := range results {
 		if result == nil || result.headerInfo == nil {
 			continue
 		}
+		resolvedKey := result.headerPath + "\x00" + result.namespace
+		if seenResolved[resolvedKey] {
+			continue
+		}
+		seenResolved[resolvedKey] = true
 
 		headerInfo := result.headerInfo
 		namespace := result.namespace
@@ -2686,7 +2795,7 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 	// Scan for enum declarations
 	if node.Type == ahoy.NODE_ENUM_DECLARATION {
 		enumName := node.Value
-		enumType := node.EnumType
+		enumType := node.EnumType()
 
 		// Store enum type
 		if enumType != "" {
@@ -2806,49 +2915,30 @@ func (gen *CodeGenerator) promoteSoaStructColumns(node *ahoy.ASTNode) {
 	}
 	if node.Type == ahoy.NODE_STRUCT_DECLARATION && node.DataType == "soa" {
 		for _, field := range node.Children {
-			if field.Type != ahoy.NODE_IDENTIFIER || field.IsStatic {
-				continue
-			}
-			if !strings.HasPrefix(field.DataType, "array[") || !strings.HasSuffix(field.DataType, "]") {
-				continue
-			}
-			elem := strings.TrimSuffix(strings.TrimPrefix(field.DataType, "array["), "]")
-			if gen.structs[elem] == nil {
-				continue
-			}
-			field.DataType = "soa_col[" + elem + "]"
-			if info := gen.structs[node.Value]; info != nil {
-				for i := range info.Fields {
-					if info.Fields[i].Name == field.Value {
-						info.Fields[i].AhoyType = field.DataType
-						info.Fields[i].Type = gen.mapType(field.DataType)
-					}
-				}
-			}
-		}
-	}
-	for _, child := range node.Children {
-		gen.promoteSoaStructColumns(child)
-	}
-}
-
-// collectSoaColumnTypes walks struct:soa declarations and records every
-// flat column type, including generated struct columns. The header needs
-// these names before any container struct is emitted.
-func (gen *CodeGenerator) collectSoaColumnTypes(node *ahoy.ASTNode) {
-	if node == nil {
-		return
-	}
-	if node.Type == ahoy.NODE_STRUCT_DECLARATION && node.DataType == "soa" {
-		for _, field := range node.Children {
 			if field.Type != ahoy.NODE_IDENTIFIER {
 				continue
 			}
+			if !field.IsStatic && strings.HasPrefix(field.DataType, "array[") && strings.HasSuffix(field.DataType, "]") {
+				elem := strings.TrimSuffix(strings.TrimPrefix(field.DataType, "array["), "]")
+				if gen.structs[elem] != nil {
+					field.DataType = "soa_col[" + elem + "]"
+					if info := gen.structs[node.Value]; info != nil {
+						for i := range info.Fields {
+							if info.Fields[i].Name == field.Value {
+								info.Fields[i].AhoyType = field.DataType
+								info.Fields[i].Type = gen.mapType(field.DataType)
+							}
+						}
+					}
+				}
+			}
+			// Record the final column type in the same walk. This used to be
+			// a separate collectSoaColumnTypes pass over the whole AST.
 			gen.soaColumn(field.DataType)
 		}
 	}
 	for _, child := range node.Children {
-		gen.collectSoaColumnTypes(child)
+		gen.promoteSoaStructColumns(child)
 	}
 }
 
@@ -2893,15 +2983,15 @@ func (gen *CodeGenerator) generateTypeDeclarations(node *ahoy.ASTNode) {
 			if child.Type != ahoy.NODE_IDENTIFIER {
 				continue
 			}
-			m := ahoy.ContractMethod{Name: child.Value, ReturnType: child.DataType, ReturnTypes: splitReturnTypes(child.DataType), ReturnStruct: child.ReturnStruct, Line: child.Line}
-			if child.DefaultFunc != nil {
+			m := ahoy.ContractMethod{Name: child.Value, ReturnType: child.DataType, ReturnTypes: splitReturnTypes(child.DataType), ReturnStruct: child.ReturnStruct(), Line: child.Line}
+			if child.DefaultFunc() != nil {
 				m.HasDefault = true
-				m.DefaultName = child.DefaultFunc.Value
+				m.DefaultName = child.DefaultFunc().Value
 				// The generated default thunk calls this function; it is not
 				// present in source call sites, so mark it live explicitly.
 				// Otherwise a default with an untyped (`any`) parameter is
 				// skipped as an unused function.
-				gen.calledFunctions[child.DefaultFunc.Value] = true
+				gen.calledFunctions[child.DefaultFunc().Value] = true
 			}
 			for _, p := range child.Children {
 				m.Params = append(m.Params, ahoy.ParameterInfo{Name: p.Value, Type: p.DataType})
@@ -2926,12 +3016,22 @@ func (gen *CodeGenerator) generateTypeDeclarations(node *ahoy.ASTNode) {
 	}
 }
 
-func (gen *CodeGenerator) scanForMethodCalls(node *ahoy.ASTNode) {
+// scanCallUsage is the merged form of scanForMethodCalls and
+// scanForFunctionCalls. Both are full recursive walks over the same AST and
+// write disjoint maps; merging saves a complete traversal on every compile.
+func (gen *CodeGenerator) scanCallUsage(node *ahoy.ASTNode) {
+	gen.scanCallUsageIn(node, "")
+}
+
+func (gen *CodeGenerator) scanCallUsageIn(node *ahoy.ASTNode, currentFunc string) {
 	if node == nil {
 		return
 	}
+	if node.Type == ahoy.NODE_FUNCTION {
+		currentFunc = node.Value
+	}
 
-	// Check for read_json or write_json calls
+	// read_json/write_json pull in the JSON helper set.
 	if node.Type == ahoy.NODE_CALL && (node.Value == "read_json" || node.Value == "write_json") {
 		if !gen.useJSON {
 			gen.useJSON = true
@@ -2939,17 +3039,10 @@ func (gen *CodeGenerator) scanForMethodCalls(node *ahoy.ASTNode) {
 		}
 	}
 
+	// Method calls: classify the receiver to select array/dict/string helpers.
 	if node.Type == ahoy.NODE_METHOD_CALL && len(node.Children) > 0 {
-		// Extract method name
 		methodName := node.Value
-
-		// Check the object type to determine if it's array, dict, or string method
-		objectType := ""
-		if len(node.Children) > 0 {
-			objectType = gen.inferType(node.Children[0])
-		}
-
-		// Mark the method as used
+		objectType := gen.inferType(node.Children[0])
 		if objectType == "array" || strings.HasPrefix(objectType, "array[") {
 			gen.arrayMethods[methodName] = true
 		} else if objectType == "dict" || strings.HasPrefix(objectType, "dict[") {
@@ -2959,68 +3052,20 @@ func (gen *CodeGenerator) scanForMethodCalls(node *ahoy.ASTNode) {
 		}
 	}
 
-	for _, child := range node.Children {
-		gen.scanForMethodCalls(child)
-	}
-}
-
-// scanForFunctionCalls scans the AST to track which user-defined functions are actually called
-// scanFunctionSignatures records the parameter and return types of every
-// function before any body is generated. Signatures used to be recorded while
-// generating the function's own body, so a function value (&​name) taken before
-// the definition produced a thunk with no parameters: the C compiler then saw
-// E.g. `null_clear()` for a three-argument function.
-func (gen *CodeGenerator) scanFunctionSignatures(node *ahoy.ASTNode) {
-	if node == nil {
-		return
-	}
-	if node.Type == ahoy.NODE_FUNCTION {
-		funcName := node.Value
-		if len(node.Children) > 0 {
-			params := node.Children[0]
-			if params != nil && params.Type == ahoy.NODE_BLOCK {
-				paramTypes := []string{}
-				paramNames := []string{}
-				paramDefaults := []*ahoy.ASTNode{}
-				for _, param := range params.Children {
-					paramNames = append(paramNames, param.Value)
-					paramDefaults = append(paramDefaults, param.DefaultValue)
-					if param.DataType != "" {
-						paramTypes = append(paramTypes, param.DataType)
-					} else {
-						paramTypes = append(paramTypes, "any")
-					}
-				}
-				gen.functionParamTypes[funcName] = paramTypes
-				gen.functionParamNames[funcName] = paramNames
-				gen.functionParamDefaults[funcName] = paramDefaults
-			}
-		}
-		if node.DataType != "" && node.DataType != "void" && node.DataType != "infer" {
-			if strings.Contains(node.DataType, ",") {
-				gen.functionReturnTypes[funcName] = splitReturnTypes(node.DataType)
-			} else {
-				gen.functionReturnTypes[funcName] = []string{node.DataType}
-			}
-		}
-	}
-	for _, child := range node.Children {
-		gen.scanFunctionSignatures(child)
-	}
-}
-
-func (gen *CodeGenerator) scanForFunctionCalls(node *ahoy.ASTNode) {
-	if node == nil {
-		return
-	}
-
-	// Check for function calls to user-defined functions
+	// Function calls: mark user functions that are actually reached.
 	if node.Type == ahoy.NODE_CALL {
 		funcName := node.Value
-		// Mark this function as called if it's a user-defined function
 		if gen.userFunctions[funcName] {
 			gen.calledFunctions[funcName] = true
 		}
+	}
+
+	// Struct-literal locals need an ownership prepass; record which functions
+	// have any so generateFunction can skip it for the rest.
+	if currentFunc != "" && node.Type == ahoy.NODE_VARIABLE_DECLARATION &&
+		len(node.Children) > 0 && node.Children[0] != nil &&
+		node.Children[0].Type == ahoy.NODE_OBJECT_LITERAL {
+		gen.funcHasStructLiteral[currentFunc] = true
 	}
 
 	// Job tasks: pool.submit|&f, ...| / pool.run|...| use f as a task.
@@ -3046,28 +3091,58 @@ func (gen *CodeGenerator) scanForFunctionCalls(node *ahoy.ASTNode) {
 		}
 	}
 
-	// Recursively scan children
 	for _, child := range node.Children {
-		gen.scanForFunctionCalls(child)
+		gen.scanCallUsageIn(child, currentFunc)
 	}
 }
 
-// inferAllFunctionReturnTypes pre-processes all functions with infer return type
-func (gen *CodeGenerator) inferAllFunctionReturnTypes(node *ahoy.ASTNode) {
+// scanForFunctionCalls scans the AST to track which user-defined functions are actually called
+// scanFunctionSignatures records the parameter and return types of every
+// function before any body is generated. Signatures used to be recorded while
+// generating the function's own body, so a function value (&​name) taken before
+// the definition produced a thunk with no parameters: the C compiler then saw
+// E.g. `null_clear()` for a three-argument function.
+func (gen *CodeGenerator) scanFunctionSignatures(node *ahoy.ASTNode) {
 	if node == nil {
 		return
 	}
-
 	if node.Type == ahoy.NODE_FUNCTION {
 		funcName := node.Value
-		// Check if this function has infer return type
-		if node.DataType == "infer" {
-			inferredTypes := gen.inferReturnTypes(node)
-			if len(inferredTypes) > 0 {
-				gen.functionReturnTypes[funcName] = inferredTypes
+		// userFunctions/hasMainFunc used to be collected by a separate
+		// checkForMainFunction walk (and then by the now-removed infer pass).
+		// This pass already visits every function; do it here.
+		gen.userFunctions[funcName] = true
+		if funcName == "main" {
+			gen.hasMainFunc = true
+		}
+		if len(node.Children) > 0 {
+			params := node.Children[0]
+			if params != nil && params.Type == ahoy.NODE_BLOCK {
+				paramTypes := []string{}
+				paramNames := []string{}
+				paramDefaults := []*ahoy.ASTNode{}
+				for _, param := range params.Children {
+					paramNames = append(paramNames, param.Value)
+					paramDefaults = append(paramDefaults, param.DefaultValue)
+					if param.DataType != "" {
+						paramTypes = append(paramTypes, param.DataType)
+						if param.DataType == "any" || param.DataType == "generic" {
+							gen.hasUntypedParams = true
+						}
+					} else {
+						paramTypes = append(paramTypes, "any")
+						// An empty parameter type is a parse error now; the
+						// parser recovers with "any" above, which sets the
+						// inference flag. Do not enable inference for the
+						// invalid empty spelling itself.
+					}
+				}
+				gen.functionParamTypes[funcName] = paramTypes
+				gen.functionParamNames[funcName] = paramNames
+				gen.functionParamDefaults[funcName] = paramDefaults
 			}
-		} else if node.DataType != "" && node.DataType != "void" {
-			// For explicitly typed functions, store the return types
+		}
+		if node.DataType != "" && node.DataType != "void" && node.DataType != "infer" {
 			if strings.Contains(node.DataType, ",") {
 				gen.functionReturnTypes[funcName] = splitReturnTypes(node.DataType)
 			} else {
@@ -3075,9 +3150,8 @@ func (gen *CodeGenerator) inferAllFunctionReturnTypes(node *ahoy.ASTNode) {
 			}
 		}
 	}
-
 	for _, child := range node.Children {
-		gen.inferAllFunctionReturnTypes(child)
+		gen.scanFunctionSignatures(child)
 	}
 }
 
@@ -3154,22 +3228,35 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	if gen.crashPathRoot != "" && strings.HasPrefix(file, gen.crashPathRoot) {
 		display = file[len(gen.crashPathRoot):]
 	}
+	// `__ahoy_line` must be fresh for every statement; file/function only
+	// change at file boundaries or after a call entered another function.
+	// Emitting all three every statement was ~27k extra assignments (3 MB of
+	// generated C) in the Bell editor.
+	needFile := gen.crashLocDirty || display != gen.lastCrashFile
+	needFunc := gen.currentAhoyFunction != "" &&
+		(gen.crashLocDirty || gen.currentAhoyFunction != gen.lastCrashFunc)
 	gen.writeIndent()
-	gen.output.WriteString("__ahoy_file = \"")
-	gen.output.WriteString(gen.escapedFile(display))
-	gen.output.WriteString("\"; __ahoy_line = ")
+	if needFile {
+		gen.output.WriteString("__ahoy_file = \"")
+		gen.output.WriteString(gen.escapedFile(display))
+		gen.output.WriteString("\"; ")
+		gen.lastCrashFile = display
+	}
+	gen.output.WriteString("__ahoy_line = ")
 	gen.output.WriteString(line)
 	gen.output.WriteString(";\n")
 	// The lexically enclosing function travels with the statement too: a
 	// bare entry marker goes stale as soon as the function calls anything
 	// (a crash kept reporting the last-entered callee instead of the
 	// function whose statement faulted). Empty when outside any function.
-	if gen.currentAhoyFunction != "" {
+	if needFunc {
 		gen.writeIndent()
 		gen.output.WriteString("__ahoy_func = \"")
 		gen.output.WriteString(gen.currentAhoyFunction)
 		gen.output.WriteString("\";\n")
+		gen.lastCrashFunc = gen.currentAhoyFunction
 	}
+	gen.crashLocDirty = false
 }
 
 // escapeCFilename escapes a path for use inside a C string literal.
@@ -3383,7 +3470,7 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 				// Owned inline temporary (phase 4b): a statement-level call
 				// returning an Owned string must be bound to a temp and freed
 				// at statement end, otherwise it leaks.
-				tmp := fmt.Sprintf("__stmt_result_%d", gen.varCounter)
+				tmp := "__stmt_result_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				gen.writeIndent()
 				gen.output.WriteString("char* ")
@@ -3422,7 +3509,7 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 						if arg == nil || !gen.isOwnedStringReturningCall(arg) {
 							continue
 						}
-						tmp := fmt.Sprintf("__arg_result_%d", gen.varCounter)
+						tmp := "__arg_result_" + strconv.Itoa(gen.varCounter)
 						gen.varCounter++
 						if wroteOne {
 							gen.writeIndent()
@@ -3758,11 +3845,16 @@ func (gen *CodeGenerator) funcImplTarget() *strings.Builder {
 	if gen.currentFile != "" {
 		b, ok := gen.fileFuncDecls[gen.currentFile]
 		if !ok {
-			b = &strings.Builder{}
 			// A source file's generated body is several times its source
-			// size; a small initial reservation avoids the first handful of
-			// grow-and-copy steps for every TU.
-			b.Grow(outputBuilderInitialSize)
+			// size; reserve from the real file size so large TUs do not
+			// repeatedly grow-and-copy (the editor's main.ahoy alone emits
+			// nearly 2 MB of C). Parallel capture allocates one buffer per
+			// function, so it uses a small fixed reserve instead.
+			if gen.parallelCapture {
+				b = newCodeBuilder(16 * 1024)
+			} else {
+				b = newCodeBuilder(sourceBuilderCapacity(gen.currentFile))
+			}
 			gen.fileFuncDecls[gen.currentFile] = b
 		}
 		return b
@@ -3788,8 +3880,11 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		cFuncName = "ahoy_main"
 	}
 
-	// Track this as a user-defined function (keep snake_case)
-	gen.userFunctions[funcName] = true
+	// Track this as a user-defined function (keep snake_case). Pre-scanned
+	// already; skip the shared-map write in parallel capture mode.
+	if !gen.parallelCapture {
+		gen.userFunctions[funcName] = true
+	}
 
 	// Check if this function should be generated
 	// Skip if: (1) never called AND (2) has untyped params or inferred return type
@@ -3902,27 +3997,32 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		paramList += fmt.Sprintf("%s %s", paramType, param.Value)
 	}
 
-	// Store return types and parameter types for this function (for later lookup)
-	if len(returnTypes) > 0 {
-		gen.functionReturnTypes[funcName] = returnTypes
-	}
-
-	// Store parameter types, names, and default values
-	paramTypes := []string{}
-	paramNames := []string{}
-	paramDefaults := []*ahoy.ASTNode{}
-	for _, param := range params.Children {
-		paramNames = append(paramNames, param.Value)
-		paramDefaults = append(paramDefaults, param.DefaultValue)
-		if param.DataType != "" {
-			paramTypes = append(paramTypes, param.DataType)
-		} else {
-			paramTypes = append(paramTypes, "any")
+	// Store return types and parameter types for this function (for later lookup).
+	// In parallel capture mode these were already recorded by
+	// scanFunctionSignatures; workers share that read-only map instead of
+	// cloning it per worker.
+	if !gen.parallelCapture {
+		if len(returnTypes) > 0 {
+			gen.functionReturnTypes[funcName] = returnTypes
 		}
+
+		// Store parameter types, names, and default values
+		paramTypes := []string{}
+		paramNames := []string{}
+		paramDefaults := []*ahoy.ASTNode{}
+		for _, param := range params.Children {
+			paramNames = append(paramNames, param.Value)
+			paramDefaults = append(paramDefaults, param.DefaultValue)
+			if param.DataType != "" {
+				paramTypes = append(paramTypes, param.DataType)
+			} else {
+				paramTypes = append(paramTypes, "any")
+			}
+		}
+		gen.functionParamTypes[funcName] = paramTypes
+		gen.functionParamNames[funcName] = paramNames
+		gen.functionParamDefaults[funcName] = paramDefaults
 	}
-	gen.functionParamTypes[funcName] = paramTypes
-	gen.functionParamNames[funcName] = paramNames
-	gen.functionParamDefaults[funcName] = paramDefaults
 
 	// Write forward declaration
 	gen.funcForwardDecls.WriteString(returnType)
@@ -4046,6 +4146,9 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	// Crash reporting: record which Ahoy function is executing. Per-statement
 	// stores keep file/line current; this covers entry and bodies with no
 	// tracked statements. The Ahoy-level name reads better than the C name.
+	gen.lastCrashFile = ""
+	gen.lastCrashFunc = funcName
+	gen.crashLocDirty = false
 	if gen.enableSignalHandler && CrashLineTracking {
 		gen.writeIndent()
 		gen.output.WriteString("__ahoy_func = \"")
@@ -4079,7 +4182,11 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	// which string fields the function assigns. The literal's fields are then
 	// duplicated from the start, so a conditional first store never leaves a
 	// static default for the scope-exit free to touch.
-	gen.prepareOwnedStructLocals(body)
+	if gen.funcHasStructLiteral[funcName] {
+		gen.prepareOwnedStructLocals(body)
+	} else {
+		gen.resetOwnedStructLocals()
+	}
 
 	// Typed array[string] parameters arrive with owned string elements by
 	// the language contract (the caller's scope frees the shell+pieces).
@@ -4112,7 +4219,7 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	gen.currentGoGroupVar = ""
 	gen.currentGoHandles = nil
 	if gen.funcSpawns[funcName] {
-		groupVar := fmt.Sprintf("__ahoy_go_group_%d", gen.varCounter)
+		groupVar := "__ahoy_go_group_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		gen.writeIndent()
 		gen.output.WriteString("AhoyGoGroup ")
@@ -4201,6 +4308,26 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 
 // generateBufferWrite emits a store into contiguous storage
 // (bounds-checked unless -fast). elem is the lane.
+// emitBoundsFail emits the compact runtime bounds-failure call. The runtime
+// helper prints the same report the old inline fprintf block did.
+func (gen *CodeGenerator) emitBoundsFail(message, label, name, lineExpr, idxExpr, lenExpr string) {
+	gen.output.WriteString("ahoy_bounds_fail(\"")
+	gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+	gen.output.WriteString("\", ")
+	gen.output.WriteString(lineExpr)
+	gen.output.WriteString(", \"")
+	gen.output.WriteString(message)
+	gen.output.WriteString("\", \"")
+	gen.output.WriteString(label)
+	gen.output.WriteString("\", \"")
+	gen.output.WriteString(escapeCFilename(name))
+	gen.output.WriteString("\", ")
+	gen.output.WriteString(idxExpr)
+	gen.output.WriteString(", ")
+	gen.output.WriteString(lenExpr)
+	gen.output.WriteString("); ")
+}
+
 func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName string, indexNode *ahoy.ASTNode, valueNode *ahoy.ASTNode, elem string) {
 	gen.writeIndent()
 	objExpr := gen.nameExpr(arrayName)
@@ -4214,20 +4341,8 @@ func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName stri
 		gen.output.WriteString("* __b = ")
 		gen.output.WriteString(objExpr)
 		gen.output.WriteString("; ")
-		gen.output.WriteString("if (__idx < 0 || __idx >= __b->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Buffer bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  File: ")
-		gen.output.WriteString(gen.sourceFilename)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Line: ")
-		gen.output.WriteString(strconv.Itoa(node.Line))
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Buffer: ")
-		gen.output.WriteString(arrayName)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("if (__idx < 0 || __idx >= __b->length) ")
+		gen.emitBoundsFail("Buffer bounds violation", "Buffer", arrayName, strconv.Itoa(node.Line), "__idx", "__b->length")
 		gen.output.WriteString("__b->data[__idx] = (")
 		gen.output.WriteString(cElem)
 		gen.output.WriteString(")(")
@@ -4243,6 +4358,16 @@ func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName stri
 	gen.output.WriteString(")(")
 	gen.generateNode(valueNode)
 	gen.output.WriteString(");\n")
+}
+
+func isSimpleScalarType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "int", "float", "f32", "f64", "double", "bool", "char", "byte",
+		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
+		"intptr_t", "uintptr_t":
+		return true
+	}
+	return false
 }
 
 func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
@@ -4353,21 +4478,8 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 					gen.output.WriteString("; ")
 				}
 
-				gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) { ")
-				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Array bounds violation\\n\"); ")
-				gen.output.WriteString("fprintf(stderr, \"  File: ")
-				gen.output.WriteString(gen.sourceFilename)
-				gen.output.WriteString("\\n\"); ")
-				gen.output.WriteString("fprintf(stderr, \"  Line: ")
-				gen.output.WriteString(strconv.Itoa(node.Children[0].Line))
-				gen.output.WriteString("\\n\"); ")
-				gen.output.WriteString("fprintf(stderr, \"  Array: ")
-				gen.output.WriteString(arrayName)
-				gen.output.WriteString("\\n\"); ")
-				gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-				gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __arr->length - 1); ")
-				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); ")
-				gen.output.WriteString("} ")
+				gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) ")
+				gen.emitBoundsFail("Array bounds violation", "Array", arrayName, strconv.Itoa(node.Children[0].Line), "__idx", "__arr->length")
 			}
 
 			// Handle assignment based on element type
@@ -4712,20 +4824,8 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 						gen.output.WriteString("AhoyArray* __arr = ")
 						gen.output.WriteString(arrayName)
 						gen.output.WriteString("; ")
-						gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) { ")
-						gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Array bounds violation\\n\"); ")
-						gen.output.WriteString("fprintf(stderr, \"  File: ")
-						gen.output.WriteString(gen.sourceFilename)
-						gen.output.WriteString("\\n\"); ")
-						gen.output.WriteString("fprintf(stderr, \"  Line: ")
-						gen.output.WriteString(strconv.Itoa(node.Line))
-						gen.output.WriteString("\\n\"); ")
-						gen.output.WriteString("fprintf(stderr, \"  Array: ")
-						gen.output.WriteString(arrayName)
-						gen.output.WriteString("\\n\"); ")
-						gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-						gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __arr->length - 1); ")
-						gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+						gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) ")
+						gen.emitBoundsFail("Array bounds violation", "Array", arrayName, strconv.Itoa(node.Line), "__idx", "__arr->length")
 						gen.output.WriteString("((")
 						gen.output.WriteString(cType)
 						gen.output.WriteString("*)__arr->data[__idx])->")
@@ -4785,7 +4885,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			gen.ownedStructFieldTracked(node.Children[0].Children[0].Value, node.Children[0].Value) {
 			obj := gen.nameExpr(node.Children[0].Children[0].Value)
 			field := node.Children[0].Value
-			tmp := fmt.Sprintf("__ahoy_field_%d", gen.varCounter)
+			tmp := "__ahoy_field_" + strconv.Itoa(gen.varCounter)
 			gen.varCounter++
 			gen.writeIndent()
 			gen.output.WriteString("({ char* ")
@@ -4859,6 +4959,21 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 	declIndent := gen.varDeclIndent[node.Value] // indent level where var was declared
 
 	valueNode := node.Children[0]
+
+	// Fast path: an assignment (`x = expr`, not a declaration) to an
+	// already-declared scalar local has no ownership, arena, or cleanup
+	// semantics. The general path below still has to rule all of those out;
+	// skipping it for the common int/float/bool/char store removes a stack of
+	// map lookups and branches from every arithmetic update.
+	if node.Type == ahoy.NODE_ASSIGNMENT && len(node.Children) == 1 && inFunction &&
+		isSimpleScalarType(gen.functionVars[node.Value]) &&
+		!gen.heapAllocatedVars[node.Value] {
+		gen.output.WriteString(node.Value)
+		gen.output.WriteString(" = ")
+		gen.generateNode(valueNode)
+		gen.output.WriteString(";\n")
+		return
+	}
 
 	// In ahoy, `var: value` always creates a new variable in the current block scope
 	// In C, we need to declare variables in each block where they're used
@@ -5009,7 +5124,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 		reassignTemp := ""
 		if eagerCode != "" && valueNode.Type != ahoy.NODE_SWITCH_STATEMENT && gen.rhsMentionsVar(varName, valueNode) {
 			if ct := gen.mapType(gen.heapVarTypes[varName]); ct != "" {
-				reassignTemp = fmt.Sprintf("__reassign_%d", gen.varCounter)
+				reassignTemp = "__reassign_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				gen.writeIndent()
 				gen.output.WriteString(ct)
@@ -5066,7 +5181,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			gen.output.WriteString(");\n")
 		} else if aliasRebind {
 			if aliasGuard {
-				oldTmp := fmt.Sprintf("__ahoy_old_%d", gen.varCounter)
+				oldTmp := "__ahoy_old_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				gen.output.WriteString("{ ")
 				gen.output.WriteString(gen.mapType(aliasVarType))
@@ -5827,7 +5942,7 @@ func (gen *CodeGenerator) generateTestCondition(node *ahoy.ASTNode) {
 		return
 	}
 	if (node.Type == ahoy.NODE_CALL || node.Type == ahoy.NODE_METHOD_CALL) && gen.inferType(node) == "bool" {
-		tmp := fmt.Sprintf("__tcc_cond_%d", gen.varCounter)
+		tmp := "__tcc_cond_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		gen.output.WriteString("({ bool " + tmp + " = ")
 		gen.generateNode(node)
@@ -6486,7 +6601,7 @@ func caseVariantName(val *ahoy.ASTNode) string {
 // They are plain aliases into the active payload; no ownership/cleanup is
 // attached, so a binding never frees storage the sum still owns.
 func (gen *CodeGenerator) emitSumCaseBindings(switchNode, caseNode *ahoy.ASTNode) func() {
-	if switchNode == nil || caseNode == nil || len(caseNode.Bindings) == 0 || len(caseNode.Children) == 0 {
+	if switchNode == nil || caseNode == nil || len(caseNode.Bindings()) == 0 || len(caseNode.Children) == 0 {
 		return func() {}
 	}
 	var subject *ahoy.ASTNode
@@ -6504,13 +6619,13 @@ func (gen *CodeGenerator) emitSumCaseBindings(switchNode, caseNode *ahoy.ASTNode
 	sumType := strings.TrimSuffix(strings.TrimPrefix(gen.inferType(base), "struct:"), "*")
 	variant := caseVariantName(caseNode.Children[0])
 	fields := gen.sumVariants[sumType][variant]
-	if len(fields) != len(caseNode.Bindings) {
+	if len(fields) != len(caseNode.Bindings()) {
 		return func() {}
 	}
 
 	baseExpr := gen.bufferedNode(base)
 	ptr := strings.HasSuffix(strings.TrimPrefix(gen.inferType(base), "struct:"), "*")
-	for i, name := range caseNode.Bindings {
+	for i, name := range caseNode.Bindings() {
 		gen.writeIndent()
 		gen.output.WriteString(gen.mapType(fields[i].Type))
 		gen.output.WriteString(" ")
@@ -6534,8 +6649,8 @@ func (gen *CodeGenerator) emitSumCaseBindings(switchNode, caseNode *ahoy.ASTNode
 		fv  string
 		fok bool
 	}
-	saved := make(map[string]savedVar, len(caseNode.Bindings))
-	for i, name := range caseNode.Bindings {
+	saved := make(map[string]savedVar, len(caseNode.Bindings()))
+	for i, name := range caseNode.Bindings() {
 		sv := savedVar{}
 		sv.v, sv.ok = gen.variables[name]
 		sv.fv, sv.fok = gen.functionVars[name]
@@ -6788,13 +6903,13 @@ func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
 	// through #ifdef so cross-compilation keeps working.
 	folded := false
 	foldTruth := false
-	if node.Condition != nil {
+	if node.Condition() != nil {
 		flag := strings.TrimPrefix(cond, "!")
 		_, isNamedConst := gen.constantValues[flag]
 		if cond == "" || (flag != "" && isNamedConst) {
-			truth, ok := gen.evalWhenCondition(node.Condition)
+			truth, ok := gen.evalWhenCondition(node.Condition())
 			if !ok {
-				gen.compileTimeError(node.Condition, "when condition cannot be evaluated at compile time")
+				gen.compileTimeError(node.Condition(), "when condition cannot be evaluated at compile time")
 			} else {
 				folded = true
 				foldTruth = truth
@@ -7268,9 +7383,9 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		}
 		versioned = len(proven) > 0 || len(provenSoa) > 0
 		if versioned {
-			loTmp := fmt.Sprintf("__ahoy_lo_%d", gen.varCounter)
+			loTmp := "__ahoy_lo_" + strconv.Itoa(gen.varCounter)
 			gen.varCounter++
-			hiTmp := fmt.Sprintf("__ahoy_hi_%d", gen.varCounter)
+			hiTmp := "__ahoy_hi_" + strconv.Itoa(gen.varCounter)
 			gen.varCounter++
 			gen.output.WriteString("{ int " + loTmp + " = ")
 			gen.generateNode(node.Children[1])
@@ -7385,7 +7500,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		gen.indent--
 	} else {
 		// Old patterns - generate anonymous loop variable
-		loopVar = fmt.Sprintf("__loop_i_%d", gen.varCounter)
+		loopVar = "__loop_i_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 
 		// Push loop counter onto stack
@@ -7654,7 +7769,7 @@ func (gen *CodeGenerator) generateForInArrayLoop(node *ahoy.ASTNode) {
 	if iterableType == "char*" || iterableType == "string" {
 		// String iteration - iterate over characters
 		iterableName := gen.nodeToString(iterableExpr)
-		loopVar := fmt.Sprintf("__loop_i_%d", gen.varCounter)
+		loopVar := "__loop_i_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 
 		gen.output.WriteString("for (int ")
@@ -7706,7 +7821,7 @@ func (gen *CodeGenerator) generateForInArrayLoop(node *ahoy.ASTNode) {
 		gen.emitLoopEndLabel()
 	} else {
 		// Array iteration
-		loopVar := fmt.Sprintf("__loop_i_%d", gen.varCounter)
+		loopVar := "__loop_i_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 
 		arrayName := gen.nodeToString(iterableExpr)
@@ -7866,8 +7981,8 @@ func (gen *CodeGenerator) generateForInDictLoop(node *ahoy.ASTNode) {
 	dictExpr := node.Children[2]
 
 	// Generate unique loop counters
-	bucketVar := fmt.Sprintf("__bucket_%d", gen.varCounter)
-	entryVar := fmt.Sprintf("__entry_%d", gen.varCounter)
+	bucketVar := "__bucket_" + strconv.Itoa(gen.varCounter)
+	entryVar := "__entry_" + strconv.Itoa(gen.varCounter)
 	gen.varCounter++
 
 	dictName := gen.nodeToString(dictExpr)
@@ -8156,7 +8271,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 		(gen.returnWouldFreeMentioned(returnMentioned) || mentionsArena || returnAllocates)
 	tmpVar := ""
 	if needTemp {
-		tmpVar = fmt.Sprintf("__ret_%d", gen.varCounter)
+		tmpVar = "__ret_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		gen.writeIndent()
 		gen.output.WriteString("{\n")
@@ -8248,7 +8363,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 	// instead of the `;` a plain `return expr;` takes.
 	if len(node.Children) == 1 && node.Children[0].Type == ahoy.NODE_SWITCH_STATEMENT {
 		switchNode := node.Children[0]
-		tmpVar := fmt.Sprintf("__switch_ret_%d", gen.varCounter)
+		tmpVar := "__switch_ret_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		gen.output.WriteString("{\n")
 		gen.indent++
@@ -8634,8 +8749,8 @@ func (gen *CodeGenerator) emitStringCopy(valueNode *ahoy.ASTNode) {
 		gen.output.WriteString(")")
 		return
 	}
-	src := fmt.Sprintf("__ahoy_sc_src_%d", gen.varCounter)
-	dst := fmt.Sprintf("__ahoy_sc_dst_%d", gen.varCounter)
+	src := "__ahoy_sc_src_" + strconv.Itoa(gen.varCounter)
+	dst := "__ahoy_sc_dst_" + strconv.Itoa(gen.varCounter)
 	gen.varCounter++
 	gen.output.WriteString("({ char* ")
 	gen.output.WriteString(src)
@@ -8757,11 +8872,15 @@ func (gen *CodeGenerator) ownPushedStructLiteralFields(arg *ahoy.ASTNode) map[st
 // Those fields are heap-owned from initialization so scope exit can free
 // them without ever touching static defaults on a path the store did not
 // execute.
-func (gen *CodeGenerator) prepareOwnedStructLocals(body *ahoy.ASTNode) {
+func (gen *CodeGenerator) resetOwnedStructLocals() {
 	gen.ownedStructDecls = make(map[string]map[string]bool)
 	gen.ownedStructVars = make(map[string]bool)
 	gen.ownedStructFields = make(map[string][]string)
 	gen.pendingOwnedLiteralFields = nil
+}
+
+func (gen *CodeGenerator) prepareOwnedStructLocals(body *ahoy.ASTNode) {
+	gen.resetOwnedStructLocals()
 
 	candidates := make(map[string]*ahoy.ASTNode)
 	ambiguous := make(map[string]bool)
@@ -8785,6 +8904,13 @@ func (gen *CodeGenerator) prepareOwnedStructLocals(body *ahoy.ASTNode) {
 		}
 	}
 	collect(body)
+
+	// Most functions never declare a struct literal. The store pass cannot
+	// find anything to mark without a candidate, so skip the second full body
+	// walk entirely (the editor has thousands of small functions).
+	if len(candidates) == 0 {
+		return
+	}
 
 	var stores func(*ahoy.ASTNode)
 	stores = func(n *ahoy.ASTNode) {
@@ -9478,7 +9604,9 @@ func (gen *CodeGenerator) enterScope() {
 			return
 		}
 		gen.writeIndent()
-		fmt.Fprintf(gen.output, "__ahoy_marks[%d] = ahoy_arena_mark(__ahoy_frame_arena);\n", gen.scopeDepth)
+		gen.output.WriteString("__ahoy_marks[")
+		gen.output.WriteString(strconv.Itoa(gen.scopeDepth))
+		gen.output.WriteString("] = ahoy_arena_mark(__ahoy_frame_arena);\n")
 	}
 }
 
@@ -9579,7 +9707,7 @@ func (gen *CodeGenerator) loopEndLabelAcrossSwitch() (string, bool) {
 	for _, d := range gen.switchCaseDepths {
 		if d > top.scopeDepth {
 			if top.label == "" {
-				top.label = fmt.Sprintf("__ahoy_loop_end_%d", gen.varCounter)
+				top.label = "__ahoy_loop_end_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 			}
 			return top.label, true
@@ -9660,7 +9788,9 @@ func (gen *CodeGenerator) generateEarlyExitCleanupTo(targetDepth int) string {
 	// Watermark rewind to the target scope (phase 2). A skipped target has
 	// no watermark and allocated nothing, so there is nothing to restore.
 	if gen.arenaMarksEnabled && !gen.scopeMarkSkipped[targetDepth] {
-		cleanup.WriteString(fmt.Sprintf("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[%d]);\n", targetDepth))
+		cleanup.WriteString("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[")
+		cleanup.WriteString(strconv.Itoa(targetDepth))
+		cleanup.WriteString("]);\n")
 	}
 
 	return cleanup.String()
@@ -9881,7 +10011,7 @@ func (gen *CodeGenerator) emitWaitForRoots(roots []string) {
 	}
 	id := gen.varCounter
 	gen.varCounter++
-	name := fmt.Sprintf("__ahoy_wait_handles_%d", id)
+	name := "__ahoy_wait_handles_" + strconv.Itoa(id)
 	gen.writeIndent()
 	gen.output.WriteString("void* ")
 	gen.output.WriteString(name)
@@ -10022,7 +10152,9 @@ func (gen *CodeGenerator) exitScope() string {
 	if gen.arenaMarksEnabled && !gen.scopeMarkSkipped[gen.scopeDepth] {
 		// A skipped scope allocated nothing, so it has no watermark to
 		// restore; emitting an outer rewind here would run per iteration.
-		cleanup.WriteString(fmt.Sprintf("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[%d]);\n", gen.scopeDepth))
+		cleanup.WriteString("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[")
+		cleanup.WriteString(strconv.Itoa(gen.scopeDepth))
+		cleanup.WriteString("]);\n")
 	}
 	delete(gen.scopeMarkSkipped, gen.scopeDepth)
 
@@ -10630,7 +10762,7 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 			continue
 		}
 
-		tmp := fmt.Sprintf("__call_result_%d", gen.varCounter)
+		tmp := "__call_result_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 
 		if wroteOne {
@@ -10659,6 +10791,7 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 }
 
 func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
+	gen.crashLocDirty = true
 	// Compile-time reflection folds to a literal; it has no runtime cost.
 	if lit, ok := gen.reflectLiteral(node); ok {
 		gen.output.WriteString(lit)
@@ -11039,7 +11172,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 				if helper == "" && !gen.valueAllocatesString(arg) {
 					continue
 				}
-				tmp := fmt.Sprintf("__ph_%d", gen.varCounter)
+				tmp := "__ph_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				var init string
 				if helper != "" {
@@ -11462,7 +11595,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 					// Method markings for the marker helpers were already
 					// recorded by processFormatString; the buffered
 					// generation below emits the helper call itself.
-					tmp := fmt.Sprintf("__ph_%d", gen.varCounter)
+					tmp := "__ph_" + strconv.Itoa(gen.varCounter)
 					gen.varCounter++
 					fmtTemps = append(fmtTemps, printTemp{name: tmp, init: gen.bufferedNode(arg)})
 					fmtTempFor[idx] = tmp
@@ -11952,7 +12085,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 				// in a plain call argument is arena-allocated (rewound with
 				// the frame arena) — freeing it would be an invalid free.
 				if arg != nil && gen.isOwnedStringExpr(arg) && gen.valueAllocatesString(arg) {
-					t := fmt.Sprintf("__arg_owned_%d", gen.varCounter)
+					t := "__arg_owned_" + strconv.Itoa(gen.varCounter)
 					gen.varCounter++
 					owned = append(owned, ownedArg{tmp: t, arg: arg, idx: i})
 					replaced[i] = &ahoy.ASTNode{Type: ahoy.NODE_IDENTIFIER, Value: t, DataType: "string"}
@@ -11980,8 +12113,13 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 					gen.output.WriteString(gen.mapType(callType))
 					gen.output.WriteString(" __call_result = ")
 				}
-				node.Children = replaced
-				defer func() { node.Children = origArgs }()
+				// Work on a shallow copy: the merged AST is shared with
+				// other parallel function workers (and with the alias/owned
+				// analyses). Mutating node.Children in place raced with those
+				// readers and leaked the rewrite across functions.
+				callNode := *node
+				callNode.Children = replaced
+				node = &callNode
 			}
 		}
 
@@ -12030,7 +12168,10 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 							}
 						}
 					}
-					node.Children = reorderedChildren
+					// Same shared-AST rule as above: reorder on a local copy.
+					callNode := *node
+					callNode.Children = reorderedChildren
+					node = &callNode
 				}
 			}
 		}
@@ -12664,7 +12805,7 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 				leftUse, rightUse := leftText, rightText
 				gen.output.WriteString("({ ")
 				if isFreshOperand(left) {
-					leftUse = fmt.Sprintf("_ct_%d", gen.varCounter)
+					leftUse = "_ct_" + strconv.Itoa(gen.varCounter)
 					gen.varCounter++
 					gen.output.WriteString("char* ")
 					gen.output.WriteString(leftUse)
@@ -12673,7 +12814,7 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 					gen.output.WriteString("; ")
 				}
 				if isFreshOperand(right) {
-					rightUse = fmt.Sprintf("_ct_%d", gen.varCounter)
+					rightUse = "_ct_" + strconv.Itoa(gen.varCounter)
 					gen.varCounter++
 					gen.output.WriteString("char* ")
 					gen.output.WriteString(rightUse)
@@ -12734,7 +12875,7 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 			leftUse, rightUse := leftText, rightText
 			gen.output.WriteString("({ ")
 			if isFreshOperand(left) {
-				leftUse = fmt.Sprintf("_ct_%d", gen.varCounter)
+				leftUse = "_ct_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				gen.output.WriteString("char* ")
 				gen.output.WriteString(leftUse)
@@ -12743,7 +12884,7 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 				gen.output.WriteString("; ")
 			}
 			if isFreshOperand(right) {
-				rightUse = fmt.Sprintf("_ct_%d", gen.varCounter)
+				rightUse = "_ct_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				gen.output.WriteString("char* ")
 				gen.output.WriteString(rightUse)
@@ -13823,6 +13964,7 @@ func (gen *CodeGenerator) ensureSoaDestroyHelper(name string) {
 }
 
 func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
+	gen.crashLocDirty = true
 	object := node.Children[0]
 	args := node.Children[1]
 	methodName := node.Value
@@ -14841,7 +14983,7 @@ func (gen *CodeGenerator) contractMethodReturnInfo(call *ahoy.ASTNode) ([]string
 	if call == nil || call.Type != ahoy.NODE_METHOD_CALL || len(call.Children) == 0 {
 		return nil, "", false
 	}
-	recvType := strings.TrimSuffix(strings.TrimPrefix(call.RecvType, "struct:"), "*")
+	recvType := strings.TrimSuffix(strings.TrimPrefix(call.RecvType(), "struct:"), "*")
 	if recvType == "" {
 		recvType = strings.TrimSuffix(strings.TrimPrefix(gen.inferType(call.Children[0]), "struct:"), "*")
 	}
@@ -14865,6 +15007,7 @@ func (gen *CodeGenerator) contractMethodReturnInfo(call *ahoy.ASTNode) ([]string
 // generateContractTableCall emits a call through the fat contract table:
 // ((Ret (*)(void*, params))obj.vt->method)(obj.env, args...).
 func (gen *CodeGenerator) generateContractTableCall(object *ahoy.ASTNode, contractName, methodName, funcType string, args *ahoy.ASTNode) {
+	gen.crashLocDirty = true
 	params, ret, _ := ahoy.ParseFunctionType(funcType)
 	paramList := "void*"
 	for _, p := range params {
@@ -14990,6 +15133,7 @@ func (gen *CodeGenerator) cFuncPtrTypedefVar(name string) (*ahoy.CFuncPtrTypedef
 // generateCallbackTypedefCall calls a variable that holds a C function pointer:
 // the C call is direct because the value is already a raw pointer.
 func (gen *CodeGenerator) generateCallbackTypedefCall(node *ahoy.ASTNode, td *ahoy.CFuncPtrTypedef) {
+	gen.crashLocDirty = true
 	gen.output.WriteString(node.Value)
 	gen.output.WriteString("(")
 	for i, arg := range node.Children {
@@ -15180,7 +15324,7 @@ func (gen *CodeGenerator) generateLambdaValue(node *ahoy.ASTNode) {
 
 	id := gen.varCounter
 	gen.varCounter++
-	thunk := fmt.Sprintf("__ahoy_lambda_%d", id)
+	thunk := "__ahoy_lambda_" + strconv.Itoa(id)
 
 	// The declared type of the field/variable being initialised wins over the
 	// inferred one: the thunk is called through the declared function pointer,
@@ -15197,7 +15341,7 @@ func (gen *CodeGenerator) generateLambdaValue(node *ahoy.ASTNode) {
 
 	envName := ""
 	if len(captures) > 0 {
-		envName = fmt.Sprintf("__ahoy_env_%d", id)
+		envName = "__ahoy_env_" + strconv.Itoa(id)
 		gen.closureDecls.WriteString("typedef struct {\n")
 		for _, c := range captures {
 			t := gen.functionVars[c]
@@ -15401,7 +15545,7 @@ func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 	gen.lastArrayLiteralArena = false
 
 	// Create array with initial capacity
-	arrName := fmt.Sprintf("arr_%d", gen.varCounter)
+	arrName := "arr_" + strconv.Itoa(gen.varCounter)
 	gen.varCounter++
 
 	// Check if we have an explicit type from context
@@ -15763,20 +15907,8 @@ func (gen *CodeGenerator) generateBufferRead(node *ahoy.ASTNode, objExpr string,
 		gen.output.WriteString("* __b = ")
 		gen.output.WriteString(objExpr)
 		gen.output.WriteString("; ")
-		gen.output.WriteString("if (__idx < 0 || __idx >= __b->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Buffer bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  File: ")
-		gen.output.WriteString(gen.sourceFilename)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Line: ")
-		gen.output.WriteString(strconv.Itoa(node.Line))
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Buffer: ")
-		gen.output.WriteString(arrayName)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("if (__idx < 0 || __idx >= __b->length) ")
+		gen.emitBoundsFail("Buffer bounds violation", "Buffer", arrayName, strconv.Itoa(node.Line), "__idx", "__b->length")
 		gen.output.WriteString("__b->data[__idx]; })")
 		return
 	}
@@ -15809,20 +15941,9 @@ func (gen *CodeGenerator) generateStringIndex(node *ahoy.ASTNode, objExpr string
 	gen.output.WriteString("; int __idx = ")
 	gen.generateNode(node.Children[0])
 	gen.output.WriteString("; int __n = strlen(__s); ")
-	gen.output.WriteString("if (__idx < 0 || __idx >= __n) { ")
-	gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: String index out of bounds\\n\"); ")
-	gen.output.WriteString("fprintf(stderr, \"  File: ")
-	gen.output.WriteString(gen.sourceFilename)
-	gen.output.WriteString("\\n\"); ")
-	gen.output.WriteString("fprintf(stderr, \"  Line: ")
-	gen.output.WriteString(strconv.Itoa(node.Line))
-	gen.output.WriteString("\\n\"); ")
-	gen.output.WriteString("fprintf(stderr, \"  String: ")
-	gen.output.WriteString(arrayName)
-	gen.output.WriteString("\\n\"); ")
-	gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-	gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __n - 1); ")
-	gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } __s[__idx]; })")
+	gen.output.WriteString("if (__idx < 0 || __idx >= __n) ")
+	gen.emitBoundsFail("String index out of bounds", "String", arrayName, strconv.Itoa(node.Line), "__idx", "__n")
+	gen.output.WriteString("__s[__idx]; })")
 }
 
 // charTarget reports whether a variable name currently holds a char:
@@ -15969,7 +16090,7 @@ func (gen *CodeGenerator) generateViewConstructor(object, args *ahoy.ASTNode, re
 			gen.output.WriteString("__src == NULL ? 0 : __src->length")
 		}
 		gen.output.WriteString("; if (__src == NULL || __lo < 0 || __hi < __lo || __hi > __src->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View range out of bounds\\n\"); ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("ahoy_bounds_fail(\"\", 0, \"View range out of bounds\", \"\", \"\", -1, -1); } ")
 		gen.output.WriteString("__v.arr = NULL; __v.data = (void*)__src->data; __v.kind = ")
 		gen.output.WriteString(col.kind)
 		gen.output.WriteString("; __v.start = __lo; __v.length = __hi - __lo; ")
@@ -15989,7 +16110,7 @@ func (gen *CodeGenerator) generateViewConstructor(object, args *ahoy.ASTNode, re
 			gen.output.WriteString("__src.length")
 		}
 		gen.output.WriteString("; if (__lo < 0 || __hi < __lo || __hi > __src.length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View range out of bounds\\n\"); ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("ahoy_bounds_fail(\"\", 0, \"View range out of bounds\", \"\", \"\", -1, -1); } ")
 		gen.output.WriteString("__v.arr = __src.arr; __v.data = __src.data; __v.kind = __src.kind; __v.start = __src.start + __lo; __v.length = __hi - __lo; ")
 	} else {
 		gen.output.WriteString("AhoyArray* __src = ")
@@ -16007,7 +16128,7 @@ func (gen *CodeGenerator) generateViewConstructor(object, args *ahoy.ASTNode, re
 			gen.output.WriteString("__src == NULL ? 0 : __src->length")
 		}
 		gen.output.WriteString("; if (__src == NULL || __lo < 0 || __hi < __lo || __hi > __src->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View range out of bounds\\n\"); ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("ahoy_bounds_fail(\"\", 0, \"View range out of bounds\", \"\", \"\", -1, -1); } ")
 		gen.output.WriteString("__v.arr = __src; __v.data = NULL; __v.kind = AHOY_VIEW_ARRAY; __v.start = __lo; __v.length = __hi - __lo; ")
 	}
 	gen.output.WriteString("__v; })")
@@ -16027,20 +16148,8 @@ func (gen *CodeGenerator) generateViewRead(node *ahoy.ASTNode, objExpr, name, vi
 		gen.output.WriteString("0")
 	}
 	if gen.enableBoundsChecking && !gen.skipBoundsCheck {
-		gen.output.WriteString("; if (__idx < 0 || __idx >= __v.length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  File: ")
-		gen.output.WriteString(gen.sourceFilename)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Line: ")
-		gen.output.WriteString(strconv.Itoa(node.Line))
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  View: ")
-		gen.output.WriteString(name)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __v.length - 1); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("; if (__idx < 0 || __idx >= __v.length) ")
+		gen.emitBoundsFail("View bounds violation", "View", name, strconv.Itoa(node.Line), "__idx", "__v.length")
 	}
 	gen.output.WriteString("; ")
 	// Array slots are intptr_t; floats are heap doubles, strings are char*,
@@ -16101,11 +16210,8 @@ func (gen *CodeGenerator) generateViewWriteExpr(objExpr, name, viewType string, 
 		gen.output.WriteString("0")
 	}
 	if gen.enableBoundsChecking && !gen.skipBoundsCheck {
-		gen.output.WriteString("; if (__idx < 0 || __idx >= __v.length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: View bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __v.length - 1); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("; if (__idx < 0 || __idx >= __v.length) ")
+		gen.emitBoundsFail("View bounds violation", "", "", "0", "__idx", "__v.length")
 	}
 	gen.output.WriteString("; ")
 	flatKind := ""
@@ -16267,21 +16373,8 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 			gen.output.WriteString("; ")
 		}
 
-		gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Array bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  File: ")
-		gen.output.WriteString(gen.sourceFilename)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Line: ")
-		gen.output.WriteString(strconv.Itoa(node.Line))
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Array: ")
-		gen.output.WriteString(arrayName)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __arr->length - 1); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); ")
-		gen.output.WriteString("} ")
+		gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) ")
+		gen.emitBoundsFail("Array bounds violation", "Array", arrayName, strconv.Itoa(node.Line), "__idx", "__arr->length")
 
 		// Check if we know the element type
 		if elemType, exists := gen.checkedArrayElem(arrayName, node); exists {
@@ -16419,16 +16512,8 @@ func (gen *CodeGenerator) generateSoaColumnRead(node, inner, idx *ahoy.ASTNode, 
 	gen.output.WriteString("; int __idx = ")
 	gen.generateNode(idx)
 	if gen.enableBoundsChecking && !gen.skipBoundsCheck && !gen.rangeProvesSoa(inner, idx) {
-		gen.output.WriteString("; if (__c == NULL || __idx < 0 || __idx >= __c->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: SoA column bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  File: ")
-		gen.output.WriteString(gen.sourceFilename)
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Line: ")
-		gen.output.WriteString(strconv.Itoa(node.Line))
-		gen.output.WriteString("\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("; if (__c == NULL || __idx < 0 || __idx >= __c->length) ")
+		gen.emitBoundsFail("SoA column bounds violation", "", "", strconv.Itoa(node.Line), "__idx", "-1")
 	}
 	gen.output.WriteString("; ")
 	switch col.ctype {
@@ -16457,10 +16542,8 @@ func (gen *CodeGenerator) generateSoaColumnWrite(node, inner, idx, value *ahoy.A
 	gen.output.WriteString("; int __idx = ")
 	gen.generateNode(idx)
 	if gen.enableBoundsChecking && !gen.skipBoundsCheck && !gen.rangeProvesSoa(inner, idx) {
-		gen.output.WriteString("; if (__c == NULL || __idx < 0 || __idx >= __c->length) { ")
-		gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: SoA column bounds violation\\n\"); ")
-		gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-		gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+		gen.output.WriteString("; if (__c == NULL || __idx < 0 || __idx >= __c->length) ")
+		gen.emitBoundsFail("SoA column bounds violation", "", "", "0", "__idx", "-1")
 	}
 	gen.output.WriteString("; ")
 	switch col.ctype {
@@ -16540,11 +16623,8 @@ func (gen *CodeGenerator) generateChainedArrayAccess(node *ahoy.ASTNode) {
 				gen.output.WriteString(cStructB)
 				gen.output.WriteString("* __b = ")
 				gen.generateNode(innerAccess)
-				gen.output.WriteString("; if (__idx < 0 || __idx >= __b->length) { ")
-				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Buffer bounds violation\\n\"); ")
-				gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-				gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+				gen.output.WriteString("; if (__idx < 0 || __idx >= __b->length) ")
+				gen.emitBoundsFail("Buffer bounds violation", "", "", "0", "__idx", "__b->length")
 				gen.output.WriteString("__b->data[__idx]; })")
 				return
 			}
@@ -16633,11 +16713,8 @@ func (gen *CodeGenerator) generateChainedArrayAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString(bufferCStruct(elemS))
 				gen.output.WriteString("* __b = ")
 				gen.generateNode(innerAccess)
-				gen.output.WriteString("; if (__idx < 0 || __idx >= __b->length) { ")
-				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: Buffer bounds violation\\n\"); ")
-				gen.output.WriteString("fprintf(stderr, \"  Index: %d\\n\", __idx); ")
-				gen.output.WriteString("fprintf(stderr, \"  Valid range: 0 to %d\\n\", __b->length - 1); ")
-				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0); } ")
+				gen.output.WriteString("; if (__idx < 0 || __idx >= __b->length) ")
+				gen.emitBoundsFail("Buffer bounds violation", "", "", "0", "__idx", "__b->length")
 				gen.output.WriteString("__b->data[__idx] = (")
 				gen.output.WriteString(bufferCarith(elemS))
 				gen.output.WriteString(")(")
@@ -16897,7 +16974,7 @@ func (gen *CodeGenerator) generateDictPutTyped(dictExpr string, keyNode, valueNo
 	gen.output.WriteString(", ")
 
 	if valueType == "float" || valueType == "double" {
-		floatVar := fmt.Sprintf("__float_ptr_%d", gen.varCounter)
+		floatVar := "__float_ptr_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		gen.output.WriteString("(void*)({ double* ")
 		gen.output.WriteString(floatVar)
@@ -16910,7 +16987,7 @@ func (gen *CodeGenerator) generateDictPutTyped(dictExpr string, keyNode, valueNo
 		gen.output.WriteString("; })")
 	} else if ahoyTypeEnum == "AHOY_TYPE_STRUCT" {
 		cType := gen.mapType(valueType)
-		structVar := fmt.Sprintf("__struct_ptr_%d", gen.varCounter)
+		structVar := "__struct_ptr_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		gen.output.WriteString("(void*)({ ")
 		gen.output.WriteString(cType)
@@ -16941,7 +17018,7 @@ func (gen *CodeGenerator) generateDictPutTyped(dictExpr string, keyNode, valueNo
 func (gen *CodeGenerator) generateDictLiteral(node *ahoy.ASTNode) {
 	defer func() { gen.inRetainingLiteral = false }()
 	gen.inRetainingLiteral = true
-	dictName := fmt.Sprintf("dict_%d", gen.varCounter)
+	dictName := "dict_" + strconv.Itoa(gen.varCounter)
 	gen.varCounter++
 
 	gen.output.WriteString("({ HashMap* ")
@@ -16974,7 +17051,7 @@ func (gen *CodeGenerator) generateDictLiteral(node *ahoy.ASTNode) {
 
 		// For floats, allocate heap memory to store the value properly
 		if valueType == "float" {
-			floatVar := fmt.Sprintf("__float_ptr_%d", gen.varCounter)
+			floatVar := "__float_ptr_" + strconv.Itoa(gen.varCounter)
 			gen.varCounter++
 			gen.output.WriteString(", (void*)({ double* ")
 			gen.output.WriteString(floatVar)
@@ -16993,7 +17070,7 @@ func (gen *CodeGenerator) generateDictLiteral(node *ahoy.ASTNode) {
 			// borrowed from the value that was stored.
 			gen.markEscapingVariables(value)
 			cType := gen.mapType(valueType)
-			structVar := fmt.Sprintf("__struct_ptr_%d", gen.varCounter)
+			structVar := "__struct_ptr_" + strconv.Itoa(gen.varCounter)
 			gen.varCounter++
 			gen.output.WriteString(", (void*)({ ")
 			gen.output.WriteString(cType)
@@ -17385,6 +17462,12 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		return "int"
 	case ahoy.NODE_METHOD_CALL:
+		// The receiver type drives nearly every method-result decision below.
+		// It used to be inferred up to five times for one node; compute once.
+		objectType := ""
+		if len(node.Children) > 0 {
+			objectType = gen.inferType(node.Children[0])
+		}
 		// A namespaced stdlib call has the return type of its canonical func.
 		// math.* keeps its namespace; ungrouped built-ins use std.*.
 		if len(node.Children) > 0 {
@@ -17409,19 +17492,19 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		}
 		// Job pool methods
 		if node.Value == "submit" && len(node.Children) > 0 &&
-			gen.inferType(node.Children[0]) == "pool" {
+			objectType == "pool" {
 			return "job"
 		}
 		if node.Value == "parloop_retry" && len(node.Children) > 0 &&
-			gen.inferType(node.Children[0]) == "pool" {
+			objectType == "pool" {
 			return "bool"
 		}
 		if node.Value == "drain" && len(node.Children) > 0 &&
-			gen.inferType(node.Children[0]) == "pool" {
+			objectType == "pool" {
 			return "int"
 		}
 		if (node.Value == "result" || node.Value == "done") && len(node.Children) > 0 &&
-			gen.inferType(node.Children[0]) == "job" {
+			objectType == "job" {
 			if node.Value == "done" {
 				return "int"
 			}
@@ -17448,8 +17531,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			return node.Children[0].Value
 		}
 		if len(node.Children) > 0 {
-			recvType := gen.inferType(node.Children[0])
-			if gen.soaStructs[recvType] {
+			if gen.soaStructs[objectType] {
 				switch node.Value {
 				case "length", "len":
 					return "int"
@@ -17457,7 +17539,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 					return "void"
 				}
 			}
-			if col, ok := gen.soaColumn(recvType); ok {
+			if col, ok := gen.soaColumn(objectType); ok {
 				switch node.Value {
 				case "length", "len":
 					return "int"
@@ -17471,20 +17553,19 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			// .length()/.len() on a view answers int.
 		}
 		if len(node.Children) > 0 {
-			recvType := gen.inferType(node.Children[0])
 			if node.Value == "view" {
-				if strings.HasPrefix(recvType, "view[") {
-					return recvType
+				if strings.HasPrefix(objectType, "view[") {
+					return objectType
 				}
-				if strings.HasPrefix(recvType, "array[") && strings.HasSuffix(recvType, "]") {
-					return "view[" + strings.TrimSuffix(strings.TrimPrefix(recvType, "array["), "]") + "]"
+				if strings.HasPrefix(objectType, "array[") && strings.HasSuffix(objectType, "]") {
+					return "view[" + strings.TrimSuffix(strings.TrimPrefix(objectType, "array["), "]") + "]"
 				}
-				if recvType == "array" {
+				if objectType == "array" {
 					return "view[int]"
 				}
 			}
 			if node.Value == "length" || node.Value == "len" {
-				if strings.HasPrefix(recvType, "view[") {
+				if strings.HasPrefix(objectType, "view[") {
 					return "int"
 				}
 			}
@@ -17494,7 +17575,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		// return type. Also covers a contract table reached through a field
 		// chain (h.g.greet(...)).
 		if len(node.Children) > 0 {
-			objType := strings.TrimPrefix(gen.inferType(node.Children[0]), "struct:")
+			objType := strings.TrimPrefix(objectType, "struct:")
 			objType = strings.TrimSuffix(objType, "*")
 			if info := gen.structs[objType]; info != nil {
 				for _, f := range info.Fields {
@@ -17522,7 +17603,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 				// Associated function on a type name: inferType(receiver)
 				// is "int" because the receiver is a type, not a variable.
 				// Resolve the method table by the type spelling instead.
-				recvKey := ahoy.NormalizeReceiverType(gen.inferType(node.Children[0]))
+				recvKey := ahoy.NormalizeReceiverType(objectType)
 				if node.Children[0].Type == ahoy.NODE_IDENTIFIER {
 					name := node.Children[0].Value
 					if _, isStruct := gen.structs[name]; isStruct {
@@ -17548,11 +17629,7 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			}
 		}
 
-		// Check the object type to determine if it's a dict or array method
-		objectType := ""
-		if len(node.Children) > 0 {
-			objectType = gen.inferType(node.Children[0])
-		}
+		// objectType was computed once at the top of this case.
 
 		// dump_struct returns string
 		if node.Value == "dump_struct" {
@@ -18546,7 +18623,7 @@ func (gen *CodeGenerator) generateEnum(node *ahoy.ASTNode) {
 	}
 	gen.generatedTypes[enumName] = true
 
-	enumType := node.EnumType
+	enumType := node.EnumType()
 
 	// Track enum members for validation
 	if gen.enums[enumName] == nil {
@@ -19402,7 +19479,7 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 	if isMultiCall {
 
 		// Generate the function call into a temp struct
-		tempVar := fmt.Sprintf("__multi_ret_%d", gen.varCounter)
+		tempVar := "__multi_ret_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 
 		gen.writeIndent()
@@ -19586,7 +19663,7 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 	// Generate temporary variables for regular tuple assignment
 	temps := make([]string, len(rightSide.Children))
 	for i, expr := range rightSide.Children {
-		tempVar := fmt.Sprintf("__temp_%d", gen.varCounter)
+		tempVar := "__temp_" + strconv.Itoa(gen.varCounter)
 		gen.varCounter++
 		temps[i] = tempVar
 
@@ -20094,7 +20171,7 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 	case ahoy.NODE_ARRAY_LITERAL:
 		// Generate array literal inline
 		var builder strings.Builder
-		dictName := fmt.Sprintf("arr_%d", gen.dictCounter)
+		dictName := "arr_" + strconv.Itoa(gen.dictCounter)
 		gen.dictCounter++
 		builder.WriteString("({ AhoyArray* ")
 		builder.WriteString(dictName)
@@ -20125,7 +20202,7 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 	case ahoy.NODE_DICT_LITERAL:
 		// Generate dict literal inline
 		var builder strings.Builder
-		dictName := fmt.Sprintf("dict_%d", gen.dictCounter)
+		dictName := "dict_" + strconv.Itoa(gen.dictCounter)
 		gen.dictCounter++
 		builder.WriteString("({ HashMap* ")
 		builder.WriteString(dictName)
@@ -21291,6 +21368,11 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 
 // registerJSONFunctionTypes registers return types for JSON functions
 func (gen *CodeGenerator) registerJSONFunctionTypes() {
+	// scanCallUsage already registered these during the pre-passes, before
+	// workers share the signature maps.
+	if gen.parallelCapture {
+		return
+	}
 	// Mark all JSON functions as user functions so they don't get converted to PascalCase
 	gen.userFunctions["ahoy_json_read"] = true
 	gen.userFunctions["ahoy_json_write"] = true
@@ -23927,7 +24009,7 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 
 // generateAnonymousObject generates a HashMap for anonymous object literals
 func (gen *CodeGenerator) generateAnonymousObject(node *ahoy.ASTNode) {
-	dictName := fmt.Sprintf("dict_%d", gen.varCounter)
+	dictName := "dict_" + strconv.Itoa(gen.varCounter)
 	gen.varCounter++
 
 	gen.output.WriteString("({ HashMap* ")
@@ -23961,7 +24043,7 @@ func (gen *CodeGenerator) generateAnonymousObject(node *ahoy.ASTNode) {
 			// keep the legacy shared-pointer store (the map never frees
 			// those kinds at teardown).
 			if valueType == "float" {
-				floatVar := fmt.Sprintf("__float_ptr_%d", gen.varCounter)
+				floatVar := "__float_ptr_" + strconv.Itoa(gen.varCounter)
 				gen.varCounter++
 				gen.output.WriteString("hashMapPutOwned(")
 				gen.output.WriteString(dictName)
@@ -24299,8 +24381,8 @@ func (gen *CodeGenerator) emitTaskFn(task *ahoy.ASTNode) string {
 func (gen *CodeGenerator) emitTaskMarshalThunk(task *ahoy.ASTNode, argType, retType string) {
 	id := gen.varCounter
 	gen.varCounter++
-	envName := fmt.Sprintf("__ahoy_task_env_%d", id)
-	thunk := fmt.Sprintf("__ahoy_task_%d", id)
+	envName := "__ahoy_task_env_" + strconv.Itoa(id)
+	thunk := "__ahoy_task_" + strconv.Itoa(id)
 
 	argC := gen.mapType(argType)
 	retC := gen.mapType(retType)
@@ -24650,8 +24732,8 @@ func (gen *CodeGenerator) generateSpawnEx(node *ahoy.ASTNode, resultVar, resultC
 	gen.spawnScopes[gen.scopeDepth] = true
 	id := gen.varCounter
 	gen.varCounter++
-	envName := fmt.Sprintf("__ahoy_spawn_env_%d", id)
-	taskName := fmt.Sprintf("__ahoy_spawn_task_%d", id)
+	envName := "__ahoy_spawn_env_" + strconv.Itoa(id)
+	taskName := "__ahoy_spawn_task_" + strconv.Itoa(id)
 	late := gen.spawnArgLate[node]
 
 	gen.closureDecls.WriteString("typedef struct {\n")
@@ -24803,7 +24885,7 @@ func (gen *CodeGenerator) generateSpawnEx(node *ahoy.ASTNode, resultVar, resultC
 	}
 	depsVar := ""
 	if len(deps) > 0 {
-		depsVar = fmt.Sprintf("__ahoy_deps_%d", id)
+		depsVar = "__ahoy_deps_" + strconv.Itoa(id)
 		gen.output.WriteString("void* ")
 		gen.output.WriteString(depsVar)
 		gen.output.WriteString("[")
@@ -24955,8 +25037,8 @@ func (gen *CodeGenerator) taskSignatureMulti(task *ahoy.ASTNode) ([]string, stri
 func (gen *CodeGenerator) emitJobRunThunk(task *ahoy.ASTNode, argTypes []string, retType string) {
 	id := gen.varCounter
 	gen.varCounter++
-	envName := fmt.Sprintf("__ahoy_run_env_%d", id)
-	thunk := fmt.Sprintf("__ahoy_run_task_%d", id)
+	envName := "__ahoy_run_env_" + strconv.Itoa(id)
+	thunk := "__ahoy_run_task_" + strconv.Itoa(id)
 
 	gen.closureDecls.WriteString("typedef struct { AhoyFn fn; } ")
 	gen.closureDecls.WriteString(envName)
@@ -25100,8 +25182,8 @@ func (gen *CodeGenerator) emitJobParLoop(poolName string, args *ahoy.ASTNode, re
 
 	id := gen.varCounter
 	gen.varCounter++
-	envName := fmt.Sprintf("__ahoy_parloop_env_%d", id)
-	thunk := fmt.Sprintf("__ahoy_parloop_task_%d", id)
+	envName := "__ahoy_parloop_env_" + strconv.Itoa(id)
+	thunk := "__ahoy_parloop_task_" + strconv.Itoa(id)
 
 	// The runtime hands each worker (start, end, ctx); the thunk unpacks the
 	// chunk's AhoyFn from a one-slot environment and forwards the call.

@@ -36,7 +36,7 @@ func (gen *CodeGenerator) resolveUserMethod(call *ahoy.ASTNode) (string, bool, b
 			}
 		}
 	}
-	recvType := call.RecvType
+	recvType := call.RecvType()
 	if recvType == "" {
 		recvType = ahoy.NormalizeReceiverType(gen.inferType(object))
 	}

@@ -1495,8 +1495,8 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 				Type:     NODE_SWITCH_CASE,
 				Children: []*ASTNode{caseValues[0], caseBody},
 				Line:     caseLine,
-				Bindings: caseBindings,
 			})
+			caseNode.SetBindings(caseBindings)
 		} else {
 			// Multiple case values
 			listNode := p.newNode(ASTNode{
@@ -2379,11 +2379,11 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 	p.constructIndent = savedConstructIndent
 
 	whenStmt := p.newNode(ASTNode{
-		Type:      NODE_WHEN_STATEMENT,
-		Value:     condValue,
-		Condition: condExpr,
-		Children:  []*ASTNode{body},
+		Type:     NODE_WHEN_STATEMENT,
+		Value:    condValue,
+		Children: []*ASTNode{body},
 	})
+	whenStmt.SetCondition(condExpr)
 
 	// Optional else (`else`, `else:` or `else then`, closed by `$` like every
 	// other block): compiles to `#else`. Same skip dance as if/elseif so the

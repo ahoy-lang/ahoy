@@ -468,8 +468,8 @@ func (w *concWalker) exprType(node *ahoy.ASTNode) string {
 		}
 		return ""
 	case ahoy.NODE_METHOD_CALL:
-		if node.RecvType != "" {
-			if byName, ok := w.gen.methodTable[node.RecvType]; ok {
+		if node.RecvType() != "" {
+			if byName, ok := w.gen.methodTable[node.RecvType()]; ok {
 				if entry, ok := byName[node.Value]; ok && entry != nil && entry.Sig != nil && len(entry.Sig.ReturnTypes) == 1 {
 					return entry.Sig.ReturnTypes[0]
 				}
@@ -1512,10 +1512,10 @@ func (w *concWalker) walkMethodCall(node *ahoy.ASTNode) {
 	}
 	// User-defined method: lower it to a normal call with the receiver as
 	// the first argument so its effects participate in the fixpoint.
-	if node.RecvType != "" {
-		if byName, ok := w.gen.methodTable[node.RecvType]; ok {
+	if node.RecvType() != "" {
+		if byName, ok := w.gen.methodTable[node.RecvType()]; ok {
 			if entry, ok := byName[node.Value]; ok && entry != nil {
-				mangled := ahoy.MangleMethodName(node.RecvType, node.Value)
+				mangled := ahoy.MangleMethodName(node.RecvType(), node.Value)
 				if callee := w.funcs[mangled]; callee != nil {
 					args := []*ahoy.ASTNode{receiver}
 					if len(node.Children) > 1 {

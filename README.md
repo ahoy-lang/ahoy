@@ -1336,7 +1336,7 @@ Options:
   -r               Run the compiled program
   -lint            Run in lint-only mode (check for errors)
   -D NAME          Define NAME for `when NAME:` blocks (repeatable, comma-separated)
-  -cache           Enable incremental builds (skips re-parse and re-validation when nothing changed)
+  -cache           Enable incremental builds (reuses parse, validation, codegen, and the linked executable when nothing changed)
   -no_semantics    Skip semantic validation (type errors, undeclared names, duplicate definitions)
   -format          Format the source file
   -release         Use optimizing compiler (gcc/clang) for release build
@@ -1344,6 +1344,7 @@ Options:
   -profile-top N   Functions shown in the -profile report (default 25; 0 = full)
   -race            Build with ThreadSanitizer (gcc/clang) to report data races
   -fast            Disable runtime array bounds checks (expert opt-in)
+  -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line diagnostics)
   -show_leaks      Enable memory leak detection with AddressSanitizer
   -quiet           Suppress warnings (errors still fail); Bell runs use this for clean output
   -target <t>      Cross-compile target: linux, windows, web, macos, or all
@@ -1355,13 +1356,13 @@ Options:
 Every build prints a timing breakdown so slow phases are visible:
 
 ```text
-Time: token=7.6ms, parse=14.1ms, lint=27.4ms, codegen=12.9ms, cache=0.02ms
+Time: load=7.6ms, parse=14.1ms, lint=27.4ms, codegen=12.9ms, cache=0.02ms
 ```
 
-- `token` covers tokenizing all files, `parse` the parse plus package
-  loading, `lint` the whole-program semantic validation, `codegen` C
-  generation. With `-cache`, repeat builds with no changes skip re-parse
-  and re-validation entirely.
+- `load` covers loading/parsing the main package, `parse` import resolution
+  and merge, `lint` the whole-program semantic validation, and `codegen`
+  C generation. With `-cache -r`, repeat builds with no changes also reuse
+  the linked executable and skip C compilation entirely.
 
 ## File Extension
 
@@ -1540,9 +1541,9 @@ reference, a ~6,000-line multi-file program compiles its frontend in about
 65ms on a development machine. Two properties keep builds fast and
 repeatable:
 
-- **Incremental builds (`-cache`)**: parsed files are cached, and
-  whole-program validation is skipped when no input changed (tracked by a
-  fingerprint over file contents, `-D` defines, and C headers).
+- **Incremental builds (`-cache`)**: parsed files, whole-program validation,
+  generated C, and the linked executable are cached and reused for unchanged
+  inputs. Add `-r` for edit-run loops: an unchanged run skips TCC entirely.
 - **Deterministic output**: the generated C is byte-identical across runs
   for the same inputs, so rebuilds and diffs are trustworthy.
 

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1469,6 +1470,7 @@ func main() {
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
 	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Bell runs")
 	fastFlag := flag.Bool("fast", false, "Disable runtime array bounds checks (opt-in: only for programs proven in-bounds; violations become silent memory bugs)")
+	noCrashLinesFlag := flag.Bool("no-crash-lines", false, "Disable volatile crash-location stores (keeps bounds checks and #line diagnostics)")
 	raceFlag := flag.Bool("race", false, "Build with ThreadSanitizer (gcc/clang) to report data races in concurrent programs")
 	defines := defineList{}
 	flag.Var(&defines, "D", "Define NAME for `when NAME:` blocks (repeatable, comma-separated)")
@@ -1645,10 +1647,7 @@ func main() {
 
 	// Upfront checks. The entry file is read and tokenized here only for
 	// --format and --lint, which operate on it directly. A normal build loads
-	// every file (including this one) through the package manager below, so
-	// reading and tokenizing it here would just be thrown away; the manager's
-	// TokenizeTime is reported as token= at the end.
-	tokenStart := time.Now()
+	// every file (including this one) through the package manager below.
 	// Ensure stdlib is in cache (for LSP goto definition support)
 	_ = EnsureStdlibExists()
 
@@ -1691,7 +1690,6 @@ func main() {
 		lintContent = string(content)
 		lintTokens = ahoy.Tokenize(lintContent)
 	}
-	tokenTime := time.Since(tokenStart)
 
 	// Lint mode
 	if *lintFlag {
@@ -1787,22 +1785,23 @@ func main() {
 	}
 
 	fastFlags := fastRunFlags{
-		SourceFile:  sourceFile,
-		AbsPath:     absPath,
-		OutputName:  *outputNameFlag,
-		Target:      *targetFlag,
-		Inc:         *incFlag,
-		Run:         *runFlag,
-		EmitC:       *emitCFlag,
-		HotReload:   *hotReloadFlag,
-		ColdReload:  *coldReloadFlag,
-		Sea:         *seaFlag,
-		Release:     *releaseFlag,
-		ShowLeaks:   *debugFlag,
-		Fast:        *fastFlag,
-		NoSemantics: *noSemanticsFlag,
-		Strict:      *strictFlag,
-		Profile:     *profCompFlag,
+		SourceFile:   sourceFile,
+		AbsPath:      absPath,
+		OutputName:   *outputNameFlag,
+		Target:       *targetFlag,
+		Inc:          *incFlag,
+		Run:          *runFlag,
+		EmitC:        *emitCFlag,
+		HotReload:    *hotReloadFlag,
+		ColdReload:   *coldReloadFlag,
+		Sea:          *seaFlag,
+		Release:      *releaseFlag,
+		ShowLeaks:    *debugFlag,
+		Fast:         *fastFlag,
+		NoCrashLines: *noCrashLinesFlag,
+		NoSemantics:  *noSemanticsFlag,
+		Strict:       *strictFlag,
+		Profile:      *profCompFlag,
 	}
 	if code, handled := runFastCachedBuild(fastFlags); handled {
 		os.Exit(code)
@@ -1965,6 +1964,11 @@ func main() {
 
 	mergeTime := time.Since(mergeStart)
 
+	if os.Getenv("AHOY_CODEGEN_TRACE") != "" {
+		fmt.Fprintf(os.Stderr, "phase load=%v imports=%v merge=%v lint=%v token-sum=%v\n",
+			loadTime, importsTime, mergeTime, lintTime, pm.TokenizeTime)
+	}
+
 	// Start codegen timing
 	codegenStart := time.Now()
 
@@ -1976,7 +1980,7 @@ func main() {
 	// -race also drops the crash-location stores: every thread writing the
 	// same __ahoy_file/__ahoy_line globals is a real data race, and TSan
 	// would report it instead of the user's actual races.
-	CrashLineTracking = !noBoundsChecks && !raceDetector
+	CrashLineTracking = !noBoundsChecks && !*noCrashLinesFlag && !raceDetector
 
 	// Generate C code with source filename for better error messages.
 	// With -cache, a previous identical input set can reuse its generated
@@ -2184,17 +2188,18 @@ func main() {
 		return fmt.Sprintf("%.1fms", ms)
 	}
 
-	// Calculate total parse time (load + imports + merge). Validation has its
-	// own counter now so a slow lint pass can no longer hide inside parse=.
-	parseTime := loadTime + importsTime + mergeTime
-	tokenTime += pm.TokenizeTime
+	// Report wall-clock phases. `load` is the main package's file load/parse;
+	// `parse` is import resolution + merge. Tokenization happens inside both
+	// and is a sum of per-file samples from parallel workers, so it is not a
+	// wall phase (it can exceed load time); it is only shown by AHOY_CODEGEN_TRACE.
+	parseTime := importsTime + mergeTime
 	if len(pkg.Files) > 1 {
 		fmt.Printf("✓ Compiled package '%s' (%d files) to %s\n", pkg.Name, len(pkg.Files), outputFile)
-		fmt.Printf(" Time: token=%s, parse=%s, lint=%s, codegen=%s, cache=%s\n",
-			formatTime(tokenTime), formatTime(parseTime), formatTime(lintTime), formatTime(codegenTime), formatTime(cacheTime))
+		fmt.Printf(" Time: load=%s, parse=%s, lint=%s, codegen=%s, cache=%s\n",
+			formatTime(loadTime), formatTime(parseTime), formatTime(lintTime), formatTime(codegenTime), formatTime(cacheTime))
 	} else {
-		fmt.Printf(" Time: token=%s, parse=%s, lint=%s, codegen=%s, cache=%s\n",
-			formatTime(tokenTime), formatTime(parseTime), formatTime(lintTime), formatTime(codegenTime), formatTime(cacheTime))
+		fmt.Printf(" Time: load=%s, parse=%s, lint=%s, codegen=%s, cache=%s\n",
+			formatTime(loadTime), formatTime(parseTime), formatTime(lintTime), formatTime(codegenTime), formatTime(cacheTime))
 	}
 
 	// Compile C code if run flag is set
@@ -2585,7 +2590,18 @@ func main() {
 // resolveImports recursively resolves all imports in a package
 // and merges them into a unified set of imports
 func resolveImports(pkg *Package, pm *PackageManager, fromFile string) (map[string]*Package, error) {
+	return resolveImportsSeen(pkg, pm, fromFile, make(map[*Package]bool))
+}
+
+// resolveImportsSeen walks each package once. Import graphs are frequently
+// diamond-shaped (many files import the engine, the engine imports core), and
+// re-walking an already-resolved package was pure duplicate work.
+func resolveImportsSeen(pkg *Package, pm *PackageManager, fromFile string, seen map[*Package]bool) (map[string]*Package, error) {
 	allImports := make(map[string]*Package)
+	if pkg == nil || seen[pkg] {
+		return allImports, nil
+	}
+	seen[pkg] = true
 
 	for _, file := range pkg.Files {
 		if file.AST != nil {
@@ -2608,7 +2624,7 @@ func resolveImports(pkg *Package, pm *PackageManager, fromFile string) (map[stri
 					allImports[namespace] = importedPkg
 
 					// Recursively resolve imports in the imported package
-					nestedImports, err := resolveImports(importedPkg, pm, file.Path)
+					nestedImports, err := resolveImportsSeen(importedPkg, pm, file.Path, seen)
 					if err != nil {
 						return nil, err
 					}
@@ -2864,6 +2880,11 @@ func lintPackagesParallel(packages []*Package, programNames []string, programMet
 	if workers > 16 {
 		workers = 16
 	}
+	if v := os.Getenv("AHOY_LINT_WORKERS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			workers = n
+		}
+	}
 
 	jobs := make(chan *PackageFile)
 	var wg sync.WaitGroup
@@ -3054,6 +3075,7 @@ func showHelp() {
 	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
 	fmt.Println("  -race         Build with ThreadSanitizer (gcc/clang) to report data races")
 	fmt.Println("  -fast         Disable runtime array bounds checks (expert opt-in)")
+	fmt.Println("  -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line)")
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")
 	fmt.Println("  -target <t>   Cross-compile to target: linux, windows, macos, web, or all")
 	fmt.Println("  -format       Format the source file")

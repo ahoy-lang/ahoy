@@ -3,7 +3,6 @@ package ahoy
 import (
 	"fmt"
 	"strings"
-	"unicode"
 )
 
 type TokenType int
@@ -214,20 +213,21 @@ func Tokenize(input string) []Token {
 	indentStack := []int{0}
 
 	for lineNum, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		trimmed := trimLineSpace(line)
 		if trimmed == "" {
 			continue
 		}
 
-		// Handle indentation
+		// Handle indentation. Space/tab only: byte loop avoids rune decoding.
 		indent := 0
-		for _, char := range line {
-			if char == ' ' {
+		for j := 0; j < len(line); j++ {
+			switch line[j] {
+			case ' ':
 				indent++
-			} else if char == '\t' {
+			case '\t':
 				indent += 2
-			} else {
-				break
+			default:
+				j = len(line)
 			}
 		}
 
@@ -290,7 +290,7 @@ func Tokenize(input string) []Token {
 			// spelling (0x stays, 0b/0o convert to hex/octal) so bit
 			// patterns survive exactly.
 			// ascii version: if isDigit(content[i]) {
-			if unicode.IsDigit(rune(content[i])) {
+			if isDigit(content[i]) {
 				start := i
 				if content[i] == '0' && i+1 < len(content) &&
 					(content[i+1] == 'x' || content[i+1] == 'X' ||
@@ -326,11 +326,15 @@ func Tokenize(input string) []Token {
 					continue
 				}
 				// ascii version for i < len(content) && (isDigit(content[i]) || content[i] == '.' || content[i] == '_') {
-				for i < len(content) && (unicode.IsDigit(rune(content[i])) || content[i] == '.' || content[i] == '_') {
+				for i < len(content) && (isDigit(content[i]) || content[i] == '.' || content[i] == '_') {
 					i++
 				}
-				// Remove underscores from the number value (they're just for readability)
-				numValue := strings.ReplaceAll(content[start:i], "_", "")
+				// Remove underscores from the number value (they're just for readability).
+				// Most literals have none; avoid allocating a replacement string.
+				numValue := content[start:i]
+				if strings.IndexByte(numValue, '_') >= 0 {
+					numValue = strings.ReplaceAll(numValue, "_", "")
+				}
 				tokens = append(tokens, Token{
 					Type:   TOKEN_NUMBER,
 					Value:  numValue,
@@ -409,7 +413,7 @@ func Tokenize(input string) []Token {
 
 			// Identifiers and keywords
 			// ascci version if isLetter(content[i]) || content[i] == '_' {
-			if unicode.IsLetter(rune(content[i])) || content[i] == '_' {
+			if isLetter(content[i]) || content[i] == '_' {
 				start := i
 				for i < len(content) && isAlphaNum(content[i]) {
 					i++
@@ -575,6 +579,21 @@ func Tokenize(input string) []Token {
 
 	tokens = append(tokens, Token{Type: TOKEN_EOF})
 	return tokens
+}
+
+// trimLineSpace trims the ASCII whitespace that can appear around a source
+// line. The language is byte-oriented here; strings.TrimSpace's unicode scan
+// showed up in Tokenize profiles.
+func trimLineSpace(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+		i++
+	}
+	j := len(s)
+	for j > i && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\r') {
+		j--
+	}
+	return s[i:j]
 }
 
 // Fast ASCII check functions (avoid unicode package overhead)
