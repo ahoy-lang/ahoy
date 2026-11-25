@@ -14621,6 +14621,18 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 				// For push and fill, also pass the type
 				if methodName == "push" && i == 0 {
 					valueType := gen.getValueType(arg)
+					// Element inference for an array read can lose the
+					// string type (raw[k] tagged as int). Tag the slot with
+					// the array's declared element type instead, or the
+					// deep-free skips those heap string pieces and leaks
+					// one per pushed token.
+					objType := gen.inferType(object)
+					if strings.HasPrefix(objType, "array[") && strings.HasSuffix(objType, "]") {
+						elemType := strings.TrimSuffix(strings.TrimPrefix(objType, "array["), "]")
+						if isStringLikeType(elemType) {
+							valueType = elemType
+						}
+					}
 					gen.output.WriteString(", ")
 					gen.output.WriteString(gen.getAhoyTypeEnum(valueType))
 				}
