@@ -101,6 +101,52 @@ $
 	}
 }
 
+func TestGroupedStructStaticFields(t *testing.T) {
+	src := `program p
+struct S:
+  (#shared, #count): int = 3
+  (#label = "x", #note = "y"): string
+  (#mixed, local): float = 1.5
+$
+@ main ||:
+  s: S = S{local: 2.0}
+$
+`
+	ast, errs := parseGroupingSource(t, src)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected parse errors: %v", errs)
+	}
+	s := findNamedNode(ast, NODE_STRUCT_DECLARATION, "S")
+	if s == nil || len(s.Children) != 6 {
+		t.Fatalf("struct S fields = %+v", s)
+	}
+	wantStatic := []bool{true, true, true, true, true, false}
+	for i, want := range wantStatic {
+		if got := s.Children[i].IsStatic; got != want {
+			t.Errorf("field %q static = %v, want %v", s.Children[i].Value, got, want)
+		}
+	}
+	for i, want := range []string{"3", "3", "x", "y", "1.5", "1.5"} {
+		if s.Children[i].DefaultValue == nil || s.Children[i].DefaultValue.Value != want {
+			t.Errorf("field %q default = %+v, want %s", s.Children[i].Value, s.Children[i].DefaultValue, want)
+		}
+	}
+}
+
+func TestGroupedStructStaticFieldNeedsName(t *testing.T) {
+	_, errs := parseGroupingSource(t, `program p
+struct Bad:
+  (#a, #): int = 1
+$
+@ main ||:
+  x: int = 1
+$
+`)
+	if !hasParseError(errs, "Expected a struct field name inside the group") {
+		t.Fatalf("missing static-field-name diagnostic: %v", errs)
+	}
+}
+
 func TestGroupedStructFieldsRejectBareNameList(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
 struct Bad:

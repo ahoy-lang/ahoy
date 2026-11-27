@@ -1818,12 +1818,22 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 	p.advance() // (
 
 	var names []Token
+	var statics []bool
 	var perName []*ASTNode
 
 	for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
 		p.skipNewlines()
 		if p.current().Type == TOKEN_RPAREN {
 			break
+		}
+		// A grouped field may be static: (#shared, #counter): int. The
+		// marker is per name, so a group can mix static and instance
+		// storage when that is genuinely what the author wants.
+		isStatic := false
+		if p.current().Type == TOKEN_HASH {
+			isStatic = true
+			p.advance()
+			p.skipNewlines()
 		}
 		if p.current().Type != TOKEN_IDENTIFIER {
 			msg := fmt.Sprintf("Expected a struct field name inside the group at line %d", p.current().Line)
@@ -1837,6 +1847,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 			panic(msg)
 		}
 		names = append(names, p.current())
+		statics = append(statics, isStatic)
 		p.advance()
 		p.skipNewlines()
 
@@ -1948,6 +1959,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 			DataType:     fieldType,
 			Line:         name.Line,
 			DefaultValue: defaultValue,
+			IsStatic:     statics[i],
 			IsConst:      isScreamingSnakeCase(name.Value),
 		}))
 	}
@@ -2078,6 +2090,22 @@ func (p *Parser) expectDefName(what string) Token {
 		panic(errMsg)
 	}
 	return p.expect(TOKEN_IDENTIFIER)
+}
+
+// rejectNestedStaticField reports a `#` field inside a nested type. The
+// nested-type code generator models every parent field as part of the child
+// layout, so a static field there would silently stop being shared.
+func (p *Parser) rejectNestedStaticField(field *ASTNode) {
+	if field == nil || !field.IsStatic {
+		return
+	}
+	msg := fmt.Sprintf("Static fields are not supported in nested types (field '%s') at line %d; declare it on a top-level struct", field.Value, field.Line)
+	if p.LintMode {
+		p.recordErrorAtLine(msg, field.Line)
+		field.IsStatic = false
+		return
+	}
+	panic(msg)
 }
 
 // validateStructFieldDuplicates rejects a repeated field name in one struct
@@ -2229,7 +2257,7 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 							p.current().Type != TOKEN_INT_TYPE && p.current().Type != TOKEN_FLOAT_TYPE &&
 							p.current().Type != TOKEN_STRING_TYPE && p.current().Type != TOKEN_CHAR_TYPE &&
 							p.current().Type != TOKEN_BOOL_TYPE && p.current().Type != TOKEN_DICT_TYPE &&
-							p.current().Type != TOKEN_ARRAY_TYPE {
+							p.current().Type != TOKEN_ARRAY_TYPE && p.current().Type != TOKEN_HASH {
 							break
 						}
 						continue
@@ -2246,11 +2274,27 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 					}
 
 					if p.current().Type == TOKEN_LPAREN {
-						nestedType.Children = append(nestedType.Children, p.parseGroupedStructFields()...)
+						grouped := p.parseGroupedStructFields()
+						for _, field := range grouped {
+							if field.IsStatic {
+								p.rejectNestedStaticField(field)
+							}
+						}
+						nestedType.Children = append(nestedType.Children, grouped...)
 						for p.current().Type == TOKEN_COMMA || p.current().Type == TOKEN_SEMICOLON || p.current().Type == TOKEN_NEWLINE {
 							p.advance()
 						}
 						continue
+					}
+
+					if p.current().Type == TOKEN_HASH {
+						msg := fmt.Sprintf("Static fields are not supported in nested types at line %d; declare the static field on a top-level struct", p.current().Line)
+						if p.LintMode {
+							p.recordErrorAtLine(msg, p.current().Line)
+						} else {
+							panic(msg)
+						}
+						p.advance()
 					}
 
 					if p.current().Type == TOKEN_IDENTIFIER ||
@@ -2529,7 +2573,15 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 				continue
 			}
 			if field.IsStatic {
-				continue
+				errMsg := fmt.Sprintf("struct:soa '%s' does not support static field '%s'", name.Value, field.Value)
+				if p.LintMode {
+					p.recordErrorAtLine(errMsg, field.Line)
+				} else {
+					panic(errMsg)
+				}
+				// Recover as an ordinary column so the rest of the checker
+				// sees the field the way the SoA layout will.
+				field.IsStatic = false
 			}
 			if strings.HasPrefix(field.DataType, "array[") {
 				errMsg := fmt.Sprintf("struct:soa '%s' field '%s' is already an array; v1 columns must be scalar (one field per property)", name.Value, field.Value)
@@ -2686,31 +2738,31 @@ func (p *Parser) trackObjectLiteralProperties(varName string, object *ASTNode) {
 
 // Validate property assignment
 func (p *Parser) validatePropertyAssignment(target *ASTNode, value *ASTNode, line int) {
-	// Handle static member access assignments (StructType.#field)
+	// Handle static member access assignments (StructType.#field).
+	// Target/type/field checks are reported by validateStaticMemberAccess
+	// when the member chain is parsed; this pass adds the write-specific
+	// rules: no const writes and a type check for the new value.
 	if target.Type == NODE_STATIC_MEMBER_ACCESS {
-		// Check if the left side is a struct type name (valid) or an instance variable (invalid)
-		if len(target.Children) > 0 && target.Children[0].Type == NODE_IDENTIFIER {
-			leftSideName := target.Children[0].Value
-			staticFieldName := target.Value
-
-			// Check if left side is a known struct type
-			_, isStructType := p.structs[leftSideName]
-
-			// Check if left side is a variable (instance)
-			_, isVariable := p.variableTypes[leftSideName]
-
-			if isVariable && !isStructType {
-				// It's an instance variable, not allowed with # syntax
-				// Get the struct type to provide a helpful error message
-				varType := p.variableTypes[leftSideName]
-				structType := strings.TrimPrefix(varType, "struct:")
-				errMsg := fmt.Sprintf("Cannot use '#' syntax on instance variable '%s' - use %s.#%s : value syntax instead (line %d)",
-					leftSideName, structType, staticFieldName, line)
-				p.recordError(errMsg)
-				return
-			}
+		if len(target.Children) == 0 {
+			return
 		}
-		// Static member access on struct type is valid - no error needed
+		typeName := p.staticAccessTypeName(target.Children[0])
+		structDef, ok := p.structs[typeName]
+		if !ok {
+			return
+		}
+		field := p.getStructField(typeName, target.Value)
+		if field == nil || !field.IsStatic {
+			return
+		}
+		if field.IsConst {
+			p.recordErrorAtLine(fmt.Sprintf("Cannot assign to const static property '%s.#%s' - SCREAMING_SNAKE_CASE properties are immutable", structDef.Name, target.Value), line)
+			return
+		}
+		valueType := p.inferType(value)
+		if valueType != "unknown" && !p.checkTypeCompatibility(field.Type, valueType) {
+			p.recordErrorAtLine(fmt.Sprintf("Type mismatch: static field '%s.#%s' is %s but got %s", structDef.Name, target.Value, field.Type, valueType), line)
+		}
 		return
 	}
 

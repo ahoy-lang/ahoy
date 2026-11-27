@@ -99,3 +99,49 @@ and defaults `b`.
 Imported C structs keep C zero semantics: `Font{}`, `Model{}` and similar are
 not Ahoy required-field records. `struct:soa` containers and generated sum
 payloads also keep their zero/constructor semantics.
+
+## Static fields
+
+A `#` prefix makes a field static: one value shared by every instance of the
+struct, like a C++ static data member. The field is not part of the instance
+layout and is not set by object literals.
+
+```ahoy
+struct Counter:
+  #total: int = 0
+  id: int = 0
+$
+
+a: Counter = Counter{id: 1}
+b: Counter = Counter{id: 2}
+
+Counter.#total : 41
+print(Counter.#total)     ? 41
+print(a)                  ? Counter{id:1, total:41}
+print(b)                  ? Counter{id:2, total:41}
+```
+
+Static fields may be grouped with the ordinary grouped-field syntax. The `#`
+is part of each name, so a group can be entirely static or mix the two:
+
+```ahoy
+struct Counters:
+  (#total, #created): int = 0
+  (#label, #note = "n"): string
+  (#shared, local): float = 1.0
+$
+```
+
+Rules:
+
+- Read and write through the type name: `Counter.#total`.
+- `obj.#total` is an error; use `obj.total` for instance fields.
+- A static field is initialized once at load from its declaration default;
+  constructing another instance does not reset it.
+- Defaults are applied at program start, so array, dict, object-literal and
+  named-constant defaults work as well as scalar literals.
+- A static field with no default starts at the type's zero value.
+- `SCREAMING_SNAKE_CASE` static fields are const and cannot be assigned.
+- Static fields are not supported in `struct:soa` or nested types yet.
+- There are no static methods. Methods are still called through an instance
+  or declared as free functions.

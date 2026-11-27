@@ -15,6 +15,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 		if p.current().Type == TOKEN_HASH {
 			p.advance() // consume #
 			member := p.expect(TOKEN_IDENTIFIER)
+			p.validateStaticMemberAccess(object, member.Value, member.Line)
 
 			// This is a static member access
 			object = p.newNode(ASTNode{
@@ -24,6 +25,23 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 				Children: []*ASTNode{object},
 				IsStatic: true,
 			})
+			// Index the static value before any next `.` member
+			// (Type.#xs[0], Type.#rows[i].x).
+			for p.current().Type == TOKEN_LBRACKET {
+				p.advance()
+				if slice, ok := p.tryParseStringSlice(object, object.Line); ok {
+					object = slice
+					continue
+				}
+				index := p.parseExpression()
+				p.expect(TOKEN_RBRACKET)
+				object = p.newNode(ASTNode{
+					Type:     NODE_ARRAY_ACCESS,
+					Value:    "",
+					Children: []*ASTNode{object, index},
+					Line:     object.Line,
+				})
+			}
 			continue
 		}
 
@@ -284,6 +302,71 @@ func (p *Parser) inferMemberAccessType(node *ASTNode) string {
 	}
 
 	return ""
+}
+
+// staticAccessTypeName resolves the type-name side of `Type.#field` access.
+// Only an identifier or a dotted nested-type path can name a struct; any
+// other expression is an instance value and does not own static fields.
+func (p *Parser) staticAccessTypeName(object *ASTNode) string {
+	if object == nil {
+		return ""
+	}
+	switch object.Type {
+	case NODE_IDENTIFIER:
+		return object.Value
+	case NODE_MEMBER_ACCESS:
+		return p.buildMemberAccessTypeName(object)
+	}
+	return ""
+}
+
+// validateStaticMemberAccess checks the target and field of a `#` access at
+// parse time. The parser is the only place that still knows whether a name is
+// a type or a variable, so an instance written with `#` gets a diagnostic
+// here instead of falling through to codegen as a wrong C symbol.
+func (p *Parser) validateStaticMemberAccess(object *ASTNode, fieldName string, line int) {
+	if !p.LintMode || object == nil {
+		return
+	}
+
+	typeName := p.staticAccessTypeName(object)
+	if structDef, ok := p.structs[typeName]; ok {
+		if strings.Contains(typeName, ".") {
+			p.recordErrorAtLine(fmt.Sprintf("Static fields on nested struct types are not supported yet ('%s.#%s')", typeName, fieldName), line)
+			return
+		}
+		field := p.getStructField(typeName, fieldName)
+		if field == nil {
+			p.recordErrorAtLine(fmt.Sprintf("Static field '%s' does not exist on struct '%s'", fieldName, structDef.Name), line)
+			return
+		}
+		if !field.IsStatic {
+			p.recordErrorAtLine(fmt.Sprintf("Field '%s' on struct '%s' is not static; write obj.%s instead", fieldName, structDef.Name, fieldName), line)
+		}
+		return
+	}
+
+	// A known variable (or a chain rooted at one) is an instance, not a type.
+	root := object
+	for root.Type == NODE_MEMBER_ACCESS && len(root.Children) > 0 {
+		root = root.Children[0]
+	}
+	if root.Type == NODE_IDENTIFIER {
+		if varType := p.inferType(root); varType != "" && varType != "unknown" {
+			owner := strings.TrimPrefix(varType, "struct:")
+			if owner == "" || owner == "object" {
+				owner = "the struct type"
+			}
+			p.recordErrorAtLine(fmt.Sprintf("Cannot use '#' syntax on instance variable '%s' - use %s.#%s instead", root.Value, owner, fieldName), line)
+			return
+		}
+	}
+
+	// Unknown names may be structs declared after this expression; leave
+	// them to whole-program validation rather than guessing.
+	if typeName == "" {
+		p.recordErrorAtLine("Static field access needs a struct type, e.g. Type.#field", line)
+	}
 }
 
 // buildMemberAccessTypeName builds a full type name from a member access chain

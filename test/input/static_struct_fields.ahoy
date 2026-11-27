@@ -1,0 +1,95 @@
+program static_struct_fields
+
+? Static struct fields: one shared C variable per `#` name, not part of
+? any instance. Grouped fields may carry the marker per name.
+
+BASE: int = 9
+seed: int = 3
+
+struct Inner:
+  x: int = 0
+$
+
+struct Counter:
+  (#total, #created): int = 0
+  (#label, #note = "n"): string
+  (#ratio, #step): float = 1.0
+  id: int = 0
+$
+
+struct Mixed:
+  (#shared, local): int = 5
+$
+
+struct Defaults:
+  (#xs, #ys): array[int] = [1, 2]
+  #fs: array[float] = [1.5, 2.5]
+  #tags: dict<string,string> = <"a": "b">
+  #weights: dict<string,float> = <"x": 1.5>
+  #base: int = BASE
+  #from_global: int = seed
+  #inner: Inner = Inner{x: 7}
+  #name: string = "static"
+$
+
+@ main ||:
+  expected: []
+
+  a: Counter = Counter{id: 1}
+  b: Counter = Counter{id: 2}
+
+  Counter.#total : 7
+  Counter.#created : 3
+  Counter.#label : "shared"
+  Counter.#ratio : 2.5
+  Counter.#step : 0.5
+
+  print(Counter.#total, Counter.#created)
+  expected.push("7 3")
+
+  print(Counter.#label, Counter.#note)
+  expected.push("shared n")
+
+  print(Counter.#ratio, Counter.#step)
+  expected.push("2.5 0.5")
+
+  print(a.id, b.id)
+  expected.push("1 2")
+
+  print(a)
+  expected.push("Counter{id:1, total:7, created:3, label:\"shared\", note:\"n\", ratio:2.5, step:0.5}")
+
+  print(b)
+  expected.push("Counter{id:2, total:7, created:3, label:\"shared\", note:\"n\", ratio:2.5, step:0.5}")
+
+  m: Mixed = Mixed{local: 9}
+  print(Mixed.#shared, m.local)
+  expected.push("5 9")
+
+  Mixed.#shared : 6
+  print(Mixed.#shared, m.local)
+  expected.push("6 9")
+
+  print(Defaults.#xs)
+  expected.push("[1, 2]")
+
+  print(Defaults.#xs[0], Defaults.#xs[1])
+  expected.push("1 2")
+
+  print(Defaults.#fs)
+  expected.push("[1.500000, 2.500000]")
+
+  print(Defaults.#tags)
+  expected.push("{\"a\": \"b\"}")
+
+  print(Defaults.#weights)
+  expected.push("{\"x\": 1.5}")
+
+  print(Defaults.#base, Defaults.#inner.x, Defaults.#name)
+  expected.push("9 7 static")
+
+  print(Defaults.#from_global)
+  expected.push("3")
+
+  print(expected)
+$

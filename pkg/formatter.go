@@ -2000,6 +2000,7 @@ type formatStructField struct {
 	typ      string
 	def      string
 	original string
+	static   bool
 }
 
 // groupStructFieldLines groups adjacent same-type fields in multiline struct
@@ -2365,7 +2366,7 @@ func groupStructFieldBlock(block []*fLine, fieldIndent int, options FormatOption
 	addField := func(field formatStructField) {
 		if len(pending) > 0 {
 			last := pending[len(pending)-1]
-			compatible := last.typ == field.typ
+			compatible := last.typ == field.typ && last.static == field.static
 			if !compatible {
 				flush()
 			} else if !structGroupFits(append(append([]formatStructField(nil), pending...), field), fieldIndent, options) {
@@ -2388,7 +2389,7 @@ func groupStructFieldBlock(block []*fLine, fieldIndent int, options FormatOption
 		if trimmed := strings.TrimSpace(line.text); strings.HasPrefix(trimmed, "(") {
 			code, comment := splitComment(trimmed)
 			code = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(code), ","))
-			group, ok := parseFormatParam(code)
+			group, statics, ok := parseStructGroup(code)
 			if !ok {
 				flush()
 				out = append(out, line)
@@ -2398,7 +2399,9 @@ func groupStructFieldBlock(block []*fLine, fieldIndent int, options FormatOption
 				// A trailing comment belongs to the whole line; keep it
 				// attached to this group and do not merge across it.
 				flush()
-				text := formatParamGroupText(group) + " " + comment
+				display := group
+				display.names = applyStaticMarkers(group.names, statics)
+				text := formatParamGroupText(display) + " " + comment
 				out = append(out, &fLine{text: text, indent: line.indent})
 				continue
 			}
@@ -2411,7 +2414,11 @@ func groupStructFieldBlock(block []*fLine, fieldIndent int, options FormatOption
 				if def != "" {
 					original += " = " + def
 				}
-				addField(formatStructField{name: name, typ: group.typ, def: def, original: original})
+				isStatic := i < len(statics) && statics[i]
+				if isStatic {
+					original = "#" + original
+				}
+				addField(formatStructField{name: name, typ: group.typ, def: def, original: original, static: isStatic})
 			}
 			continue
 		}
@@ -2436,7 +2443,12 @@ func parsePlainStructField(text string) (formatStructField, bool) {
 		return field, false
 	}
 	code = strings.TrimSpace(code)
-	if code == "" || strings.HasPrefix(code, "#") || strings.HasPrefix(code, "(") ||
+	isStatic := false
+	if strings.HasPrefix(code, "#") {
+		isStatic = true
+		code = strings.TrimSpace(code[1:])
+	}
+	if code == "" || strings.HasPrefix(code, "(") ||
 		strings.HasPrefix(code, "type ") {
 		return field, false
 	}
@@ -2455,14 +2467,67 @@ func parsePlainStructField(text string) (formatStructField, bool) {
 	if typ == "" {
 		return field, false
 	}
-	return formatStructField{name: name, typ: typ, def: def, original: trimmed}, true
+	return formatStructField{name: name, typ: typ, def: def, original: trimmed, static: isStatic}, true
+}
+
+// parseStructGroup parses a one-line grouped struct field, returning the
+// shared type/defaults plus the static marker for each name. `#` belongs to
+// the individual name in the source, so it is stripped before the generic
+// parameter parser runs and re-applied when the group is rendered.
+func parseStructGroup(text string) (formatParamGroup, []bool, bool) {
+	var group formatParamGroup
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "(") {
+		return group, nil, false
+	}
+	close := matchingParen(trimmed, 0)
+	if close < 0 {
+		return group, nil, false
+	}
+	parts := splitTopLevel(trimmed[1:close], ',')
+	statics := make([]bool, 0, len(parts))
+	rebuilt := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		isStatic := false
+		if strings.HasPrefix(part, "#") {
+			isStatic = true
+			part = strings.TrimSpace(part[1:])
+		}
+		statics = append(statics, isStatic)
+		rebuilt = append(rebuilt, part)
+	}
+	cleaned := "(" + strings.Join(rebuilt, ", ") + ")" + strings.TrimSpace(trimmed[close+1:])
+	group, ok := parseFormatParam(cleaned)
+	if !ok || len(group.names) != len(statics) {
+		return group, nil, false
+	}
+	return group, statics, true
+}
+
+// applyStaticMarkers prefixes each name whose grouped field was declared with
+// a leading `#`.
+func applyStaticMarkers(names []string, statics []bool) []string {
+	out := make([]string, len(names))
+	for i, name := range names {
+		if i < len(statics) && statics[i] {
+			out[i] = "#" + name
+		} else {
+			out[i] = name
+		}
+	}
+	return out
 }
 
 func renderStructGroupText(fields []formatStructField) string {
 	names := make([]string, len(fields))
 	defaults := make([]string, len(fields))
 	for i, field := range fields {
-		names[i] = field.name
+		if field.static {
+			names[i] = "#" + field.name
+		} else {
+			names[i] = field.name
+		}
 		defaults[i] = field.def
 	}
 	return formatGroupedNames(names, defaults, fields[0].typ)

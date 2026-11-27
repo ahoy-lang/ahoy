@@ -241,6 +241,42 @@ $
 `)
 }
 
+func TestFormatGroupsStaticStructFields(t *testing.T) {
+	expectFormat(t, "static struct field groups", `struct S:
+  #a: int = 3
+  #b: int = 3
+  c: int = 3
+  d: int = 3
+$
+`, `struct S:
+  (#a, #b): int = 3
+  (c, d): int = 3
+$
+`)
+}
+
+func TestFormatCanonicalisesGroupedStaticStructLine(t *testing.T) {
+	expectFormat(t, "grouped static struct canonical", `struct S:
+  (#a = 3, #b = 2): int
+  (#x, #y): float = 1.0
+$
+`, `struct S:
+  (#a = 3, #b = 2): int
+  (#x, #y): float = 1.0
+$
+`)
+}
+
+func TestFormatKeepsStaticMarkersInGroupedStruct(t *testing.T) {
+	expectFormat(t, "static group base default", `struct S:
+  (#a, #b): int = 3
+$
+`, `struct S:
+  (#a, #b): int = 3
+$
+`)
+}
+
 func TestFormatIndentsEnumWithMode(t *testing.T) {
 	expectFormat(t, "enum:int body", `enum:int Kind:
   0 plain
@@ -365,8 +401,7 @@ $
   (b, c): int
 
   d: int
-  #static_a: int
-  #static_b: int
+  (#static_a, #static_b): int
   e: int
 $
 `)

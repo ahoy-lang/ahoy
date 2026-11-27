@@ -941,6 +941,22 @@ func (p *Parser) inferType(node *ASTNode) string {
 		}
 
 		return "unknown"
+	case NODE_STATIC_MEMBER_ACCESS:
+		// Static field access: StructType.#field. The object is a type
+		// name, not an instance, so the field type comes from the struct
+		// definition rather than from an instance's inferred type.
+		if len(node.Children) < 1 {
+			return "unknown"
+		}
+		typeName := p.staticAccessTypeName(node.Children[0])
+		if structDef, exists := p.structs[typeName]; exists {
+			for _, field := range structDef.Fields {
+				if field.Name == node.Value && field.IsStatic {
+					return field.Type
+				}
+			}
+		}
+		return "unknown"
 	case NODE_STRING_SLICE:
 		// A string slice is a string.
 		return "string"

@@ -450,8 +450,80 @@ func findCrossCompiler(target string, ahoyDir string) (*CrossCompileTarget, erro
 			Extension: ".html",
 		}, nil
 
+	case "android":
+		// Android is a shared library (libmain.so) loaded by SDLActivity.
+		// The NDK clang wrapper supplies the sysroot and API-level libs;
+		// -fPIC is mandatory because the result is linked into an .so.
+		ndk := ""
+		for _, candidate := range []string{
+			os.Getenv("ANDROID_NDK_HOME"),
+			os.Getenv("ANDROID_NDK"),
+		} {
+			if candidate != "" {
+				if _, err := os.Stat(filepath.Join(candidate, "toolchains", "llvm", "prebuilt")); err == nil {
+					ndk = candidate
+					break
+				}
+			}
+		}
+		if ndk == "" {
+			sdk := os.Getenv("ANDROID_HOME")
+			if sdk == "" && homeDir != "" {
+				sdk = filepath.Join(homeDir, "Android", "Sdk")
+			}
+			if sdk != "" {
+				ndkRoot := filepath.Join(sdk, "ndk")
+				if entries, err := os.ReadDir(ndkRoot); err == nil {
+					names := []string{}
+					for _, e := range entries {
+						if e.IsDir() {
+							names = append(names, e.Name())
+						}
+					}
+					sort.Strings(names)
+					if len(names) > 0 {
+						ndk = filepath.Join(ndkRoot, names[len(names)-1])
+					}
+				}
+			}
+		}
+		if ndk == "" {
+			return nil, fmt.Errorf("android compilation requires the Android NDK\nSet ANDROID_NDK_HOME to your NDK directory (or install it via Android Studio)")
+		}
+		prebuilt := ""
+		for _, host := range []string{"linux-x86_64", "darwin-x86_64", "windows-x86_64"} {
+			p := filepath.Join(ndk, "toolchains", "llvm", "prebuilt", host)
+			if _, err := os.Stat(filepath.Join(p, "bin", "clang")); err == nil {
+				prebuilt = p
+				break
+			}
+		}
+		if prebuilt == "" {
+			return nil, fmt.Errorf("NDK at %s has no clang toolchain", ndk)
+		}
+		api := os.Getenv("ANDROID_API")
+		if api == "" {
+			api = "26"
+		}
+		compiler := filepath.Join(prebuilt, "bin", "aarch64-linux-android"+api+"-clang")
+		if _, err := os.Stat(compiler); err != nil {
+			return nil, fmt.Errorf("NDK compiler not found: %s (set ANDROID_API to an installed API level)", compiler)
+		}
+		return &CrossCompileTarget{
+			Name:      "android",
+			OutputDir: "build/android",
+			Compiler:  compiler,
+			// clang treats implicit declarations as errors; the engine has a
+			// few deliberate POSIX-only helpers that are dead code in games.
+			Args: []string{"-fPIC", "-Wno-int-conversion", "-Wno-format",
+				"-Wno-parentheses-equality", "-Wno-unused-function",
+				"-Wno-unused-variable", "-Wno-incompatible-pointer-types",
+				"-Wno-implicit-function-declaration"},
+			Extension: ".so",
+		}, nil
+
 	default:
-		return nil, fmt.Errorf("unknown target: %s\nValid targets: linux, windows, macos, web, all", target)
+		return nil, fmt.Errorf("unknown target: %s\nValid targets: linux, windows, macos, web, android, all", target)
 	}
 }
 
@@ -900,6 +972,11 @@ func getRaylibFlags(target *CrossCompileTarget, raylibPath string, sourceDir str
 		libSearchPaths = []string{
 			filepath.Join(sourceDir, "libs", "web", "libraylib.a"),
 		}
+	case "android":
+		expectedLib = "libraylib.a (Android arm64 build)"
+		libSearchPaths = []string{
+			filepath.Join(sourceDir, "libs", "android", "arm64-v8a", "libraylib.a"),
+		}
 	}
 
 	// Find the raylib library for this platform
@@ -926,6 +1003,15 @@ func getRaylibFlags(target *CrossCompileTarget, raylibPath string, sourceDir str
 					"    emmake make\n"+
 					"    mkdir -p %s/libs/web\n"+
 					"    cp libraylib.a %s/libs/web/",
+				filepath.Dir(raylibPath), sourceDir, sourceDir)
+		} else if target.Name == "android" {
+			buildInstructions = fmt.Sprintf(
+				"  The export tool stages this archive automatically. To build it by hand:\n"+
+					"    cd %s/src\n"+
+					"    make PLATFORM=PLATFORM_ANDROID ANDROID_ARCH=arm64 ANDROID_API_VERSION=26 \\\n"+
+					"      ANDROID_NDK=$ANDROID_NDK_HOME RAYLIB_LIBTYPE=STATIC RAYLIB_BUILD_MODE=RELEASE\n"+
+					"    mkdir -p %s/libs/android/arm64-v8a\n"+
+					"    cp libraylib.a %s/libs/android/arm64-v8a/",
 				filepath.Dir(raylibPath), sourceDir, sourceDir)
 		} else {
 			buildInstructions = fmt.Sprintf(
@@ -988,6 +1074,17 @@ func getRaylibFlags(target *CrossCompileTarget, raylibPath string, sourceDir str
 		flags = append(flags, "-framework", "OpenGL")
 		flags = append(flags, "-lm")
 
+	case "android":
+		// The staged archive is an arm64 Android build. Link it by path so
+		// the linker cannot pick a host libraylib, then the Android system
+		// libraries raylib's platform layer needs.
+		if foundLibFile != "" {
+			flags = append(flags, foundLibFile)
+		} else {
+			flags = append(flags, "-lraylib")
+		}
+		flags = append(flags, "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lOpenSLES", "-ldl", "-lm")
+
 	case "web":
 		// Web/Emscripten has special requirements
 		flags = append(flags,
@@ -1038,6 +1135,10 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 	}
 
 	executable := filepath.Join(target.OutputDir, baseName+target.Extension)
+	if target.Name == "android" {
+		// SDLActivity loads libmain.so and calls its exported SDL_main.
+		executable = filepath.Join(target.OutputDir, "libmain.so")
+	}
 
 	// Build compile/link argument lists separately so ccache can cache the
 	// compile step (the 25s gcc -O3 pass). Compile flags (-O, -W, -I, -D,
@@ -1053,6 +1154,12 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 		// accepts them only while linking; passing them to every `-c` call
 		// produces a stream of ignored-linker-setting warnings.
 		addLink("-s", "WASM=1")
+	}
+	if target.Name == "android" {
+		// A shared library, not an ELF executable. 16 KB page alignment is
+		// required for Play apps targeting Android 15+.
+		addLink("-shared", "-Wl,-soname,libmain.so",
+			"-Wl,-z,max-page-size=16384", "-Wl,--no-undefined")
 	}
 
 	if hasRaylib {
@@ -1113,6 +1220,17 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 		if target.Name == "web" {
 			addLink("-sUSE_SDL=3")
 		}
+		if target.Name == "android" {
+			// The export stages the NDK-built SDL3 shared library next to the
+			// raylib archive. Its SONAME is libSDL3.so, so the APK only needs
+			// to ship this one file in lib/arm64-v8a/.
+			sdlAndroid := filepath.Join(sourceDir, "libs", "android", "arm64-v8a", "libSDL3.so")
+			if _, err := os.Stat(sdlAndroid); err == nil {
+				addLink(sdlAndroid)
+			} else {
+				return fmt.Errorf("android build requires %s (stage bell/libs/android/arm64-v8a/libSDL3.so)", sdlAndroid)
+			}
+		}
 	}
 	if hasBox2D {
 		for _, f := range box2dLinkArgs(box2dRoot, target.Name) {
@@ -1132,6 +1250,14 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 					addLink(f)
 				}
 			}
+		} else if target.Name == "android" {
+			// Box2D has an arm64 archive; box3d does not yet. Keep the
+			// engine's 3D physics stub for Android instead of leaving
+			// unresolved b3* symbols.
+			if box3dRoot != "" {
+				addCompile("-I" + box3dIncludeDir(box3dRoot))
+			}
+			addCompile("-DBELL_NO_PHYSICS3D")
 		} else if box3dRoot != "" {
 			addCompile("-I" + box3dIncludeDir(box3dRoot))
 		}
@@ -1148,6 +1274,43 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 	}
 	for _, d := range buildDefines {
 		addCompile("-D" + d)
+	}
+
+	if target.Name == "android" {
+		// SDLActivity dlopens libmain.so, looks up SDL_main and calls it.
+		// The generated program still has a plain main(), so this tiny shim
+		// bridges the two and gives the process a writable working directory
+		// (APK assets and the .so directory are not writable). It also
+		// supplies the few desktop-only symbols the generated C and raylib's
+		// Android core reference.
+		entry := filepath.Join(target.OutputDir, "bell_android_entry.c")
+		const entrySource = `/* Generated by the Ahoy Android target. Do not edit. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+extern int main();
+extern const char *SDL_GetAndroidInternalStoragePath(void);
+
+/* raylib's Android rcore.o defines __wrap_fopen and needs its real
+ * counterpart. Bell's own fopen calls are not wrapped on the SDL path. */
+FILE *__real_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+
+/* bionic has no glibc backtrace; the crash reporter becomes a no-op. */
+int backtrace(void **buffer, int size) { (void)buffer; (void)size; return 0; }
+void backtrace_symbols_fd(void *const *buffer, int size, int fd) { (void)buffer; (void)size; (void)fd; }
+
+int SDL_main(int argc, char **argv) {
+    const char *dir = SDL_GetAndroidInternalStoragePath();
+    (void)argc; (void)argv;
+    if (dir != NULL && dir[0] != '\0') (void)chdir(dir);
+    return main();
+}
+`
+		if err := os.WriteFile(entry, []byte(entrySource), 0644); err != nil {
+			return fmt.Errorf("writing Android entry shim: %v", err)
+		}
+		cFiles = append(cFiles, entry)
 	}
 
 	// Compile step. tcc is a single-pass compiler and re-parses every
@@ -1388,6 +1551,8 @@ func hostOSDefines(target string) []string {
 		return []string{"MACOS", "POSIX", "UNIX"}
 	case "web", "emscripten", "wasm":
 		return []string{"WEB", "POSIX", "UNIX"}
+	case "android":
+		return []string{"ANDROID", "POSIX", "UNIX"}
 	case "all":
 		// Each C target keeps its own predefined macro; still expose the
 		// host pair so host-side tools keep a sane default.
@@ -2562,7 +2727,7 @@ func main() {
 
 		var targets []string
 		if *targetFlag == "all" {
-			targets = []string{"linux", "windows", "web"}
+			targets = []string{"linux", "windows", "web", "android"}
 		} else {
 			targets = []string{*targetFlag}
 		}
@@ -3086,7 +3251,7 @@ func showHelp() {
 	fmt.Println("  -fast         Disable runtime array bounds checks (expert opt-in)")
 	fmt.Println("  -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line)")
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")
-	fmt.Println("  -target <t>   Cross-compile to target: linux, windows, macos, web, or all")
+	fmt.Println("  -target <t>   Cross-compile to target: linux, windows, macos, web, android, or all")
 	fmt.Println("  -format       Format the source file")
 	fmt.Println("  -format-width <n>       Max columns for an inlined if/else or function line (default 120)")
 	fmt.Println("  -format-loop-width <n>  Max columns for an inlined loop body (default 100)")
@@ -3133,7 +3298,8 @@ func showHelp() {
 	fmt.Println("  windows  - Windows x86_64 (uses zig cc for cross-compilation)")
 	fmt.Println("  macos    - macOS x86_64 (uses zig cc for cross-compilation)")
 	fmt.Println("  web      - WebAssembly (requires Emscripten/emcc)")
-	fmt.Println("  all      - Build for linux, windows, and web")
+	fmt.Println("  android  - Android arm64 libmain.so (requires the NDK; SDL3 backend)")
+	fmt.Println("  all      - Build for linux, windows, web, and android")
 	fmt.Println()
 	fmt.Println("Build output:")
 	fmt.Println("  Without -target: output/<name>")

@@ -164,6 +164,7 @@ type CodeGenerator struct {
 	indent                        int
 	varCounter                    int
 	dictCounter                   int             // Counter for inline dict/array literals
+	staticFieldInits              []string        // Static struct field initializers run at main entry
 	funcReturnStructs             strings.Builder // Struct definitions for multi-return functions
 	funcForwardDecls              strings.Builder // Forward declarations for user functions
 	funcDecls                     strings.Builder
@@ -1343,6 +1344,13 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.arenaMarksEnabled {
 			result.WriteString("    AhoyArenaMark __ahoy_marks[256];\n")
 			result.WriteString("    __ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
+		}
+		// Static struct fields are zero-initialized globals; apply their
+		// declared defaults before any top-level statement runs.
+		for _, init := range gen.staticFieldInits {
+			result.WriteString("    ")
+			result.WriteString(init)
+			result.WriteString(";\n")
 		}
 		if gen.topLevelSpawn {
 			result.WriteString("    AhoyGoGroup __ahoy_go_group_top;\n")
@@ -4235,6 +4243,16 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	if funcName == "main" && len(gen.pendingGlobals) > 0 {
 		gen.emitGlobalInits()
 	}
+	if funcName == "main" {
+		// Static struct fields are zero-initialized globals; apply their
+		// declared defaults after top-level globals so a default may read
+		// one. They still run before the program body.
+		for _, init := range gen.staticFieldInits {
+			gen.writeIndent()
+			gen.output.WriteString(init)
+			gen.output.WriteString(";\n")
+		}
+	}
 
 	// Implicit wait group for every function that spawns tasks. The group
 	// lives on this function's stack; tasks carry a pointer to it, and the
@@ -6905,6 +6923,8 @@ func whenCCondition(name string) (string, bool) {
 		return "__APPLE__", false
 	case "WEB", "EMSCRIPTEN", "WASM":
 		return "__EMSCRIPTEN__", false
+	case "ANDROID":
+		return "__ANDROID__", false
 	case "POSIX", "UNIX":
 		return "_WIN32", true
 	}
@@ -11283,7 +11303,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 									formatSpec = "%s" // Will use print_array_helper
 								} else if strings.HasPrefix(argType, "buffer[") {
 									formatSpec = "%s" // Will use print_buffer_helper
-								} else if strings.HasPrefix(argType, "dict[") {
+								} else if strings.HasPrefix(argType, "dict[") || strings.HasPrefix(argType, "dict<") {
 									formatSpec = "%s" // Will use print_dict_helper
 								} else if _, isStruct := gen.structs[argType]; isStruct {
 									formatSpec = "%s" // Will use print_struct_helper
@@ -11325,7 +11345,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 								formatSpec = "%s" // Will use print_array_helper
 							} else if strings.HasPrefix(argType, "buffer[") {
 								formatSpec = "%s" // Will use print_buffer_helper
-							} else if strings.HasPrefix(argType, "dict[") {
+							} else if strings.HasPrefix(argType, "dict[") || strings.HasPrefix(argType, "dict<") {
 								formatSpec = "%s" // Will use print_dict_helper
 							} else if _, isStruct := gen.structs[argType]; isStruct {
 								formatSpec = "%s" // Will use print_struct_helper
@@ -11395,7 +11415,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 							gen.generateNode(arg)
 							gen.output.WriteString(")")
 						}
-					} else if argType == "dict" || strings.HasPrefix(argType, "dict[") {
+					} else if argType == "dict" || strings.HasPrefix(argType, "dict[") || strings.HasPrefix(argType, "dict<") {
 						gen.dictMethods["print_dict"] = true
 						gen.output.WriteString("print_dict_helper(")
 						gen.generateNode(arg)
@@ -12681,7 +12701,7 @@ func (gen *CodeGenerator) printHelperName(arg *ahoy.ASTNode) string {
 		gen.arrayMethods["print_array"] = true
 		return "print_array_helper"
 	}
-	if argType == "dict" || strings.HasPrefix(argType, "dict[") {
+	if argType == "dict" || strings.HasPrefix(argType, "dict[") || strings.HasPrefix(argType, "dict<") {
 		gen.dictMethods["print_dict"] = true
 		return "print_dict_helper"
 	}
@@ -16615,6 +16635,39 @@ func (gen *CodeGenerator) generateChainedArrayAccess(node *ahoy.ASTNode) {
 	innerAccess := node.Children[0]
 	outerIndex := node.Children[1]
 
+	// Static array field index (Type.#xs[i]): read the element with the
+	// field's declared element type instead of falling through to the
+	// untyped intptr_t path.
+	if innerAccess.Type == ahoy.NODE_STATIC_MEMBER_ACCESS {
+		arrayType := gen.inferType(innerAccess)
+		if strings.HasPrefix(arrayType, "array[") && strings.HasSuffix(arrayType, "]") {
+			elemType := strings.TrimSuffix(strings.TrimPrefix(arrayType, "array["), "]")
+			cType := gen.mapType(elemType)
+			base := "((AhoyArray*)"
+			inner := gen.bufferedNode(innerAccess)
+			idx := gen.bufferedNode(outerIndex)
+			switch {
+			case cType == "double" || cType == "float":
+				gen.output.WriteString("(*(double*)(intptr_t)" + base + inner + ")->data[" + idx + "])")
+			case cType == "int":
+				gen.output.WriteString("((int)(intptr_t)" + base + inner + ")->data[" + idx + "])")
+			case cType == "bool":
+				gen.output.WriteString("((bool)(intptr_t)" + base + inner + ")->data[" + idx + "])")
+			case isStringLikeType(cType):
+				gen.output.WriteString("((char*)(intptr_t)" + base + inner + ")->data[" + idx + "])")
+			default:
+				_, isAhoyStruct := gen.structs[elemType]
+				isCStruct := gen.cTypeDefinitions[cType] && !strings.HasSuffix(cType, "*")
+				if isAhoyStruct || isCStruct {
+					gen.output.WriteString("(*(" + cType + "*)(intptr_t)" + base + inner + ")->data[" + idx + "])")
+				} else {
+					gen.output.WriteString("((" + cType + ")(intptr_t)" + base + inner + ")->data[" + idx + "])")
+				}
+			}
+			return
+		}
+	}
+
 	// Member-base index (a.models[i]): the inner access is a member
 	// expression, not another index. Type the elements off the member
 	// (mirrors the typed path in generateArrayAccess; no bounds check,
@@ -17978,6 +18031,26 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			}
 		}
 		return "char*"
+	case ahoy.NODE_STATIC_MEMBER_ACCESS:
+		// Static field access: StructType.#field. Without this case the
+		// caller falls through to the default int format, so `print`
+		// truncates strings and floats through %d.
+		if len(node.Children) > 0 {
+			object := node.Children[0]
+			if object.Type == ahoy.NODE_IDENTIFIER {
+				if structInfo, exists := gen.structs[object.Value]; exists {
+					for _, field := range structInfo.Fields {
+						if field.Name == node.Value && field.IsStatic {
+							if field.AhoyType != "" {
+								return field.AhoyType
+							}
+							return field.Type
+						}
+					}
+				}
+			}
+		}
+		return "unknown"
 	case ahoy.NODE_MEMBER_ACCESS:
 		// Member access (dot notation) - look up struct field type
 		if len(node.Children) > 0 {
@@ -20134,27 +20207,41 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		gen.funcDecls.WriteString("return __v; }\n\n")
 	}
 
-	// Generate static fields as global variables
+	// Generate static fields as global variables. The declaration stays
+	// zero-initialized; its default is applied at the top of main so any
+	// runtime expression works (arrays, dicts, object literals, constants,
+	// function references). A file-scope C initializer would reject all but
+	// constant expressions.
 	for _, field := range staticFields {
 		fieldType := gen.mapType(field.DataType)
-		defaultValue := "0"
+		defaultValue := ""
 		if field.DefaultValue != nil {
 			defaultValue = gen.generateDefaultValue(field.DefaultValue)
 		}
 		// Static field name format: StructName_fieldname
 		staticFieldName := fmt.Sprintf("%s_%s", cStructName, field.Value)
-		gen.structDecls.WriteString("static ")
+		// Header TUs all need the same object: declare it extern in the
+		// shared header and define it once in the main translation unit.
+		// A `static` definition in the header gave every TU its own copy,
+		// so writes in main were invisible to helpers in other TUs.
+		gen.structDecls.WriteString("extern ")
 		gen.structDecls.WriteString(fieldType)
 		gen.structDecls.WriteString(" ")
 		gen.structDecls.WriteString(staticFieldName)
-		gen.structDecls.WriteString(" = ")
-		gen.structDecls.WriteString(defaultValue)
 		gen.structDecls.WriteString(";\n")
+		gen.funcDecls.WriteString(fieldType)
+		gen.funcDecls.WriteString(" ")
+		gen.funcDecls.WriteString(staticFieldName)
+		gen.funcDecls.WriteString(";\n")
+		if defaultValue != "" {
+			gen.staticFieldInits = append(gen.staticFieldInits, staticFieldName+" = "+defaultValue)
+		}
 
 		// Also track in struct info for type checking (marked as static)
 		structInfo.Fields = append(structInfo.Fields, StructField{
 			Name:         field.Value,
 			Type:         fieldType,
+			AhoyType:     field.DataType,
 			DefaultValue: defaultValue,
 			IsStatic:     true,
 			IsConst:      field.IsConst,
@@ -20279,9 +20366,28 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 		for _, elem := range node.Children {
 			builder.WriteString("ahoy_array_push(")
 			builder.WriteString(dictName)
-			builder.WriteString(", (intptr_t)")
-			builder.WriteString(gen.generateDefaultValue(elem))
+			builder.WriteString(", ")
 			valueType := gen.inferType(elem)
+			if valueType == "float" || valueType == "double" {
+				// Ahoy arrays store floats as heap double*, matching the
+				// runtime and the normal array-literal path. A plain
+				// (intptr_t)1.5 truncated the value and later crashed
+				// print_array_helper when it dereferenced address 0x1.
+				floatVar := "__fp_" + strconv.Itoa(gen.dictCounter)
+				gen.dictCounter++
+				builder.WriteString("(intptr_t)({ double* ")
+				builder.WriteString(floatVar)
+				builder.WriteString(" = malloc(sizeof(double)); *")
+				builder.WriteString(floatVar)
+				builder.WriteString(" = ")
+				builder.WriteString(gen.generateDefaultValue(elem))
+				builder.WriteString("; ")
+				builder.WriteString(floatVar)
+				builder.WriteString("; })")
+			} else {
+				builder.WriteString("(intptr_t)")
+				builder.WriteString(gen.generateDefaultValue(elem))
+			}
 			builder.WriteString(", ")
 			builder.WriteString(gen.getAhoyTypeEnum(valueType))
 			builder.WriteString("); ")
@@ -20301,13 +20407,37 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 			if i+1 < len(node.Children) {
 				key := node.Children[i]
 				value := node.Children[i+1]
+				valueType := gen.inferType(value)
 				builder.WriteString("hashMapPutTyped(")
 				builder.WriteString(dictName)
 				builder.WriteString(", ")
 				builder.WriteString(gen.generateDefaultValue(key))
-				builder.WriteString(", (void*)(intptr_t)")
-				builder.WriteString(gen.generateDefaultValue(value))
-				valueType := gen.inferType(value)
+				builder.WriteString(", ")
+				valueExpr := gen.generateDefaultValue(value)
+				switch {
+				case valueType == "float" || valueType == "double":
+					// Runtime dicts keep floats as heap double*, same as
+					// arrays; storing the numeric value in a void* made
+					// readers dereference an address like 0x1.
+					floatVar := "__fp_" + strconv.Itoa(gen.dictCounter)
+					gen.dictCounter++
+					builder.WriteString("(void*)({ double* ")
+					builder.WriteString(floatVar)
+					builder.WriteString(" = malloc(sizeof(double)); *")
+					builder.WriteString(floatVar)
+					builder.WriteString(" = ")
+					builder.WriteString(valueExpr)
+					builder.WriteString("; ")
+					builder.WriteString(floatVar)
+					builder.WriteString("; })")
+				case isStringLikeType(valueType):
+					builder.WriteString("(void*)(intptr_t)strdup(")
+					builder.WriteString(valueExpr)
+					builder.WriteString(")")
+				default:
+					builder.WriteString("(void*)(intptr_t)")
+					builder.WriteString(valueExpr)
+				}
 				builder.WriteString(", ")
 				builder.WriteString(gen.getAhoyTypeEnum(valueType))
 				builder.WriteString("); ")
@@ -20385,6 +20515,11 @@ func (gen *CodeGenerator) generateNestedStruct(node *ahoy.ASTNode, parentName st
 
 	// First, include parent fields (skip those overridden by nested type)
 	for _, field := range parentFields {
+		// Static fields are shared globals owned by the top-level struct;
+		// they are never part of an instance layout, including a nested one.
+		if field.IsStatic {
+			continue
+		}
 		// Skip if the nested type overrides this field
 		if nestedFieldNames[field.Value] {
 			continue
@@ -20414,6 +20549,9 @@ func (gen *CodeGenerator) generateNestedStruct(node *ahoy.ASTNode, parentName st
 
 	// Then, add nested type's own fields
 	for _, field := range node.Children {
+		if field.IsStatic {
+			continue
+		}
 		fieldType := gen.mapType(field.DataType)
 		gen.structDecls.WriteString("    ")
 		gen.structDecls.WriteString(fieldType)
@@ -20651,22 +20789,70 @@ func (gen *CodeGenerator) generateMemberAccess(node *ahoy.ASTNode) {
 }
 
 // generateStaticMemberAccess handles StructType.#static_field access
+// staticAccessTypePath builds the Ahoy type path for the object side of a
+// static member access. Only identifiers and dotted nested-type names can
+// own static fields; an instance expression cannot.
+func staticAccessTypePath(object *ahoy.ASTNode) string {
+	if object == nil {
+		return ""
+	}
+	switch object.Type {
+	case ahoy.NODE_IDENTIFIER:
+		return object.Value
+	case ahoy.NODE_MEMBER_ACCESS:
+		if len(object.Children) == 0 {
+			return ""
+		}
+		parent := staticAccessTypePath(object.Children[0])
+		if parent == "" {
+			return ""
+		}
+		return parent + "." + object.Value
+	}
+	return ""
+}
+
 func (gen *CodeGenerator) generateStaticMemberAccess(node *ahoy.ASTNode) {
 	object := node.Children[0]
 	memberName := node.Value
 
-	// Get the struct type name
-	structTypeName := ""
-	if object.Type == ahoy.NODE_IDENTIFIER {
-		structTypeName = object.Value
-	}
-
-	if structTypeName == "" {
-		// Fallback - just use the identifier
-		gen.generateNodeInternal(object, false)
-		gen.output.WriteString("_")
-		gen.output.WriteString(memberName)
+	// Get the struct type name. Resolving it here is what keeps an
+	// instance-side `obj.#field` from emitting a bogus C symbol like
+	// `A_total` (there is no type named after the variable).
+	structTypeName := staticAccessTypePath(object)
+	if structTypeName == "" || gen.structs[structTypeName] == nil {
+		fmt.Fprintf(os.Stderr, "error: static field access needs a struct type name, e.g. Type.#%s (line %d)\n", memberName, node.Line)
+		gen.hasError = true
+		gen.output.WriteString("0")
 		return
+	}
+	if strings.Contains(structTypeName, ".") {
+		fmt.Fprintf(os.Stderr, "error: static fields on nested struct types are not supported yet ('%s.#%s', line %d)\n", structTypeName, memberName, node.Line)
+		gen.hasError = true
+		gen.output.WriteString("0")
+		return
+	}
+	if structInfo := gen.structs[structTypeName]; structInfo != nil {
+		found := false
+		for _, field := range structInfo.Fields {
+			if field.Name != memberName {
+				continue
+			}
+			if !field.IsStatic {
+				fmt.Fprintf(os.Stderr, "error: field '%s' on struct '%s' is not static; use an instance field (line %d)\n", memberName, structTypeName, node.Line)
+				gen.hasError = true
+				gen.output.WriteString("0")
+				return
+			}
+			found = true
+			break
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "error: static field '%s' does not exist on struct '%s' (line %d)\n", memberName, structTypeName, node.Line)
+			gen.hasError = true
+			gen.output.WriteString("0")
+			return
+		}
 	}
 
 	// Generate the static variable name: StructName_fieldname
@@ -21392,7 +21578,7 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"%d\", (int)(intptr_t)entry->value);\n")
 		gen.funcDecls.WriteString("                        break;\n")
 		gen.funcDecls.WriteString("                    case AHOY_TYPE_FLOAT:\n")
-		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"%g\", *((double*)&entry->value));\n")
+		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"%g\", *((double*)entry->value));\n")
 		gen.funcDecls.WriteString("                        break;\n")
 		gen.funcDecls.WriteString("                    case AHOY_TYPE_STRING:\n")
 		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"\\\"%s\\\"\", (char*)entry->value);\n")
@@ -21427,7 +21613,7 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 		gen.funcDecls.WriteString("                    n = snprintf(NULL, 0, \"%d\", (int)(intptr_t)entry->value);\n")
 		gen.funcDecls.WriteString("                    break;\n")
 		gen.funcDecls.WriteString("                case AHOY_TYPE_FLOAT:\n")
-		gen.funcDecls.WriteString("                    n = snprintf(NULL, 0, \"%g\", *((double*)&entry->value));\n")
+		gen.funcDecls.WriteString("                    n = snprintf(NULL, 0, \"%g\", *((double*)entry->value));\n")
 		gen.funcDecls.WriteString("                    break;\n")
 		gen.funcDecls.WriteString("                default:\n")
 		gen.funcDecls.WriteString("                    n = snprintf(NULL, 0, \"%p\", entry->value);\n")
@@ -21441,7 +21627,7 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 		gen.funcDecls.WriteString("                    snprintf(out, (size_t)n + 1, \"%d\", (int)(intptr_t)entry->value);\n")
 		gen.funcDecls.WriteString("                    break;\n")
 		gen.funcDecls.WriteString("                case AHOY_TYPE_FLOAT:\n")
-		gen.funcDecls.WriteString("                    snprintf(out, (size_t)n + 1, \"%g\", *((double*)&entry->value));\n")
+		gen.funcDecls.WriteString("                    snprintf(out, (size_t)n + 1, \"%g\", *((double*)entry->value));\n")
 		gen.funcDecls.WriteString("                    break;\n")
 		gen.funcDecls.WriteString("                default:\n")
 		gen.funcDecls.WriteString("                    snprintf(out, (size_t)n + 1, \"%p\", entry->value);\n")
@@ -22560,7 +22746,9 @@ func (gen *CodeGenerator) writeStructHelperFunctions() {
 				gen.funcDecls.WriteString("<>") // Show as empty dict
 			default:
 				// Check if it's a struct type that has a print helper
-				if _, isStruct := gen.structs[strings.ToLower(field.Type)]; isStruct {
+				if _, isStruct := gen.structs[field.Type]; isStruct {
+					gen.funcDecls.WriteString("%s")
+				} else if _, isStruct := gen.structs[strings.ToLower(field.Type)]; isStruct {
 					gen.funcDecls.WriteString("%s")
 				} else {
 					gen.funcDecls.WriteString("%p")
@@ -22587,6 +22775,12 @@ func (gen *CodeGenerator) writeStructHelperFunctions() {
 				staticFieldName := fmt.Sprintf("%s_%s", cStructName, field.Name)
 				if field.Type == "bool" {
 					values = append(values, fmt.Sprintf("%s ? \"true\" : \"false\"", staticFieldName))
+				} else if field.Type == "char*" || field.Type == "const char*" {
+					values = append(values, fmt.Sprintf("(%s ? %s : \"\")", staticFieldName, staticFieldName))
+				} else if _, isStruct := gen.structs[field.Type]; isStruct {
+					values = append(values, fmt.Sprintf("print_struct_helper_%s(%s)", strings.ToLower(field.Type), staticFieldName))
+				} else if _, isStruct := gen.structs[strings.ToLower(field.Type)]; isStruct {
+					values = append(values, fmt.Sprintf("print_struct_helper_%s(%s)", strings.ToLower(field.Type), staticFieldName))
 				} else {
 					values = append(values, staticFieldName)
 				}
@@ -22594,8 +22788,11 @@ func (gen *CodeGenerator) writeStructHelperFunctions() {
 				values = append(values, fmt.Sprintf("obj.%s ? \"true\" : \"false\"", field.Name))
 			} else if field.Type == "char*" || field.Type == "const char*" {
 				values = append(values, fmt.Sprintf("(obj.%s ? obj.%s : \"\")", field.Name, field.Name))
-			} else if _, isStruct := gen.structs[strings.ToLower(field.Type)]; isStruct {
+			} else if _, isStruct := gen.structs[field.Type]; isStruct {
 				// For struct fields, call their print helper
+				values = append(values, fmt.Sprintf("print_struct_helper_%s(obj.%s)", strings.ToLower(field.Type), field.Name))
+			} else if _, isStruct := gen.structs[strings.ToLower(field.Type)]; isStruct {
+				// Lowercase spelling for older/lowercase type names
 				values = append(values, fmt.Sprintf("print_struct_helper_%s(obj.%s)", strings.ToLower(field.Type), field.Name))
 			} else {
 				values = append(values, fmt.Sprintf("obj.%s", field.Name))
