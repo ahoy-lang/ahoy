@@ -165,6 +165,19 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseImportStatement()
 	case TOKEN_AT:
 		return p.parseFunctionDeclaration()
+	case TOKEN_LPAREN:
+		// A statement starting with '(' is normally a parenthesized
+		// expression or lambda. The one declaration form is the grouped
+		// local: (a, b): Type = value.
+		if p.looksLikeGroupedLocalDeclaration() {
+			return p.parseGroupedLocalDeclaration()
+		}
+		stmt := p.parseAssignmentOrExpression()
+		p.trackStatementArrayMutation(stmt)
+		if p.LintMode && p.hasProgramDecl && !p.inFunctionBody && stmt != nil {
+			p.validateNoGlobalFunctionCalls(stmt)
+		}
+		return stmt
 	case TOKEN_IDENTIFIER:
 		// `pass if` was the transitional spelling; it now points at
 		// `guard`. `pass` itself stays an ordinary identifier.
@@ -1416,6 +1429,13 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 				case TOKEN_NEXT:
 					p.advance()
 					stmt = p.newNode(ASTNode{Type: NODE_NEXT, Line: stmtLine})
+				case TOKEN_LPAREN:
+					// Grouped local declaration inside a switch arm.
+					if p.looksLikeGroupedLocalDeclaration() {
+						stmt = p.parseGroupedLocalDeclaration()
+					} else {
+						stmt = p.parseAssignmentOrExpression()
+					}
 				case TOKEN_IDENTIFIER:
 					// `pass if` was the transitional spelling; point at
 					// `guard`. Anything else starting with an identifier

@@ -88,6 +88,10 @@ type checker struct {
 	errChecked map[string]bool
 	// valFromFallible maps value names to their err sibling for must-check.
 	valFromFallible map[string]string
+	// suppressPartialCallWarning is set while checking the expanded children
+	// of a grouped local declaration. The group reports one targeted error
+	// (or none) instead of one warning per copied scalar initializer.
+	suppressPartialCallWarning bool
 
 	// suggestNames caches the static part of knownNames() for the whole check
 	// run. suggest() is called once per undefined name, and rebuilding the
@@ -244,6 +248,9 @@ func (c *checker) warningAt(node *ASTNode, format string, args ...any) {
 // they are not all captured. A single-name declaration or assignment captures
 // one; the tuple form captures one value per target.
 func (c *checker) warnPartialCallResult(node *ASTNode, value *ASTNode, captured int) {
+	if c.suppressPartialCallWarning {
+		return
+	}
 	if value == nil || value.Type != NODE_CALL {
 		return
 	}
@@ -262,6 +269,58 @@ func (c *checker) warnPartialCallResult(node *ASTNode, value *ASTNode, captured 
 		c.warningAt(node, "Function '%s' returns %d values but %d targets are given",
 			value.Value, returned, captured)
 	}
+}
+
+// checkGroupedLocalDeclaration checks a `(a, b): T = value` statement. The
+// expanded children are ordinary declarations, so checking each one keeps
+// scope, type, move and ownership behavior identical to writing them out.
+// A grouped declaration is not an unpacking form: a multi-return call in an
+// initializer is an error, not a partial capture.
+func (c *checker) checkGroupedLocalDeclaration(node *ASTNode) {
+	saved := c.suppressPartialCallWarning
+	c.suppressPartialCallWarning = true
+	for _, child := range node.Children {
+		c.checkStatement(child)
+	}
+	c.suppressPartialCallWarning = saved
+
+	// With a scalar initializer every child carries a copy of the same
+	// expression. One diagnostic is enough.
+	if node.IsGroupedScalar() {
+		if len(node.Children) > 0 {
+			c.checkGroupedLocalUnpacking(node, node.Children[0])
+		}
+		return
+	}
+	for _, child := range node.Children {
+		c.checkGroupedLocalUnpacking(node, child)
+	}
+}
+
+// checkGroupedLocalUnpacking rejects a multi-return call used as a grouped
+// declaration initializer, pointing at the existing tuple declaration form.
+func (c *checker) checkGroupedLocalUnpacking(group, child *ASTNode) {
+	value := childAt(child, 0)
+	if value == nil || value.Type != NODE_CALL {
+		return
+	}
+	sig := c.p.functions[value.Value]
+	if sig == nil || sig.IsInfer || len(sig.ReturnTypes) <= 1 {
+		return
+	}
+
+	names := make([]string, 0, len(group.Children))
+	for _, g := range group.Children {
+		if g.Value != "" && g.Value != "_" {
+			names = append(names, g.Value)
+		}
+	}
+	example := strings.Join(names, ", ")
+	if example == "" {
+		example = "a, b"
+	}
+	c.errorAt(value, "Function '%s' returns %d values; a grouped declaration initializes each name from one value. Use a tuple declaration to unpack instead: '%s : %s(...)'",
+		value.Value, len(sig.ReturnTypes), example, value.Value)
 }
 
 // firstPositioned returns the first node in a subtree that has a source line.
@@ -1150,6 +1209,9 @@ func (c *checker) checkStatement(node *ASTNode) {
 		return
 	}
 	switch node.Type {
+	case NODE_GROUPED_LOCAL_DECLARATION:
+		c.checkGroupedLocalDeclaration(node)
+
 	case NODE_VARIABLE_DECLARATION:
 		c.checkExpr(childAt(node, 0))
 		c.warnPartialCallResult(node, childAt(node, 0), 1)
@@ -3647,9 +3709,9 @@ func (c *checker) checkFnRef(node *ASTNode, refName, slotFnType, slotDesc string
 
 // checkObjectLiteral validates a typed struct literal in any position
 // (declarations with or without annotation, returns, elements, arguments):
-// every property must exist on the type, every fn-typed field must be
-// present (a missing one would be a null call), and every &name flowing
-// into an fn-typed field must fit it.
+// every property must exist on the type, every field without a declared
+// default must be present, and every &name flowing into an fn-typed field
+// must fit it.
 func (c *checker) checkObjectLiteral(node *ASTNode) {
 	if node == nil || node.Value == "" {
 		return
@@ -3659,8 +3721,21 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 	if !ok {
 		return
 	}
-	if structDef.IsSum && !node.IsSumConstructor {
-		c.errorAt(node, "sum '%s' must be built with a variant constructor (%s.VARIANT(...)), not a struct literal; a literal can pair a tag with the wrong payload", structDef.Name, structDef.Name)
+	if structDef.IsSum {
+		if !node.IsSumConstructor {
+			c.errorAt(node, "sum '%s' must be built with a variant constructor (%s.VARIANT(...)), not a struct literal; a literal can pair a tag with the wrong payload", structDef.Name, structDef.Name)
+		}
+		// Variant constructors only fill the selected variant's payload
+		// fields; the others are intentionally zero. Required-field checks
+		// do not apply to generated sum payloads.
+		return
+	}
+	if structDef.IsContract {
+		return
+	}
+	// struct:soa is a column container, not a per-instance record: P{} is
+	// the lazy zero container that allocates columns on first use.
+	if c.p.soaStructs[typeName] {
 		return
 	}
 	present := map[string]*ASTNode{}
@@ -3676,23 +3751,40 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 			present[prop.Value] = prop.Children[0]
 		}
 	}
+
+	missing := make([]string, 0)
 	for _, field := range structDef.Fields {
-		if !IsFunctionType(field.Type) {
+		// Constants and static fields are not per-instance construction
+		// data. C-imported structs never reach this function.
+		if field.IsStatic || field.IsConst {
 			continue
 		}
 		value, ok := present[field.Name]
 		if !ok {
-			// A field with a default (on_tick: fn||->int = &tick) is filled
-			// from that default, so omitting it is not a null call.
-			if field.DefaultValue != nil {
-				continue
+			// Imported C structs are plain C aggregates: their fields
+			// zero-initialize and are not Ahoy required fields.
+			if field.DefaultValue == nil && !structDef.IsC {
+				missing = append(missing, field.Name)
 			}
-			c.errorAt(node, "Struct '%s' literal is missing function field '%s' (%s); calling it would be a null call",
-				structDef.Name, field.Name, field.Type)
 			continue
 		}
-		if refName, ok := fnRefName(value); ok {
-			c.checkFnRef(value, refName, field.Type, "field '"+field.Name+"'")
+		if IsFunctionType(field.Type) {
+			if refName, ok := fnRefName(value); ok {
+				c.checkFnRef(value, refName, field.Type, "field '"+field.Name+"'")
+			}
+		}
+	}
+	if len(missing) > 0 {
+		quoted := make([]string, len(missing))
+		for i, name := range missing {
+			quoted[i] = "'" + name + "'"
+		}
+		if len(missing) == 1 {
+			c.errorAt(node, "Struct '%s' is missing required field %s; pass '%s: ...' or give the field a default in the struct declaration",
+				structDef.Name, quoted[0], missing[0])
+		} else {
+			c.errorAt(node, "Struct '%s' is missing required fields %s; pass them or give the fields defaults in the struct declaration",
+				structDef.Name, strings.Join(quoted, ", "))
 		}
 	}
 }

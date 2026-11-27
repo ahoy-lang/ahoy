@@ -941,7 +941,7 @@ func cHeaderStructDefs(info *CHeaderInfo) map[string]*StructDefinition {
 		for _, f := range str.Fields {
 			fields = append(fields, StructField{Name: f.Name, Type: f.Type})
 		}
-		def := &StructDefinition{Name: name, Fields: fields}
+		def := &StructDefinition{Name: name, Fields: fields, IsC: true}
 		defs[name] = def
 		defs[ToLowerFirst(name)] = def
 	}

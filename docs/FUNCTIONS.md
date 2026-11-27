@@ -23,14 +23,14 @@ bob, bobs_phone: func_name|"Bob", 1234567890|
 ## Shared-type parameter groups
 
 Several parameters that share one type can be written as a parenthesized
-group, with the type after the last name:
+group, with the type after the closing parenthesis:
 
 ```ahoy
-@ draw_quad |(p0, p1, p2, p3, p4, p5, p6, p7: float), tint: int| void:
+@ draw_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float, tint: int| void:
 	print(p0)
 $
 
-@ sum3 |(a, b, c: int)| int:
+@ sum3 |(a, b, c): int| int:
 	return a + b + c
 $
 ```
@@ -38,21 +38,58 @@ $
 - Each name becomes an ordinary parameter in source order, so callers pass
   them positionally: `sum3(1, 2, 3)`.
 - A group may be mixed with regular parameters:
-  `|(x, y: float), tint: int|`.
-- Parentheses are required. Without them `p0, p1, p2: int` keeps its old
-  meaning (two untyped/generic parameters followed by one `int`).
-- A group must have a type and cannot have a default value.
-- The type must be inside the parentheses. `(p0, p1): float` is rejected with
-  a diagnostic; grouped parameters have exactly one spelling.
+  `|(x, y): float, tint: int|`.
+- Parentheses are required. `p0, p1, p2: int` is not a group.
+- A group must have a type.
+- There is exactly one spelling: the type follows the closing `)`.
+  The old `(a, b: T)` form is rejected.
+- A group may provide one default for every name:
+
+```ahoy
+@ window |(width, height): int = 800| void:
+	print(width, height)
+$
+```
+
+  or one default per name:
+
+```ahoy
+@ window |(width = 800, height = 600): int| void:
+	print(width, height)
+$
+```
+
+  The two forms may be combined. The group scalar becomes the base default,
+  and per-name defaults override it:
+
+```ahoy
+@ window |(width, height, flags = 0): int = 800| void:
+	print(width, height, flags)
+$
+```
+
+  `width` and `height` default to 800; `flags` defaults to 0.
+  Parameters without any effective default are required. For functions, the
+  usual trailing-default rule still applies: once a parameter has a default,
+  every later parameter must have one too.
 - The same syntax works in contracts and receiver methods, which keeps long
   generated tables readable:
 
 ```ahoy
 contract Renderer:
-	lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7: float)| void
+	lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float| void
 $
 
-@ (self NullBackend) lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7: float)| void:
+@ (self NullBackend) lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float| void:
 	null_l2_quad(p0, p1, p2, p3, p4, p5, p6, p7)
 $
 ```
+
+The formatter groups adjacent same-type parameters automatically and
+canonicalises the outside-type spelling. Defaults are rendered as:
+
+- no defaults: `(a, b, c): int`
+- all equal: `(a, b, c): int = 0`
+- some missing: `(a = 1, b, c = 2): int`
+- a repeated value: `(a, b, c = 2): int = 3`
+- all distinct: `(a = 1, b = 42, c = 69): int`

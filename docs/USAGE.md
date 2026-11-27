@@ -73,8 +73,11 @@ ahoy -f myprogram.ahoy -r
 # Compile and run
 ./ahoy-bin -f input/simple.ahoy -r
 
-# Format a source file
+# Format a source file (two-space indent; 120-column ifs/switch arms, 100-column loops)
 ./ahoy-bin -f input/simple.ahoy -format
+
+# Tune the inline width limits while formatting
+./ahoy-bin -f input/simple.ahoy -format -format-width 100 -format-loop-width 80
 
 # Run tests
 cd source && go test -v

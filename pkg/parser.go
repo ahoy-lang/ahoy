@@ -15,6 +15,7 @@ const (
 	NODE_PROGRAM_DECLARATION
 	NODE_FUNCTION
 	NODE_VARIABLE_DECLARATION
+	NODE_GROUPED_LOCAL_DECLARATION
 	NODE_ASSIGNMENT
 	NODE_IF_STATEMENT
 	NODE_SWITCH_STATEMENT
@@ -108,12 +109,34 @@ type ASTNode struct {
 // ASTNodeExtra holds fields that only a small fraction of nodes use. Access
 // through the methods below so most nodes never allocate one.
 type ASTNodeExtra struct {
-	RecvType     string   // Method call receiver type recorded at parse time
-	EnumType     string   // Enum element type (int, string, color, ...)
-	Bindings     []string // Payload names bound by `on .VARIANT(a, b):`
-	ReturnStruct string   // Generated struct for a multi-return contract method
-	DefaultFunc  *ASTNode // Contract default implementation free function
-	Condition    *ASTNode // Parsed condition of `when COND then`
+	RecvType      string   // Method call receiver type recorded at parse time
+	EnumType      string   // Enum element type (int, string, color, ...)
+	Bindings      []string // Payload names bound by `on .VARIANT(a, b):`
+	ReturnStruct  string   // Generated struct for a multi-return contract method
+	DefaultFunc   *ASTNode // Contract default implementation free function
+	Condition     *ASTNode // Parsed condition of `when COND then`
+	GroupedScalar bool     // Grouped local declaration filled names from one scalar initializer
+}
+
+// IsGroupedScalar reports whether a grouped local declaration used one scalar
+// initializer for every name.
+func (n *ASTNode) IsGroupedScalar() bool {
+	return n != nil && n.extra != nil && n.extra.GroupedScalar
+}
+
+// SetGroupedScalar marks a grouped local declaration that used one scalar
+// initializer for every name.
+func (n *ASTNode) SetGroupedScalar(v bool) {
+	if n == nil {
+		return
+	}
+	if !v {
+		if n.extra != nil {
+			n.extra.GroupedScalar = false
+		}
+		return
+	}
+	n.ensureExtra().GroupedScalar = true
 }
 
 func (n *ASTNode) ensureExtra() *ASTNodeExtra {
@@ -254,6 +277,7 @@ type StructDefinition struct {
 	Line       int    // Line where struct is declared
 	IsContract bool   // generated contract table (fields are method signatures)
 	IsSum      bool   // generated sum payload struct (variant payload fields)
+	IsC        bool   // imported C struct: fields have C zero semantics, not Ahoy required fields
 }
 
 // EnumDefinition stores information about an enum

@@ -628,6 +628,14 @@ func (w *concWalker) walkStmt(node *ahoy.ASTNode) {
 		}
 		w.exitLexicalScope()
 
+	case ahoy.NODE_GROUPED_LOCAL_DECLARATION:
+		// Each child is an ordinary declaration. The group is one statement,
+		// so declarations go into the current scope and must not be wrapped
+		// in an extra lexical scope.
+		for _, child := range node.Children {
+			w.walkStmt(child)
+		}
+
 	case ahoy.NODE_VARIABLE_DECLARATION:
 		// `r: ahoy f(args)` — a task result declaration. The result is
 		// owned until the parent reads it (auto-join) or hands it to a

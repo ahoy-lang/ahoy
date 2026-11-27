@@ -2852,6 +2852,20 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 			for _, field := range node.Children {
 				if field.Type == ahoy.NODE_OBJECT_PROPERTY || field.Type == ahoy.NODE_IDENTIFIER {
 					info.Fields = append(info.Fields, StructField{Name: field.Value, Type: field.DataType, AhoyType: field.DataType})
+					// Struct fields whose type is an array need the complete
+					// AhoyArray definition in the header: the generated
+					// release/constructor code reads ->length even when no
+					// array literal appears elsewhere in the program.
+					if field.DataType == "array" || strings.HasPrefix(field.DataType, "array[") {
+						gen.arrayImpls = true
+					}
+					if field.DefaultValue != nil && field.DefaultValue.Type == ahoy.NODE_ARRAY_LITERAL {
+						gen.arrayImpls = true
+						// A non-empty literal default builds with the array
+						// push helper. The normal literal path registers it,
+						// but field defaults are scanned before that code runs.
+						gen.arrayMethods["push"] = true
+					}
 				}
 			}
 			gen.structs[structName] = info
@@ -3365,6 +3379,14 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 
 	case ahoy.NODE_FUNCTION:
 		gen.generateFunction(node)
+
+	case ahoy.NODE_GROUPED_LOCAL_DECLARATION:
+		// The parser already expanded the group into ordinary variable
+		// declarations. Emit them in source order; each one keeps the same
+		// ownership, cleanup and scope behavior as a separate declaration.
+		for _, child := range node.Children {
+			gen.generateNodeInternal(child, true)
+		}
 
 	case ahoy.NODE_ASSIGNMENT, ahoy.NODE_VARIABLE_DECLARATION:
 		// `r: ahoy f(args)` stores a task result. Requires a dedicated
@@ -12466,6 +12488,24 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 
 				gen.generateMaybeCharArg(arg, paramTypes, i, hasParamInfo)
 			}
+
+			// Positional calls may omit trailing parameters that have default
+			// values, just like named calls do. Without this, grouped params
+			// such as `(a, b): int = 0` parsed but the generated C call still
+			// omitted the slots and failed with "too few arguments".
+			if hasParamInfo && hasParamNames && len(node.Children) < len(paramNames) {
+				paramDefaults := gen.functionParamDefaults[node.Value]
+				for i := len(node.Children); i < len(paramNames); i++ {
+					if i > 0 {
+						gen.output.WriteString(", ")
+					}
+					if i < len(paramDefaults) && paramDefaults[i] != nil {
+						gen.generateMaybeCharArg(paramDefaults[i], paramTypes, i, true)
+					} else {
+						gen.output.WriteString("0 /* missing arg */")
+					}
+				}
+			}
 		}
 		gen.output.WriteString(")")
 		if len(owned) > 0 {
@@ -19511,20 +19551,22 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 			// Variables can shadow between scopes (global vs function)
 			existsInCurrentScope := false
 			if gen.functionVars != nil {
-				// In a function - only check function scope
 				_, existsInCurrentScope = gen.functionVars[target.Value]
-			} else {
-				// In global scope - check if it's been declared in C code already
-				// Don't check gen.variables as it may contain function-local variables
-				if gen.currentFunction == "" {
-					_, existsInCurrentScope = gen.declaredGlobalVars[target.Value]
-				}
+			}
+			if !existsInCurrentScope {
+				_, existsInCurrentScope = gen.declaredFunctionVars[target.Value]
+			}
+			// Script-level statements are emitted inside a synthetic main
+			// function, so a global target is still visible here even when
+			// currentFunction is non-empty.
+			if !existsInCurrentScope {
+				_, existsInCurrentScope = gen.declaredGlobalVars[target.Value]
 			}
 
 			// A name that was declared in a block which has since ended is
 			// not visible here, so it needs a fresh declaration - the same
 			// rule an ordinary declaration follows.
-			needsRedeclare := existsInCurrentScope && !gen.nameVisibleInOpenScope(target.Value)
+			needsRedeclare := existsInCurrentScope && !gen.declaredGlobalVars[target.Value] && !gen.nameVisibleInOpenScope(target.Value)
 
 			if !existsInCurrentScope || needsRedeclare {
 				// The name lives in the block it is declared in. Without
@@ -19686,12 +19728,14 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 			existsInCurrentScope := false
 			if gen.functionVars != nil {
 				_, existsInCurrentScope = gen.functionVars[target.Value]
-			} else {
-				if gen.currentFunction == "" {
-					_, existsInCurrentScope = gen.declaredGlobalVars[target.Value]
-				}
 			}
-			needsRedeclare := existsInCurrentScope && !gen.nameVisibleInOpenScope(target.Value)
+			if !existsInCurrentScope {
+				_, existsInCurrentScope = gen.declaredFunctionVars[target.Value]
+			}
+			if !existsInCurrentScope {
+				_, existsInCurrentScope = gen.declaredGlobalVars[target.Value]
+			}
+			needsRedeclare := existsInCurrentScope && !gen.declaredGlobalVars[target.Value] && !gen.nameVisibleInOpenScope(target.Value)
 
 			if !existsInCurrentScope || needsRedeclare {
 				gen.markDeclaredInCurrentScope(target.Value)
@@ -20163,10 +20207,20 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 			}
 			return "((AhoyFn){0, 0})"
 		}
+		// Signed literal default: play_scene_mtime: array[int] = [-1, 0]
+		if (node.Value == "-" || node.Value == "+") && len(node.Children) == 1 {
+			return node.Value + gen.generateDefaultValue(node.Children[0])
+		}
 	case ahoy.NODE_NUMBER:
 		return node.Value
+	case ahoy.NODE_IDENTIFIER:
+		// Constant/enum/global default. Use the normal identifier path so
+		// global constants keep their hot-reload getter (`get_TINT_WHITE()`).
+		return gen.nodeToString(node)
 	case ahoy.NODE_STRING:
 		return fmt.Sprintf("\"%s\"", node.Value)
+	case ahoy.NODE_CHAR:
+		return fmt.Sprintf("'%s'", node.Value)
 	case ahoy.NODE_NULL_LITERAL:
 		return "NULL"
 	case ahoy.NODE_BOOLEAN:

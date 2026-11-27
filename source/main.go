@@ -1448,6 +1448,9 @@ func main() {
 	seaFlag := flag.Bool("sea", false, "Compile the generated C with the ahoy-sea compiler (instead of tcc) for speed comparison")
 	tokenPassFlag := flag.Bool("token-pass", false, "With -sea: use the experimental token-stream backend (falls back to single-pass, then default)")
 	formatFlag := flag.Bool("format", false, "Format the source file")
+	formatWidthFlag := flag.Int("format-width", ahoy.DefaultFormatMaxWidth, "Format: max columns for an inlined if/else or function line")
+	formatLoopWidthFlag := flag.Int("format-loop-width", ahoy.DefaultFormatLoopMaxWidth, "Format: max columns for an inlined loop body")
+	formatSwitchWidthFlag := flag.Int("format-switch-width", ahoy.DefaultFormatSwitchMaxWidth, "Format: max columns for an inlined switch arm")
 	lintFlag := flag.Bool("lint", false, "Run linter to check for errors without compiling")
 	releaseFlag := flag.Bool("release", false, "Use optimizing compiler (gcc/clang) for release build")
 	debugFlag := flag.Bool("show_leaks", false, "Enable memory leak detection with AddressSanitizer (gcc: -fsanitize=address)")
@@ -1676,6 +1679,12 @@ func main() {
 
 		// Format if requested
 		if *formatFlag {
+			formatterOptions = ahoy.FormatOptions{
+				Indent:         ahoy.DefaultFormatIndent,
+				MaxWidth:       *formatWidthFlag,
+				LoopMaxWidth:   *formatLoopWidthFlag,
+				SwitchMaxWidth: *formatSwitchWidthFlag,
+			}
 			formatted := formatSource(string(content))
 			err = os.WriteFile(sourceFile, []byte(formatted), 0644)
 			if err != nil {
@@ -3079,6 +3088,9 @@ func showHelp() {
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")
 	fmt.Println("  -target <t>   Cross-compile to target: linux, windows, macos, web, or all")
 	fmt.Println("  -format       Format the source file")
+	fmt.Println("  -format-width <n>       Max columns for an inlined if/else or function line (default 120)")
+	fmt.Println("  -format-loop-width <n>  Max columns for an inlined loop body (default 100)")
+	fmt.Println("  -format-switch-width <n> Max columns for an inlined switch arm (default 120)")
 	fmt.Println("  -lint         Check for errors without compiling")
 	fmt.Println("  -no_semantics Skip semantic validation (types, undeclared names, duplicates)")
 	fmt.Println("  -strict=false Disable the strict lint tier (array-type contradictions, division by zero)")

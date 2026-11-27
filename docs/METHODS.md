@@ -82,5 +82,5 @@ call arguments into fn-typed parameters.
 
 A function taking fewer parameters than the slot passes is only warned
 about (extra arguments are ignored); taking more, or a return mismatch, is
-an error. Struct literals must also set every fn-typed field — a missing one
-would be a null call.
+an error. Struct literals must also set every field without a default; for an
+fn-typed field a missing one would be a null call.

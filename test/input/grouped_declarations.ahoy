@@ -1,0 +1,51 @@
+program grouped_declarations
+
+struct GtCx:
+  (bname, state): string = ""
+  (a, b): int = 0
+  (x = 1.5, y = 2.5): float
+$
+
+struct Mixed:
+  (p = 4, q = 0, r = 6): int
+  (s, t, u = 2): int = 3
+$
+
+@ join |(a, b): string, (x, y): int = 7, (m = 1.0, n = 2.0): float| string:
+  return a + b
+$
+
+@ mixed |(a = 1, b, c = 2): int = 3| int:
+  return a + b + c
+$
+
+@ main ||:
+  expected: []
+
+  g: GtCx = GtCx{}
+  g.bname = "hi"
+  g.state = "there"
+  print(g.bname, g.state)
+  expected.push("hi there")
+
+  print(g.a, g.b, g.x, g.y)
+  expected.push("0 0 1.5 2.5")
+
+  joined: string = join("a", "b")
+  print(joined)
+  expected.push("ab")
+
+  joined2: string = join("x", "y", 1, 2, 3.0, 4.0)
+  print(joined2)
+  expected.push("xy")
+
+  m: Mixed = Mixed{}
+  print(m.p, m.q, m.r, m.s, m.t, m.u)
+  expected.push("4 0 6 3 3 2")
+
+  mixed_total: int = mixed()
+  print(mixed_total)
+  expected.push("6")
+
+  print(expected)
+$

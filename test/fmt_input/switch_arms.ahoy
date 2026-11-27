@@ -6,7 +6,7 @@ program switch_arms
 			return "fire"
 		on 1: return "smoke"
 		on 5:
-			return "a very long string value here that keeps going and going past the limit width check ok"
+			return "a very long string value here that keeps going and going past the limit width check and needs to wrap onto its own indented line now"
 	$
 	return ""
 $

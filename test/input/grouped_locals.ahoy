@@ -1,0 +1,65 @@
+program grouped_locals
+
+@ main ||:
+  expected: []
+
+  (wx, wy, wz, ws = 1.0, wrotx, wrot, wrotz): float = 0.0
+  print(wx, wy, wz, ws, wrotx, wrot, wrotz)
+  expected.push("0 0 0 1 0 0 0")
+
+  (a = 1, b = 2, c = 3): int
+  print(a, b, c)
+  expected.push("1 2 3")
+
+  (p, q, r = 2): int = 3
+  print(p, q, r)
+  expected.push("3 3 2")
+
+  (u, v): array[int] = []
+  u.push(1)
+  print(u.length, v.length)
+  expected.push("1 0")
+
+  (s, t): string = "hi"
+  print(s, t)
+  expected.push("hi hi")
+
+  (m, n): dict<string,int> = <"k": 4>
+  m["x"]: 5
+  print(m["k"], m["x"], n["k"])
+  expected.push("4 5 4")
+
+  (bp, bq): bool = false
+  bp = true
+  print(bp, bq)
+  expected.push("1 0")
+
+  wx = 2.0
+  print(wx)
+  expected.push("2")
+
+  if true then
+    (inner_a, inner_b): int = 7
+    print(inner_a, inner_b)
+    expected.push("7 7")
+  $
+
+  loop i:0 to 2 do
+    (lx, ly): int = i
+    print(lx, ly)
+    expected.push(f"{i} {i}")
+  $
+
+  switch 2:
+    on 1:
+      (ca, cb): int = 1
+      print(ca, cb)
+      expected.push("1 1")
+    _:
+      (ca, cb): int = 2
+      print(ca, cb)
+      expected.push("2 2")
+  $
+
+  print(expected)
+$

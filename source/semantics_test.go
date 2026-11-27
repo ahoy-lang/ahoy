@@ -805,7 +805,7 @@ func TestFnRefMissingField(t *testing.T) {
 	print(r.name)
 $
 `
-	wantError(t, diagnosticsFor(src), "missing function field 'draw'")
+	wantError(t, diagnosticsFor(src), "missing required field 'draw'")
 }
 
 func TestLiteralUnknownFieldInferred(t *testing.T) {

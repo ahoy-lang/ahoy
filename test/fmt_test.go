@@ -30,6 +30,13 @@ const (
 // compiler, and returns the formatted text.
 func formatFile(t *testing.T, src string) string {
 	t.Helper()
+	return formatFileWithArgs(t, src)
+}
+
+// formatFileWithArgs is formatFile plus extra compiler flags, used to test the
+// configurable formatter widths.
+func formatFileWithArgs(t *testing.T, src string, extraArgs ...string) string {
+	t.Helper()
 
 	if _, err := os.Stat(compilerPath); err != nil {
 		t.Skipf("compiler not built at %s: %v", compilerPath, err)
@@ -45,7 +52,8 @@ func formatFile(t *testing.T, src string) string {
 		t.Fatalf("writing %s: %v", target, err)
 	}
 
-	cmd := exec.Command(compilerPath, "-format", "-f", target)
+	args := append([]string{"-format", "-f", target}, extraArgs...)
+	cmd := exec.Command(compilerPath, args...)
 	var out strings.Builder
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -58,6 +66,36 @@ func formatFile(t *testing.T, src string) string {
 		t.Fatalf("reading formatted output: %v", err)
 	}
 	return string(formatted)
+}
+
+// TestFormatterWidthFlags checks that the three exposed width limits really
+// control the one-line rules. The golden file uses the defaults (120/100/120).
+func TestFormatterWidthFlags(t *testing.T) {
+	input := filepath.Join(fmtInputDir, "joint_type_name.ahoy")
+
+	tight := formatFileWithArgs(t, input,
+		"-format-width=10", "-format-loop-width=10", "-format-switch-width=10")
+	for _, inlined := range []string{
+		"then return Texture2D{",
+		"loop i:0 to 2 do print(i) $",
+		`on BoneJoint.bone_hinge: return "hinge";`,
+	} {
+		if strings.Contains(tight, inlined) {
+			t.Errorf("tight width flags should expand %q:\n%s", inlined, tight)
+		}
+	}
+
+	wide := formatFileWithArgs(t, input,
+		"-format-width=300", "-format-loop-width=300", "-format-switch-width=300")
+	for _, inlined := range []string{
+		"then return Texture2D{",
+		"loop i:0 to 2 do print(i) $",
+		`on BoneJoint.bone_hinge: return "hinge";`,
+	} {
+		if !strings.Contains(wide, inlined) {
+			t.Errorf("wide width flags should inline %q:\n%s", inlined, wide)
+		}
+	}
 }
 
 // TestFormatter checks each input file against its golden output.

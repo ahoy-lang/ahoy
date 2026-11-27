@@ -69,7 +69,7 @@ A language designed for games.
 
 - **Clean Syntax**: Python-inspired with whitespace indentation
 - **Type System**: Optional type annotations with inference
-- **Default Arguments**: Flexible function parameters, plus shared-type groups like `|(p0, p1, p2: float), tint: int|`
+- **Default Arguments**: Flexible function parameters, plus shared-type groups like `|(p0, p1, p2): float, tint: int|`
 - **Assert & Defer**: Runtime validation and guaranteed cleanup
 - **Call Syntax**: Function and method calls use `(args)` — `print(name)`, `r.clear(0, 0, 0)`
 - **Definitions Keep Pipes**: Function headers still use `|params|` — `@ render_frame :: |r:Renderer|:`
@@ -105,7 +105,9 @@ cd ahoy
 ./build.sh
 ```
 
-This creates the `ahoy-bin` executable.
+This creates the `ahoy-bin` executable (and copies it to `test/ahoy-bin`).
+The build uses Go's default `GOAMD64=v1` baseline so the compiler runs on any
+x86-64 CPU.
 
 ### Usage
 
@@ -140,6 +142,39 @@ config:dict<string,string>= {"host": "localhost"}
 MAX_SIZE::int= 100
 API_KEY::string= "secret"
 TIMEOUT:: 30  ? Inferred as int
+```
+
+Local variables of the same type can share one declaration:
+
+```ahoy
+? scalar base: every name starts at 0.0
+(wx, wy, wz): float = 0.0
+
+? per-name values
+(a = 1, b = 2, c = 3): int
+
+? base plus overrides: p and q are 3, r is 2
+(p, q, r = 2): int = 3
+```
+
+Every name must end up initialized: use a scalar base, a value per name, or
+both. Locals do not get implicit zero values. Struct fields follow the same
+idea: a field without a declared default is required at construction, while a
+field with a default is optional. The scalar is expanded for each name exactly
+as if the declarations were written separately.
+
+Grouped declarations never unpack multiple return values. Use tuple
+declaration for that:
+
+```ahoy
+one, two: two_values()        ? unpack two returns
+```
+
+Reassignment is unchanged:
+
+```ahoy
+rx, rz, rl = 1.0, 0.0, 1.0
+fx, fy, fz = fx / fl, fy / fl, fz / fl
 ```
 
 ### Assignment Operators
@@ -351,20 +386,57 @@ $
 
 ### Shared-type parameter groups
 
-Parenthesize parameters that share one type, with the type after the last name:
+Parenthesize parameters that share one type, with the type after the closing
+parenthesis:
 
 ```ahoy
-@ draw |(p0, p1, p2, p3: float), tint: int| void:
+@ draw |(p0, p1, p2, p3): float, tint: int| void:
     ? four float args, then an int
 $
 
-@ sum3 |(a, b, c: int)| int:
+@ sum3 |(a, b, c): int| int:
     return a + b + c
 $
 ```
 
 Each name is an ordinary positional parameter. Groups also work in contracts
-and receiver methods, which keeps long generated signatures readable.
+and receiver methods, which keeps long generated signatures readable. A group
+may carry one scalar base default, per-name defaults, or a combination:
+
+```ahoy
+@ window |(w, h): int = 0| void:
+    ? both default to 0
+$
+
+@ rect |(x = 10, y = 20): int| void:
+    ? x defaults to 10, y defaults to 20
+$
+
+@ panel |(w, h, flags = 0): int = 800| void:
+    ? w and h default to 800; flags defaults to 0
+$
+```
+
+In a struct group, a name without a default is required at construction:
+
+```ahoy
+struct S:
+    (x = 1, y, z = 2): int
+$
+
+S{x: 4, y: 5}   ? valid; z defaults to 2
+S{x: 4}         ? error: missing required field y
+```
+
+The formatter groups adjacent same-type parameters and struct fields
+automatically. Shared-type fields use the same spelling:
+
+```ahoy
+struct GtCx:
+    (bname, state): string
+    (has_dt, has_ev, has_sig): int
+$
+```
 
 @ log2 :: |message:string|:              ? Implicit void
     ahoy (message)
@@ -882,9 +954,38 @@ struct Point:
   CONST_VALUE:int = 42 ? Constant field
 $
 
+? Shared-type field groups
+struct GtCx:
+  (bname, state): string
+  (has_dt, has_ev, has_sig): int
+$
+
+? Group defaults: scalar broadcast, per-name, or a base with overrides
+struct Follow:
+  (follow_ox, follow_oy, follow_oz): float = 0.0
+  (x = 10, y = 20): int
+  (a, b, c = 2): int = 3
+$
+
+? Every field needs a type. `bname, state: string` is not a group; the
+? compiler reports the missing type and points at `(bname, state): string`.
+
 ? Typed object instantiation
 origin: Point{x: 0.0, y: 0.0}
 point: Point{x: 10.5, y: 20.3}
+
+? Fields without defaults are required; fields with defaults are optional
+required_fields: Point{x: 0.0, y: 0.0}
+shifted: Point{x: 1.0, y: 0.0}
+
+? A field without a default is required at construction; a default makes it optional
+struct Style:
+  name: string
+  (bc_r, bc_g, bc_b, bc_a): float = 1.0
+$
+
+valid: Style = Style{name: "button"}   ? border colour defaults to 1,1,1,1
+? invalid: Style = Style{}            ? error: missing required field name
 
 ? Access nested properties
 point.x: 15.0
@@ -1339,6 +1440,9 @@ Options:
   -cache           Enable incremental builds (reuses parse, validation, codegen, and the linked executable when nothing changed)
   -no_semantics    Skip semantic validation (type errors, undeclared names, duplicate definitions)
   -format          Format the source file
+  -format-width N  Max columns for an inlined if/else or function line (default 120)
+  -format-loop-width N  Max columns for an inlined loop body (default 100)
+  -format-switch-width N  Max columns for an inlined switch arm (default 120)
   -release         Use optimizing compiler (gcc/clang) for release build
   -profile         Profile the program with gprof (implies -r; gcc/clang -pg)
   -profile-top N   Functions shown in the -profile report (default 25; 0 = full)

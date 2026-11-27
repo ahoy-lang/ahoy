@@ -507,8 +507,8 @@ func (p *Parser) parseContractDefaultFunction(contract, method string, params *A
 }
 
 // parseContractParams parses `|name: type, ...|` without defaults. A
-// parenthesized shared-type group `(a, b, c: T)` expands to one ordinary
-// parameter per name; the type always sits inside the parentheses.
+// parenthesized shared-type group `(a, b, c): T` (or legacy `(a, b, c: T)`)
+// expands to one ordinary parameter per name.
 func (p *Parser) parseContractParams(contract, method string) *ASTNode {
 	params := p.newNode(ASTNode{Type: NODE_BLOCK})
 	if p.current().Type != TOKEN_PIPE {
@@ -529,12 +529,12 @@ func (p *Parser) parseContractParams(contract, method string) *ASTNode {
 			break
 		}
 		if p.current().Type == TOKEN_LPAREN {
-			names, groupType, ok := p.parseGroupedParams()
-			for _, groupName := range names {
+			group, ok := p.parseGroupedParams(false)
+			for _, groupName := range group.names {
 				params.Children = append(params.Children, p.newNode(ASTNode{
 					Type:     NODE_IDENTIFIER,
 					Value:    groupName.Value,
-					DataType: groupType,
+					DataType: group.typ,
 					Line:     groupName.Line,
 				}))
 			}

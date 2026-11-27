@@ -496,28 +496,28 @@ func TestGroupedParameters(t *testing.T) {
 	out := runFeatureProgram(t, "grouped_params", `program grouped_params
 
 contract Agree:
-    total |(a, b, c: int)| int
-    paint |(x, y: float), tint: int| void
+    total |(a, b, c): int| int
+    paint |(x, y): float, tint: int| void
 $
 
 struct Adder:
     bias: int
 $
 
-@ (self Adder) total |(a, b, c: int)| int:
+@ (self Adder) total |(a, b, c): int| int:
     return self.bias + a + b + c
 $
 
-@ (self Adder) paint |(x, y: float), tint: int| void:
+@ (self Adder) paint |(x, y): float, tint: int| void:
     print(x + y)
     print(tint)
 $
 
-@ add3 |(a, b, c: int)| int:
+@ add3 |(a, b, c): int| int:
     return a + b + c
 $
 
-@ blend |(x, y: float), n: int| float:
+@ blend |(x, y): float, n: int| float:
     return (x + y) * float(n)
 $
 
@@ -540,10 +540,10 @@ $
 	}
 }
 
-func TestGroupedParametersRejectTrailingType(t *testing.T) {
-	out, err := lintFeatureProgram(t, "grouped_params_trailing_type", `program grouped_params_trailing_type
+func TestGroupedParametersRejectInsideType(t *testing.T) {
+	out, err := lintFeatureProgram(t, "grouped_params_inside_type", `program grouped_params_inside_type
 
-@ draw |(p0, p1): float, tint: int| void:
+@ draw |(p0, p1: float), tint: int| void:
     print(p0)
 $
 
@@ -552,10 +552,10 @@ $
 $
 `)
 	if err == nil {
-		t.Fatalf("expected lint failure for trailing group type; output:\n%s", out)
+		t.Fatalf("expected lint failure for inside-type group; output:\n%s", out)
 	}
-	if !strings.Contains(out, "must be inside the parentheses") {
-		t.Fatalf("expected trailing-type diagnostic, got:\n%s", out)
+	if !strings.Contains(out, "must follow the closing ')'") {
+		t.Fatalf("expected inside-type diagnostic, got:\n%s", out)
 	}
 }
 

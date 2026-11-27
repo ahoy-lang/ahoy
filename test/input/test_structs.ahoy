@@ -18,17 +18,17 @@ struct player_info:
 $
 
 struct Card:
-	id:int
-	row:int
-	col:int
-	rotation: int
-	owner:int
-	image_idx:int
-	health:int
-	attack:int
+	id:int = 0
+	row:int = 0
+	col:int = 0
+	rotation: int = 0
+	owner:int = 0
+	image_idx:int = 0
+	health:int = 0
+	attack:int = 0
 	type Assassin:
 		id:int = 1
-		image_idx:int
+		image_idx:int = 0
 		health:int = 2
 		attack:int = 2
 		image_path:string = "my_image.png"

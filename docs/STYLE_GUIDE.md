@@ -101,20 +101,81 @@ loop i:0 to names.length do
 $
 ```
 
-## Inline conditionals
-Short `if COND then STMT $` (under ~100 chars) should stay on one line.
+## Inline blocks
+Short single-line bodies are written on the same line as their opener when the
+whole line fits. The canonical widths are:
+
+- `if`/`else`, `switch` arm bodies, and other short blocks: **120 columns**
+- loop bodies: **100 columns** (kept narrower so loops stand out)
+
 The formatter does this automatically:
 
 ```ahoy
 if x is 10 then print|"yes"| $
+loop i:0 to 3 do print(i) $
 ```
 
-Multi-statement or long bodies get the multi-line form.
+A `switch` with short arms becomes a compact dispatch table:
+
+```ahoy
+@ kind_name |k:int| string:
+  switch k:
+    on Kind.hinge: return "hinge"
+    on Kind.slider: return "slider"
+    _: return "fixed"
+  $
+$
+```
+
+Multi-statement or long bodies get the multi-line form. The limits are
+configurable when formatting from the CLI:
+
+```bash
+ahoy -f game.ahoy -format -format-width 120 -format-loop-width 100 -format-switch-width 120
+```
 
 ## Functions
 - Name functions in `snake_case`; types in `PascalCase`.
 - Keep the happy path un-indented with `guard` preconditions at the top.
 - Prefer returning a value over mutating an out-parameter.
+- Group adjacent parameters that share a type:
+  ```ahoy
+  @ node_textbox |(name, text): string, (w, h): float| Node:
+  ```
+  The formatter does this automatically, including struct fields:
+  ```ahoy
+  struct GtCx:
+      (bname, state): string
+      (has_dt, has_ev, has_sig): int
+  $
+  ```
+  A group default may be scalar (broadcast), per-name, or a scalar base with
+  per-name overrides:
+  ```ahoy
+  (follow_ox, follow_oy, follow_oz): float = 0.0
+  (x = 10, y = 20): int
+  (a, b, c = 2): int = 3
+  ```
+
+  The formatter chooses the most compact canonical form: equal defaults use
+  one scalar; when every name has a default and one value repeats, that value
+  becomes the base with per-name overrides; otherwise differing defaults are
+  written per-name. Names with no default stay bare and are required at
+  construction; fields/parameters with defaults are optional, and locals must
+  always be initialized.
+
+### Grouped local declarations
+- Use a grouped declaration when several locals share a type and a flat,
+  repeated or overridden initial value:
+  ```ahoy
+  (wx, wy, wz, ws = 1.0): float = 0.0
+  ```
+- Do not group computed values or matrix-like rows; keep those one per line so
+  the expression and its name stay together.
+- Every name must be initialized. The group scalar is the explicit shared
+  default; there is no implicit zero for locals.
+- Reassignment stays `a, b = x, y` or `a /= n`; grouped declarations are for
+  declarations only.
 
 ## Warnings vs errors
 - **Errors** (compile fails): syntax, type mismatches, undeclared names,
