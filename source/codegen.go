@@ -413,7 +413,7 @@ var fstringLegacy bool
 // inlineArraySlot emits an inline unsigned bounds check for simple array
 // accesses, falling back to the full diagnostic helper only on failure.
 // off with -inline-array-slot=false.
-var inlineArraySlot = false
+var inlineArraySlot = true
 
 // structAlias enables emitting large struct locals that are initialized from
 // an array element and only read through members as C pointers, avoiding a
@@ -4660,7 +4660,7 @@ func (gen *CodeGenerator) emitCheckedArraySlot(objExpr string, needsArrayCast bo
 		gen.output.WriteString(arrExpr)
 		gen.output.WriteString(")->data[")
 		gen.generateNode(indexNode)
-		gen.output.WriteString("]) : ")
+		gen.output.WriteString("] : ")
 		emitHelper()
 		gen.output.WriteString(")")
 		return
