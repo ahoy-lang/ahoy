@@ -24826,6 +24826,12 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 		}
 	}
 
+	// C23 permits an empty brace list; older ISO C does not. An empty literal
+	// means "zero-initialize the aggregate", which {0} expresses in every C
+	// dialect the backends accept.
+	if first {
+		gen.output.WriteString("0")
+	}
 	gen.output.WriteString("}")
 }
 

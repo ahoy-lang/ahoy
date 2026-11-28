@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-var emptyBraceRE = regexp.MustCompile(`\{\s*\}`)
+var emptyInitializerRE = regexp.MustCompile(`(?:[A-Za-z_][A-Za-z0-9_]*\s*\)\s*|\=\s*)\{\s*\}`)
 
 // generatedGNUConstructCounts counts the non-ISO constructs the codegen
 // emitter is gradually removing from its own output. The budgets below are
@@ -27,7 +27,7 @@ func generatedGNUConstructCounts(tb testing.TB) (statementExprs, typeofs, emptyB
 		out.WriteByte('\n')
 	}
 	c := out.String()
-	return strings.Count(c, "({"), strings.Count(c, "__typeof__"), len(emptyBraceRE.FindAllStringIndex(c, -1))
+	return strings.Count(c, "({"), strings.Count(c, "__typeof__"), len(emptyInitializerRE.FindAllStringIndex(c, -1))
 }
 
 func TestGeneratedEditorGNUConstructBudgets(t *testing.T) {
@@ -39,7 +39,7 @@ func TestGeneratedEditorGNUConstructBudgets(t *testing.T) {
 	if typeofs > 0 {
 		t.Fatalf("__typeof__ budget exceeded: %d", typeofs)
 	}
-	if emptyBraces > 12 {
+	if emptyBraces > 0 {
 		t.Fatalf("empty-brace budget exceeded: %d", emptyBraces)
 	}
 }
