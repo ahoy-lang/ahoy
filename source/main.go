@@ -1695,6 +1695,7 @@ func main() {
 	outputDirFlag := flag.String("output-dir", "", "Directory for generated C/header files (default: output)")
 	arenaRoutingFlag := flag.String("arena-routing", "off", "Arena routing level: off|temps|locals|all")
 	arenaMarksFlag := flag.Bool("arena-marks", true, "Emit watermark marks/rewinds")
+	frameBumpFlag := flag.Bool("frame-bump", true, "Frame-bump arena: reset once per frame instead of per-function watermarks")
 	fstringLegacyFlag := flag.Bool("fstring-legacy", false, "Use legacy static f-string buffers")
 	noSemanticsFlag := flag.Bool("no_semantics", false, "Skip semantic validation (type errors, undeclared names, duplicate definitions)")
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
@@ -1785,6 +1786,7 @@ func main() {
 	singleTU = *singleTUFlag
 	arenaRoutingLevel = *arenaRoutingFlag
 	arenaMarksEnabled = *arenaMarksFlag
+	frameBumpArena = *frameBumpFlag
 	fstringLegacy = *fstringLegacyFlag
 
 	// Check for conflicting flags
@@ -2408,6 +2410,7 @@ func main() {
 					"edition":             *editionFlag,
 					"arena_routing":       arenaRoutingLevel,
 					"arena_marks":         fmt.Sprintf("%t", arenaMarksEnabled),
+					"frame_bump":          fmt.Sprintf("%t", frameBumpArena),
 					"fstring_legacy":      fmt.Sprintf("%t", fstringLegacy),
 					"bounds_checks":       fmt.Sprintf("%t", !noBoundsChecks),
 					"crash_line_tracking": fmt.Sprintf("%t", CrashLineTracking),

@@ -408,6 +408,16 @@ var arenaRoutingLevel string
 var arenaMarksEnabled = true
 var fstringLegacy bool
 
+// frameBumpArena replaces per-function/per-scope arena watermarks with a
+// single bump-arena reset at the frame boundary (ahoy_frame_next). Games
+// allocate only a few hundred bytes per frame, so the watermark machinery
+// is almost pure overhead; the frame arena is already frame-scoped.
+var frameBumpArena = false
+
+// marksEnabled reports whether per-function/per-scope watermark marks should
+// be emitted. Job, scene and std-arena marks are unaffected.
+func (gen *CodeGenerator) marksEnabled() bool { return gen.arenaMarksEnabled && !frameBumpArena }
+
 func arenaRoutingOn() bool { return arenaRoutingLevel != "off" }
 
 func newCodeBuilder(capacity int) *strings.Builder {
@@ -1442,7 +1452,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("    __ahoy_frame_arena = ahoy_arena_new(1 << 16);\n")
 		result.WriteString("    __ahoy_scene_arena = ahoy_arena_new(1 << 20);\n")
 		result.WriteString("    __ahoy_scene_arena_next = ahoy_arena_new(1 << 20);\n")
-		if gen.arenaMarksEnabled {
+		if gen.marksEnabled() {
 			result.WriteString("    AhoyArenaMark __ahoy_marks[256];\n")
 			result.WriteString("    __ahoy_marks[0] = ahoy_arena_mark(__ahoy_frame_arena);\n")
 		}
@@ -1468,7 +1478,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.topLevelSpawn {
 			result.WriteString("    ahoy_go_leave();\n")
 		}
-		if gen.arenaMarksEnabled {
+		if gen.marksEnabled() {
 			result.WriteString("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[0]);\n")
 		}
 		if ArenaDebug {
@@ -1876,13 +1886,18 @@ void* ahoy_arena_realloc(AhoyArena* a, void* ptr, size_t oldSize, size_t newSize
 void ahoy_arena_reset(AhoyArena* a) {
     if (a == NULL || a->current == NULL) return;
     AhoyArenaBlock* b = a->current;
+    AhoyArenaBlock* base = b;
     while (b != NULL) {
 #ifdef AHOY_ARENA_POISON
         memset(b->data, 0xAB, b->used);
 #endif
         b->used = 0;
+        base = b;
         b = b->next;
     }
+    /* Restart at the first block so later frames reuse the same chain
+       instead of leaving the base block idle once an extra block is taken. */
+    a->current = base;
     a->live = 0;
     a->gen++;
 }
@@ -4458,7 +4473,7 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	}
 
 	// Watermark mark stack (phase 2). Emitted before body, after arena creation.
-	if gen.arenaMarksEnabled {
+	if gen.marksEnabled() {
 		gen.writeIndent()
 		gen.output.WriteString("AhoyArenaMark __ahoy_marks[256];\n")
 		gen.writeIndent()
@@ -4534,7 +4549,7 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	// (Per-function arena teardown removed with the prologue above.)
 
 	// Watermark rewind: restore frame arena to function-entry mark.
-	if gen.arenaMarksEnabled {
+	if gen.marksEnabled() {
 		gen.writeIndent()
 		gen.output.WriteString("ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[0]);\n")
 	}
@@ -8625,7 +8640,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 	// Watermark rewind before returning (phase 2). With routing off this
 	// is a no-op on live data; with routing on, temp eval must already
 	// have happened (needTemp forced when Arena names are mentioned).
-	if gen.arenaMarksEnabled {
+	if gen.marksEnabled() {
 		gen.writeIndent()
 		gen.output.WriteString("ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[0]);\n")
 	}
@@ -9880,7 +9895,7 @@ func (gen *CodeGenerator) enterScope() {
 		gen.scopeMarkSkipped = make(map[int]bool)
 	}
 	gen.scopeMarkSkipped[gen.scopeDepth] = skipMark
-	if gen.arenaMarksEnabled && !skipMark {
+	if gen.marksEnabled() && !skipMark {
 		// The emitted mark stack is fixed at 64 entries (function top).
 		// Bell peaks at depth 10; abort codegen rather than emitting an
 		// out-of-bounds slot for pathological nesting.
@@ -10073,7 +10088,7 @@ func (gen *CodeGenerator) generateEarlyExitCleanupTo(targetDepth int) string {
 
 	// Watermark rewind to the target scope (phase 2). A skipped target has
 	// no watermark and allocated nothing, so there is nothing to restore.
-	if gen.arenaMarksEnabled && !gen.scopeMarkSkipped[targetDepth] {
+	if gen.marksEnabled() && !gen.scopeMarkSkipped[targetDepth] {
 		cleanup.WriteString("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[")
 		cleanup.WriteString(strconv.Itoa(targetDepth))
 		cleanup.WriteString("]);\n")
@@ -10435,7 +10450,7 @@ func (gen *CodeGenerator) exitScope() string {
 	// Watermark rewind for this scope (phase 2). Emitted into the block's
 	// cleanup so it runs on both fall-through and (via early-exit helpers)
 	// break/continue/return paths.
-	if gen.arenaMarksEnabled && !gen.scopeMarkSkipped[gen.scopeDepth] {
+	if gen.marksEnabled() && !gen.scopeMarkSkipped[gen.scopeDepth] {
 		// A skipped scope allocated nothing, so it has no watermark to
 		// restore; emitting an outer rewind here would run per iteration.
 		cleanup.WriteString("    ahoy_arena_rewind(__ahoy_frame_arena, __ahoy_marks[")
@@ -11078,6 +11093,13 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 
 func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 	gen.crashLocDirty = true
+	// Frame boundary: ahoy_frame_next() is called once per frame from
+	// engine_update_frame. In frame-bump mode this is the single point
+	// that reclaims all per-frame temporary allocations.
+	if frameBumpArena && node.Value == "ahoy_frame_next" {
+		gen.output.WriteString("ahoy_arena_reset(__ahoy_frame_arena);\n")
+		gen.writeIndent()
+	}
 	// Compile-time reflection folds to a literal; it has no runtime cost.
 	if lit, ok := gen.reflectLiteral(node); ok {
 		gen.output.WriteString(lit)
