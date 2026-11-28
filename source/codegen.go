@@ -13196,9 +13196,15 @@ func (gen *CodeGenerator) generateIsList(node *ahoy.ASTNode) {
 	if gen.isSimpleExpression(subject) {
 		gen.generateIsListComparisons(subject, values, "")
 	} else {
-		gen.output.WriteString("({ __typeof__(")
-		gen.generateNode(subject)
-		gen.output.WriteString(") __ahoy_is_subject = ")
+		// The generator already knows the Ahoy type; spelling the C type here
+		// avoids __typeof__, which is a GNU extension.
+		cType := gen.mapType(gen.inferType(subject))
+		if cType == "" {
+			cType = "intptr_t"
+		}
+		gen.output.WriteString("({ ")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(" __ahoy_is_subject = ")
 		gen.generateNode(subject)
 		gen.output.WriteString("; ")
 		gen.generateIsListComparisons(subject, values, "__ahoy_is_subject")
