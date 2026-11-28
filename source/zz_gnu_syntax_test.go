@@ -1,0 +1,45 @@
+package main
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+var emptyBraceRE = regexp.MustCompile(`\{\s*\}`)
+
+// generatedGNUConstructCounts counts the non-ISO constructs the codegen
+// emitter is gradually removing from its own output. The budgets below are
+// lowered as each emitter cleanup lands; they must never increase again.
+func generatedGNUConstructCounts(tb testing.TB) (statementExprs, typeofs, emptyBraces int) {
+	tb.Helper()
+	ast, abs := loadEditorCodegenAST(tb)
+	_, files := generateC(ast, abs)
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out strings.Builder
+	for _, name := range names {
+		out.WriteString(files[name])
+		out.WriteByte('\n')
+	}
+	c := out.String()
+	return strings.Count(c, "({"), strings.Count(c, "__typeof__"), len(emptyBraceRE.FindAllStringIndex(c, -1))
+}
+
+func TestGeneratedEditorGNUConstructBudgets(t *testing.T) {
+	statementExprs, typeofs, emptyBraces := generatedGNUConstructCounts(t)
+	t.Logf("generated editor C: statement_exprs=%d typeof=%d empty_braces=%d", statementExprs, typeofs, emptyBraces)
+	if statementExprs > 8393 {
+		t.Fatalf("statement-expression budget exceeded: %d", statementExprs)
+	}
+	if typeofs > 0 {
+		t.Fatalf("__typeof__ budget exceeded: %d", typeofs)
+	}
+	if emptyBraces > 12 {
+		t.Fatalf("empty-brace budget exceeded: %d", emptyBraces)
+	}
+}
