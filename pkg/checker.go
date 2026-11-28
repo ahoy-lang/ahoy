@@ -2496,106 +2496,153 @@ func (c *checker) checkArguments(node *ASTNode, name string, args []*ASTNode) {
 		return
 	}
 
-	// Named arguments must name a real parameter.
+	// Named arguments must name a real parameter. Bind names first, then let
+	// positional arguments fill the remaining parameters in declaration order.
+	// A count check alone is not enough: greet(greeting: "yo") has one argument
+	// and one required parameter but never supplies the required name.
+	supplied := make(map[string]bool, len(args))
+	namedValues := make(map[string]*ASTNode, len(args))
+	positionalArgs := make([]*ASTNode, 0, len(args))
 	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
 		if arg.Type == NODE_BINARY_OP && arg.Value == "named_arg" {
-			label := childAt(arg, 0)
-			if label != nil && !names[label.Value] {
+			label, value := childAt(arg, 0), childAt(arg, 1)
+			if label == nil {
+				continue
+			}
+			if !names[label.Value] {
 				c.errorAt(label, "Function '%s' has no parameter named '%s'", name, label.Value)
+				continue
 			}
+			if supplied[label.Value] {
+				c.errorAt(value, "Function '%s' has more than one argument named '%s'", name, label.Value)
+			}
+			supplied[label.Value] = true
+			namedValues[label.Value] = value
+		} else {
+			positionalArgs = append(positionalArgs, arg)
 		}
 	}
 
-	// Function references flowing into fn-typed parameters must fit them.
-	// Only positional and explicitly named &refs are checked; anything else
-	// keeps legacy behavior.
-	posIdx := 0
-	for _, arg := range args {
-		if arg == nil {
+	bound := make([]*ASTNode, len(params.Children))
+	pos := 0
+	for i, param := range params.Children {
+		if param == nil {
 			continue
 		}
-		if arg.Type == NODE_BINARY_OP && arg.Value == "named_arg" {
-			label, value := childAt(arg, 0), childAt(arg, 1)
-			if label != nil {
-				for _, param := range params.Children {
-					if param != nil && param.Value == label.Value {
-						if IsFunctionType(param.DataType) {
-							if refName, ok := fnRefName(value); ok {
-								c.checkFnRef(value, refName, param.DataType, "parameter '"+label.Value+"'")
-							}
-						}
-						if param.DataType == "char" {
-							c.checkCharSlot(value, "parameter '"+label.Value+"'")
-						}
-						break
-					}
-				}
-			}
+		if value, ok := namedValues[param.Value]; ok {
+			bound[i] = value
 			continue
 		}
-		if posIdx < len(params.Children) {
-			if pnode := params.Children[posIdx]; pnode != nil && IsFunctionType(pnode.DataType) {
-				if refName, ok := fnRefName(arg); ok {
-					c.checkFnRef(arg, refName, pnode.DataType, "parameter '"+pnode.Value+"'")
-				}
-			}
-			if pnode := params.Children[posIdx]; pnode != nil && pnode.DataType == "char" {
-				c.checkCharSlot(arg, "parameter '"+pnode.Value+"'")
-			}
+		if pos < len(positionalArgs) {
+			bound[i] = positionalArgs[pos]
+			pos++
+			continue
 		}
-		posIdx++
+		if param.DefaultValue == nil {
+			c.errorAt(node, "Function '%s' is missing required parameter '%s'", name, param.Value)
+		}
 	}
 
-	// Distinct-typed parameters are checked strictly (plain call args are
-	// otherwise unchecked): only the same distinct name, a literal of the
-	// base kind, or an explicit conversion flows in.
-	posIdx = 0
-	for _, arg := range args {
+	// Validate the bound arguments once, so named and positional forms follow
+	// exactly the same rules. Codegen receives the same normalized mapping.
+	for i, param := range params.Children {
+		if param == nil {
+			continue
+		}
+		arg := bound[i]
+		pt := strings.TrimSpace(param.DataType)
+		label := "parameter '" + param.Value + "'"
 		if arg == nil {
 			continue
 		}
-		if arg.Type == NODE_BINARY_OP && arg.Value == "named_arg" {
-			label, value := childAt(arg, 0), childAt(arg, 1)
-			if label != nil && value != nil {
-				for _, param := range params.Children {
-					if param != nil && param.Value == label.Value {
-						_, paramDistinct := c.p.distinctTypes[param.DataType]
-						if paramDistinct {
-							actual := c.argActualType(value)
-							if !c.p.checkTypeCompatibility(param.DataType, actual, value) {
-								c.errorAt(value, "Parameter '%s' expects %s but got %s", label.Value, param.DataType, actual)
-							}
-						} else {
-							actual := c.argActualType(value)
-							pt := param.DataType
-							if _, argDistinct := c.p.distinctTypes[actual]; argDistinct && pt != "" && pt != "any" && pt != "generic" && pt != "unknown" {
-								c.errorAt(value, "Parameter '%s' expects %s but got distinct %s (convert explicitly or widen the parameter)", label.Value, param.DataType, actual)
-							}
-						}
-						break
-					}
-				}
+
+		_, paramDistinct := c.p.distinctTypes[pt]
+		actual := c.argActualType(arg)
+
+		if IsFunctionType(pt) {
+			if refName, ok := fnRefName(arg); ok {
+				c.checkFnRef(arg, refName, pt, label)
 			}
 			continue
 		}
-		if posIdx < len(params.Children) {
-			if pnode := params.Children[posIdx]; pnode != nil {
-				if _, isDistinct := c.p.distinctTypes[pnode.DataType]; isDistinct {
-					actual := c.argActualType(arg)
-					if !c.p.checkTypeCompatibility(pnode.DataType, actual, arg) {
-						c.errorAt(arg, "Parameter '%s' expects %s but got %s", pnode.Value, pnode.DataType, actual)
-					}
-				} else {
-					actual := c.argActualType(arg)
-					pt := pnode.DataType
-					if _, argDistinct := c.p.distinctTypes[actual]; argDistinct && pt != "" && pt != "any" && pt != "generic" && pt != "unknown" {
-						c.errorAt(arg, "Parameter '%s' expects %s but got distinct %s (convert explicitly or widen the parameter)", pnode.Value, pnode.DataType, actual)
-					}
-				}
-			}
+		if pt == "char" {
+			c.checkCharSlot(arg, label)
 		}
-		posIdx++
+
+		if paramDistinct {
+			if !c.p.checkTypeCompatibility(pt, actual, arg) {
+				c.errorAt(arg, "Parameter '%s' expects %s but got %s", param.Value, pt, actual)
+			}
+			continue
+		}
+		if _, argDistinct := c.p.distinctTypes[actual]; argDistinct && checkableArgType(pt) {
+			c.errorAt(arg, "Parameter '%s' expects %s but got distinct %s (convert explicitly or widen the parameter)", param.Value, pt, actual)
+			continue
+		}
+		if !checkableArgType(pt) || !checkableArgType(actual) {
+			continue
+		}
+		if !argumentTypesCompatible(c.p, pt, actual, arg) {
+			c.errorAt(arg, "Parameter '%s' expects %s but got %s", param.Value, pt, actual)
+		}
 	}
+}
+
+func checkableArgType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "", "unknown", "any", "generic", "infer", "void", "null":
+		return false
+	default:
+		return true
+	}
+}
+
+// argumentTypesCompatible is deliberately conservative. It only rejects
+// combinations that codegen cannot safely represent: non-numeric types that
+// differ, or a distinct value flowing into a wider parameter. Unknown and
+// pointer types stay permissive because C interop relies on implicit casts.
+func argumentTypesCompatible(p *Parser, expected, actual string, arg *ASTNode) bool {
+	if p.checkTypeCompatibility(expected, actual, arg) {
+		return true
+	}
+	if isNumericAhoyType(expected) && isNumericAhoyType(actual) {
+		return true
+	}
+	if isCollectionTypeName(expected) && isCollectionTypeName(actual) {
+		return p.collectionTypeMatches(expected, actual)
+	}
+	// A char literal parses as a one-character string.
+	if expected == "char" && arg != nil && arg.Type == NODE_STRING && len(arg.Value) == 1 {
+		return true
+	}
+	// Method calls pass a struct receiver by address when the satisfying
+	// method has a pointer receiver (contract vtables do the same).
+	normActual := strings.TrimPrefix(actual, "struct:")
+	normExpected := strings.TrimPrefix(expected, "struct:")
+	if strings.HasSuffix(expected, "*") && strings.TrimSuffix(expected, "*") == normActual {
+		return true
+	}
+	if strings.HasSuffix(actual, "*") && strings.TrimSuffix(actual, "*") == normExpected {
+		return true
+	}
+	return false
+}
+
+func isNumericAhoyType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "int", "float", "double", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCollectionTypeName(t string) bool {
+	t = strings.TrimSpace(t)
+	return strings.HasPrefix(t, "array") || strings.HasPrefix(t, "dict") || strings.HasPrefix(t, "view[")
 }
 
 // argActualType resolves a call argument's type for distinct checking: the

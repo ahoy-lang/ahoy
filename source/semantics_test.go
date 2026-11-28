@@ -171,6 +171,57 @@ $
 	wantNoError(t, msgs, "has no parameter named")
 }
 
+func TestMissingRequiredParameterWithNamedArgsIsReported(t *testing.T) {
+	msgs := diagnosticsFor(`program p
+@ greet |name:string, greeting:string="Hi"| void:
+	print(name)
+$
+@ main ||:
+	greet(greeting: "yo")
+$
+`)
+	wantError(t, msgs, "missing required parameter 'name'")
+}
+
+func TestDuplicateNamedArgumentIsReported(t *testing.T) {
+	msgs := diagnosticsFor(`program p
+@ pair |a:int, b:int| void:
+	print(a, b)
+$
+@ main ||:
+	pair(a: 1, a: 2)
+$
+`)
+	wantError(t, msgs, "more than one argument named 'a'")
+}
+
+func TestOrdinaryArgumentTypeMismatchIsReported(t *testing.T) {
+	msgs := diagnosticsFor(`program p
+@ take |x:int| int:
+	return x
+$
+@ main ||:
+	s: string = "hello"
+	n: int = take(s)
+$
+`)
+	wantError(t, msgs, "Parameter 'x' expects int but got string")
+}
+
+func TestNamedAndPositionalArgumentsFillRemainingParameters(t *testing.T) {
+	msgs := diagnosticsFor(`program p
+@ pair |a:int, b:int| void:
+	print(a, b)
+$
+@ main ||:
+	pair(2, b: 3)
+$
+`)
+	for _, unwanted := range []string{"missing required parameter", "more than one argument", "expects"} {
+		wantNoError(t, msgs, unwanted)
+	}
+}
+
 func TestUndefinedVariableIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
 @ main ||:

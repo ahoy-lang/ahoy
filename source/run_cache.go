@@ -44,17 +44,22 @@ type fastRunFlags struct {
 	NoSemantics  bool
 	Strict       bool
 	Profile      bool
+	TypedIR      bool
 }
 
 func (f fastRunFlags) eligible() bool {
-	return f.Inc && f.Run && !f.EmitC && !f.HotReload && !f.ColdReload &&
+	// The typed-IR backend is deliberately excluded until its generated-C and
+	// executable identities are part of the cache key. A legacy cached binary
+	// must never be served for a -typed-ir build (or vice versa).
+	return f.Inc && f.Run && !f.TypedIR && !f.EmitC && !f.HotReload && !f.ColdReload &&
 		f.Target == "" && !f.Profile && !f.Race
 }
 
 type fastRunFileStamp struct {
-	Path    string `json:"path"`
-	ModTime int64  `json:"mtime"`
-	Size    int64  `json:"size"`
+	Path     string `json:"path"`
+	ModTime  int64  `json:"mtime"`
+	Size     int64  `json:"size"`
+	Checksum string `json:"checksum"`
 }
 
 type fastRunDirStamp struct {
@@ -285,7 +290,16 @@ func collectFastRunStamps(pkg *Package, imports map[string]*Package, linkArgs []
 		if err != nil || info.IsDir() {
 			return false
 		}
-		files[abs] = fastRunFileStamp{Path: abs, ModTime: info.ModTime().UnixNano(), Size: info.Size()}
+		content, err := os.ReadFile(abs)
+		if err != nil {
+			return false
+		}
+		files[abs] = fastRunFileStamp{
+			Path:     abs,
+			ModTime:  info.ModTime().UnixNano(),
+			Size:     info.Size(),
+			Checksum: computeChecksum(string(content)),
+		}
 		return true
 	}
 	addDir := func(path string) bool {
@@ -491,6 +505,16 @@ func fastRunStampsMatch(files []fastRunFileStamp) bool {
 	for _, stamp := range files {
 		info, err := os.Stat(stamp.Path)
 		if err != nil || info.IsDir() || info.Size() != stamp.Size || info.ModTime().UnixNano() != stamp.ModTime {
+			return false
+		}
+		// Timestamps and size are a cheap rejection path, not an identity.
+		// A content change that preserves both (build tools, rsync, git) must
+		// invalidate the cached executable.
+		if stamp.Checksum == "" {
+			return false // manifests written before checksums were added
+		}
+		content, err := os.ReadFile(stamp.Path)
+		if err != nil || computeChecksum(string(content)) != stamp.Checksum {
 			return false
 		}
 	}

@@ -18,7 +18,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.25"
+          go-version: "1.27"
 
       - name: Install dependencies
         run: |
@@ -30,7 +30,18 @@ jobs:
           cd source
           go build -o ahoy-compiler .
 
-      - name: Run Go tests
+      - name: Parser and checker tests
+        run: |
+          cd pkg
+          go test ./...
+
+      - name: Compiler and typed-IR tests
+        run: |
+          cd source
+          go test ./...
+          go vet ./...
+
+      - name: Run end-to-end tests
         run: |
           cd test
           go test -v

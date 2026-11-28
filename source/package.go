@@ -248,10 +248,32 @@ func (pm *PackageManager) LoadPackageFromFile(mainFilePath string) (*Package, er
 		return nil, err
 	}
 
+	dir := filepath.Dir(mainFilePath)
+	manifest, err := LoadManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	if manifest != nil {
+		if err := manifest.Validate(dir, mainFile.ProgramName); err != nil {
+			return nil, err
+		}
+		lock, err := loadLock(filepath.Join(dir, "ahoy.lock"))
+		if err != nil {
+			return nil, err
+		}
+		if err := validateLock(dir, manifest, lock); err != nil {
+			return nil, err
+		}
+	}
+
 	// If no program declaration, return single-file package
 	if mainFile.ProgramName == "" {
+		name := filepath.Base(mainFilePath)
+		if manifest != nil && manifest.Name != "" {
+			name = manifest.Name
+		}
 		pkg := &Package{
-			Name:  filepath.Base(mainFilePath),
+			Name:  name,
 			Files: []PackageFile{*mainFile},
 		}
 		pm.validateProgram(pkg)
@@ -259,7 +281,6 @@ func (pm *PackageManager) LoadPackageFromFile(mainFilePath string) (*Package, er
 	}
 
 	// Find all files in the same directory with the same program name
-	dir := filepath.Dir(mainFilePath)
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("error reading directory %s: %v", dir, err)
@@ -270,13 +291,27 @@ func (pm *PackageManager) LoadPackageFromFile(mainFilePath string) (*Package, er
 		Files: []PackageFile{},
 	}
 
-	// Collect .ahoy file paths first
+	// Collect .ahoy file paths first. A manifest pins the source set instead
+	// of letting a stray scratch file in the directory join the program.
 	var ahoyFilePaths []string
-	for _, file := range files {
-		if file.IsDir() || !strings.HasSuffix(file.Name(), ".ahoy") {
-			continue
+	if manifest != nil && len(manifest.Sources) > 0 {
+		for _, src := range manifest.Sources {
+			resolved := src
+			if !filepath.IsAbs(resolved) {
+				resolved = filepath.Join(dir, src)
+			}
+			if !strings.HasSuffix(resolved, ".ahoy") {
+				continue
+			}
+			ahoyFilePaths = append(ahoyFilePaths, resolved)
 		}
-		ahoyFilePaths = append(ahoyFilePaths, filepath.Join(dir, file.Name()))
+	} else {
+		for _, file := range files {
+			if file.IsDir() || !strings.HasSuffix(file.Name(), ".ahoy") {
+				continue
+			}
+			ahoyFilePaths = append(ahoyFilePaths, filepath.Join(dir, file.Name()))
+		}
 	}
 
 	// Load files in parallel using goroutines, preserving original order

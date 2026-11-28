@@ -1438,6 +1438,9 @@ Options:
   -lint            Run in lint-only mode (check for errors)
   -D NAME          Define NAME for `when NAME:` blocks (repeatable, comma-separated)
   -cache           Enable incremental builds (reuses parse, validation, codegen, and the linked executable when nothing changed)
+  -typed-ir        Use the experimental typed-IR -> portable C11 backend (see source/TYPED_IR.md)
+  -lock            Generate ahoy.lock from ahoy.toml (semver ranges + checksums)
+  -edition TAG     Language edition: legacy or dated tag (default 2026-11; see docs/EDITIONS.md)
   -no_semantics    Skip semantic validation (type errors, undeclared names, duplicate definitions)
   -format          Format the source file
   -format-width N  Max columns for an inlined if/else or function line (default 120)
@@ -1450,6 +1453,7 @@ Options:
   -fast            Disable runtime array bounds checks (expert opt-in)
   -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line diagnostics)
   -show_leaks      Enable memory leak detection with AddressSanitizer
+  -debug-info      DWARF debug build for gdb/lldb with source #line mappings
   -quiet           Suppress warnings (errors still fail); Bell runs use this for clean output
   -target <t>      Cross-compile target: linux, windows, web, macos, or all
   -hotreload       Hot code reloading: keeps window open, reloads on file changes (development only)

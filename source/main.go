@@ -32,6 +32,10 @@ var raceDetector bool
 // profiler, so they pay nothing.
 var profileProgram bool
 
+// debugInfo forces a DWARF-capable C compiler and frame-pointer-preserving
+// debug build so gdb/lldb can use the generated #line directives.
+var debugInfo bool
+
 // concurrentProgram is set after codegen when the program contains spawns.
 // Even debug builds then prefer gcc/clang/MSVC over TCC: TCC has no TLS, so
 // per-worker arena pointers would alias the main thread's and corrupt memory.
@@ -59,6 +63,26 @@ func hasConcurrentCall(content string) bool {
 		}
 	}
 	return false
+}
+
+// editionDefine validates an edition tag and returns the -D name exposed to
+// `when` blocks. Editions use the same dated YYYY-MM scheme as dev-* releases.
+func editionDefine(edition string) (string, error) {
+	if edition == "legacy" {
+		return "AHOY_EDITION_LEGACY", nil
+	}
+	known := map[string]bool{"2026-11": true}
+	parts := strings.Split(edition, "-")
+	valid := len(parts) == 2 && len(parts[0]) == 4 && len(parts[1]) == 2
+	if valid {
+		_, yearErr := strconv.Atoi(parts[0])
+		month, monthErr := strconv.Atoi(parts[1])
+		valid = yearErr == nil && monthErr == nil && month >= 1 && month <= 12
+	}
+	if !valid || !known[edition] {
+		return "", fmt.Errorf("unknown language edition %q; known editions: legacy, 2026-11", edition)
+	}
+	return "AHOY_EDITION_" + strings.ReplaceAll(edition, "-", "_"), nil
 }
 
 // findCompiler finds the appropriate C compiler based on mode and OS
@@ -91,15 +115,42 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 		}
 		return "", nil, false, fmt.Errorf("-race requires gcc or clang with ThreadSanitizer support (libtsan); install one or drop -race")
 	}
+	if debugInfo && !releaseMode && !debugMode {
+		args := []string{"-g", "-O0", "-fno-omit-frame-pointer",
+			"-Wno-parentheses-equality", "-Wno-unused-function",
+			"-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers",
+			"-Wno-unused-but-set-variable"}
+		if gccPath, err := exec.LookPath("gcc"); err == nil {
+			return gccPath, args, false, nil
+		}
+		if clangPath, err := exec.LookPath("clang"); err == nil {
+			return clangPath, args, false, nil
+		}
+		return "", nil, false, fmt.Errorf("-debug-info requires gcc or clang for DWARF output")
+	}
+
+	// -show_leaks promises AddressSanitizer. TCC cannot provide it, so pick a
+	// sanitizer-capable compiler before falling through to the TCC debug path.
+	if debugMode && !releaseMode {
+		args := []string{"-g", "-fsanitize=address", "-O0",
+			"-Wno-parentheses-equality", "-Wno-unused-function",
+			"-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers",
+			"-Wno-unused-but-set-variable"}
+		if gccPath, err := exec.LookPath("gcc"); err == nil {
+			return gccPath, args, false, nil
+		}
+		if clangPath, err := exec.LookPath("clang"); err == nil {
+			return clangPath, args, false, nil
+		}
+		return "", nil, false, fmt.Errorf("-show_leaks requires gcc or clang with AddressSanitizer; install one or drop -show_leaks")
+	}
+
 	if concurrentProgram {
 		dbgArgs := []string{"-O0", "-Wno-parentheses-equality", "-Wno-unused-function",
 			"-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers",
 			"-Wno-unused-but-set-variable"}
 		if releaseMode {
 			dbgArgs[0] = "-O3"
-		}
-		if debugMode {
-			dbgArgs = append([]string{"-g", "-fsanitize=address"}, dbgArgs...)
 		}
 		if gccPath, err := exec.LookPath("gcc"); err == nil {
 			return gccPath, dbgArgs, releaseMode, nil
@@ -162,6 +213,9 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 		gccPath, err := exec.LookPath("gcc")
 		if err == nil {
 			args := []string{"-O3", "-Wno-parentheses-equality", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers", "-Wno-unused-but-set-variable"}
+			if debugInfo {
+				args = append([]string{"-g", "-fno-omit-frame-pointer"}, args...)
+			}
 			if debugMode {
 				// Release mode with debug: use address sanitizer
 				args = []string{"-g", "-fsanitize=address"}
@@ -172,6 +226,9 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 		clangPath, err := exec.LookPath("clang")
 		if err == nil {
 			args := []string{"-O3", "-Wno-parentheses-equality", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers", "-Wno-unused-but-set-variable"}
+			if debugInfo {
+				args = append([]string{"-g", "-fno-omit-frame-pointer"}, args...)
+			}
 			if debugMode {
 				// Release mode with debug: use address sanitizer
 				args = []string{"-g", "-fsanitize=address"}
@@ -1622,6 +1679,7 @@ func main() {
 	lintFlag := flag.Bool("lint", false, "Run linter to check for errors without compiling")
 	releaseFlag := flag.Bool("release", false, "Use optimizing compiler (gcc/clang) for release build")
 	debugFlag := flag.Bool("show_leaks", false, "Enable memory leak detection with AddressSanitizer (gcc: -fsanitize=address)")
+	debugInfoFlag := flag.Bool("debug-info", false, "Build with gcc/clang -g -O0 and DWARF source mappings for gdb/lldb")
 	targetFlag := flag.String("target", "", "Cross-compile target: linux, windows, web, macos, or all")
 	incFlag := flag.Bool("cache", false, "Enable incremental builds (cache parsed files)")
 	maxmemFlag := flag.Int("maxmem", defaultMaxCompilerHeapMB, "Abort the build if the compiler heap exceeds this many MB (0 disables)")
@@ -1632,6 +1690,7 @@ func main() {
 	hotReloadFlag := flag.Bool("hotreload", false, "Enable hot code reloading (keeps window open, reloads on file changes) - development only")
 	coldReloadFlag := flag.Bool("coldreload", false, "Enable cold reload (auto-recompile and restart on file changes) - development only")
 	singleTUFlag := flag.Bool("single-tu", false, "Force single-translation-unit codegen (legacy fallback)")
+	typedIRFlag := flag.Bool("typed-ir", false, "Use the experimental typed-IR -> portable C11 backend (legacy codegen remains the default)")
 	outputNameFlag := flag.String("o", "", "Override output executable name (default: input file basename)")
 	outputDirFlag := flag.String("output-dir", "", "Directory for generated C/header files (default: output)")
 	arenaRoutingFlag := flag.String("arena-routing", "off", "Arena routing level: off|temps|locals|all")
@@ -1645,6 +1704,8 @@ func main() {
 	raceFlag := flag.Bool("race", false, "Build with ThreadSanitizer (gcc/clang) to report data races in concurrent programs")
 	defines := defineList{}
 	flag.Var(&defines, "D", "Define NAME for `when NAME:` blocks (repeatable, comma-separated)")
+	editionFlag := flag.String("edition", "2026-11", "Language edition: legacy or a dated edition such as 2026-11")
+	lockFlag := flag.Bool("lock", false, "Generate ahoy.lock from ahoy.toml and exit")
 	// -emit-c: run the normal front-end + C codegen, then write one unity C
 	// translation unit and exit. No .c/.h files are written, no C compiler is
 	// invoked, and no program is run. Used by the sea compiler's in-memory
@@ -1667,7 +1728,12 @@ func main() {
 	noBoundsChecks = *fastFlag
 	raceDetector = *raceFlag
 	profileProgram = *profileFlag
+	debugInfo = *debugInfoFlag
+	currentEdition = *editionFlag
 	ArenaDebug = *debugFlag
+	if debugInfo && os.Getenv("AHOY_CRASH_BACKTRACE") == "" {
+		os.Setenv("AHOY_CRASH_BACKTRACE", "1")
+	}
 	quietWarnings = *quietFlag
 
 	if profileProgram {
@@ -1692,6 +1758,18 @@ func main() {
 	// do not see the define.
 	if *releaseFlag {
 		defines = append(defines, "RELEASE")
+	}
+
+	// Language editions use the same dated tag scheme as dev-* releases
+	// (YYYY-MM). Unknown dates are rejected instead of silently compiling
+	// source under the wrong rule set.
+	// Validate the edition without injecting a `when` define: adding a define
+	// changes generated C for every program and would inflate the GNU-construct
+	// budget. Editions are recorded in build manifests and exposed to source
+	// through future edition-aware checks, not as a blanket AST define.
+	if _, err := editionDefine(*editionFlag); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
 	}
 
 	// Auto OS defines for `when WINDOWS/LINUX/MACOS/POSIX/WEB then`.
@@ -1725,6 +1803,12 @@ func main() {
 	if *hotReloadFlag && *coldReloadFlag {
 		fmt.Println("Error: Cannot use both -hotreload and -coldreload")
 		fmt.Println("Choose one reload mode.")
+		os.Exit(1)
+	}
+
+	if *typedIRFlag && (*hotReloadFlag || *coldReloadFlag || *seaFlag) {
+		fmt.Println("Error: -typed-ir cannot be combined with -hotreload, -coldreload, or -sea")
+		fmt.Println("The typed-IR backend currently targets portable C11 compiled by TCC/GCC/Clang.")
 		os.Exit(1)
 	}
 
@@ -1961,6 +2045,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *lockFlag {
+		dir := filepath.Dir(absPath)
+		manifest, err := LoadManifest(dir)
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+		if manifest == nil {
+			fmt.Println("Error: -lock requires an ahoy.toml next to the source file")
+			os.Exit(1)
+		}
+		lock, err := resolveLock(dir, manifest)
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+		lockPath := filepath.Join(dir, "ahoy.lock")
+		if err := writeLock(lockPath, lock); err != nil {
+			fmt.Printf("Error writing %s: %v\n", lockPath, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Wrote %s (%d dependencies)\n", lockPath, len(lock.Dependencies))
+		return
+	}
+
 	fastFlags := fastRunFlags{
 		SourceFile:   sourceFile,
 		AbsPath:      absPath,
@@ -1982,6 +2091,7 @@ func main() {
 		NoSemantics:  *noSemanticsFlag,
 		Strict:       *strictFlag,
 		Profile:      *profCompFlag,
+		TypedIR:      *typedIRFlag,
 	}
 	if code, handled := runFastCachedBuild(fastFlags); handled {
 		os.Exit(code)
@@ -2170,7 +2280,15 @@ func main() {
 	var files map[string]string
 	codegenCached := false
 	SpawnUsed = false // reset per compile; cache hits are scanned below
-	if *incFlag && !*hotReloadFlag && !*coldReloadFlag {
+	if *typedIRFlag {
+		// Separate backend path. Do not read or write legacy generated-C cache
+		// entries: the output shape and cache identity are different.
+		headerCode, files, err = generateTypedIRC(ast, sourceFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Typed IR error: %v\n", err)
+			os.Exit(1)
+		}
+	} else if *incFlag && !*hotReloadFlag && !*coldReloadFlag {
 		genPackages := collectPackages(pkg, imports)
 		genProgram := codegenCacheProgramName(pkg.Name, absPath, *targetFlag)
 		genKey := codegenCacheKey(genPackages, sourceFile, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
@@ -2286,6 +2404,8 @@ func main() {
 				defines:    buildDefines,
 				flags: map[string]string{
 					"single_tu":           fmt.Sprintf("%t", singleTU),
+					"typed_ir":            fmt.Sprintf("%t", *typedIRFlag),
+					"edition":             *editionFlag,
 					"arena_routing":       arenaRoutingLevel,
 					"arena_marks":         fmt.Sprintf("%t", arenaMarksEnabled),
 					"fstring_legacy":      fmt.Sprintf("%t", fstringLegacy),
@@ -3257,6 +3377,7 @@ func showHelp() {
 	fmt.Println("  -fast         Disable runtime array bounds checks (expert opt-in)")
 	fmt.Println("  -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line)")
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")
+	fmt.Println("  -debug-info   DWARF debug build for gdb/lldb with source #line mappings")
 	fmt.Println("  -target <t>   Cross-compile to target: linux, windows, macos, web, android, or all")
 	fmt.Println("  -format       Format the source file")
 	fmt.Println("  -format-width <n>       Max columns for an inlined if/else or function line (default 120)")
@@ -3268,10 +3389,13 @@ func showHelp() {
 	fmt.Println("  -quiet        Suppress warnings (errors still fail); for clean Bell runs")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
+	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
 	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")
 	fmt.Println("  -emit-c-out <path>  -emit-c output path (default - = stdout)")
 	fmt.Println("  -emit-manifest <path>  Write the -emit-c build manifest JSON")
 	fmt.Println("  -D NAME       Define NAME for `when NAME then` blocks (repeatable, comma-separated)")
+	fmt.Println("  -edition TAG  Language edition: legacy or dated tag (default 2026-11)")
+	fmt.Println("  -lock         Generate ahoy.lock from ahoy.toml (semver ranges + checksums)")
 	fmt.Println("  -o NAME       Override output executable name (default: input file basename)")
 	fmt.Println("  -output-dir DIR  Generated C/header directory (default: output)")
 	fmt.Println("  -hotreload    Enable hot code reloading (development only, keeps window open)")
@@ -3284,6 +3408,8 @@ func showHelp() {
 	fmt.Println("  a caret. Use -no_semantics to compile without these checks.")
 	fmt.Println()
 	fmt.Println("Compilation modes:")
+	fmt.Println("  Default:         Legacy AST-to-C generator (complete language)")
+	fmt.Println("  -typed-ir:       Experimental typed-IR -> portable C11 backend")
 	fmt.Println("  Default (debug): Uses TCC for fast compilation (~5ms)")
 	fmt.Println("  ahoy tasks:      gcc/clang/MSVC even in debug (per-worker TLS arenas)")
 	fmt.Println("  -sea (-r): Compile the generated C with the ahoy-sea compiler")
@@ -3315,6 +3441,7 @@ func showHelp() {
 	fmt.Println("  ahoy -f main.ahoy                    # Compile to C only")
 	fmt.Println("  ahoy -f main.ahoy -r                 # Compile and run (debug)")
 	fmt.Println("  ahoy -f main.ahoy -r -release        # Compile and run (optimized)")
+	fmt.Println("  ahoy -f main.ahoy -typed-ir -r       # Compile and run through typed IR")
 	fmt.Println("  ahoy -f main.ahoy -hotreload         # Hot reload development mode")
 	fmt.Println("  ahoy -f main.ahoy -coldreload        # Cold reload development mode")
 	fmt.Println("  ahoy -f main.ahoy -target linux      # Build for Linux")

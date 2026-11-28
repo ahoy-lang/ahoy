@@ -49,7 +49,7 @@ func TestFastRunFileStampsDetectChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stamp := fastRunFileStamp{Path: path, ModTime: info.ModTime().UnixNano(), Size: info.Size()}
+	stamp := fastRunFileStamp{Path: path, ModTime: info.ModTime().UnixNano(), Size: info.Size(), Checksum: computeChecksum("print(1)\n")}
 	if !fastRunStampsMatch([]fastRunFileStamp{stamp}) {
 		t.Fatal("unchanged file did not match")
 	}

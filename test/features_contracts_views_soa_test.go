@@ -213,6 +213,36 @@ $
 	}
 }
 
+// TestSoaViewStaleAfterGrowth verifies the generation-checked view path: a view
+// made before a column realloc must fail with a clear diagnostic instead of
+// reading freed memory.
+func TestSoaViewStaleAfterGrowth(t *testing.T) {
+	full := `program soa_stale_view
+
+struct:soa P:
+    x: float
+$
+
+@ main ||:
+    p: P = P.new()
+    p.x.push(7.0)
+    v: view[float] = p.x.view(0, 1)
+    loop i:0 to 64 do
+        p.x.push(float(i))
+    $
+    print(v[0])
+$
+`
+	path := writeFeatureProgram(t, "soa_stale_view", full)
+	_, err := compileAndRun(t, path, testCompilerPath(t))
+	if err == nil {
+		t.Fatal("expected stale-view runtime error, got success")
+	}
+	if !strings.Contains(err.Error(), "View is stale: backing storage was reallocated") {
+		t.Fatalf("missing stale-view diagnostic: %v", err)
+	}
+}
+
 func TestSoaColumnAPI(t *testing.T) {
 	out := runFeatureProgram(t, "soa_column_api", `program soa_column_api
 
