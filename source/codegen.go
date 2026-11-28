@@ -287,6 +287,8 @@ type CodeGenerator struct {
 	suppressCrashStores           int                                      // >0 inside a loop body: keep #line, skip volatile location stores
 	provenBufferRange             map[string]string                        // buffer var -> loop var whose [lo,hi) guard proved in-bounds
 	provenSoaRange                map[string]string                        // SoA column expression key -> loop var whose guard proved in-bounds
+	currentBody                   *ahoy.ASTNode                            // function body being generated (for struct-alias safety scan)
+	aliasStructVars               map[string]bool                          // large struct locals emitted as C pointers
 	sourceFilename                string                                   // Source filename for error messages
 	escapedFiles                  map[string]string                        // source path -> C-string-escaped spelling
 	heapAllocatedVars             map[string]bool                          // Track heap-allocated variables in current function
@@ -407,6 +409,11 @@ var singleTU bool
 var arenaRoutingLevel string
 var arenaMarksEnabled = true
 var fstringLegacy bool
+
+// structAlias enables emitting large struct locals that are initialized from
+// an array element and only read through members as C pointers, avoiding a
+// full struct copy on every iteration. off with -struct-alias=false.
+var structAlias = true
 
 // frameBumpArena replaces per-function/per-scope arena watermarks with a
 // single bump-arena reset at the frame boundary (ahoy_frame_next). Games
@@ -4332,6 +4339,8 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 
 	// Store current function info for return statement generation
 	gen.currentFunction = cFuncName
+	gen.currentBody = node
+	gen.aliasStructVars = make(map[string]bool)
 	gen.currentAhoyFunction = funcName
 	gen.currentFunctionReturnType = returnType
 	gen.currentFunctionHasMultiReturn = len(returnTypes) > 1
@@ -6058,6 +6067,20 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString(" = strdup(")
 				gen.generateNode(valueNode)
 				gen.output.WriteString(");\n")
+			} else if valueNode.Type == ahoy.NODE_ARRAY_ACCESS &&
+				gen.aliasableStruct(varType) &&
+				!varUsedWhole(gen.currentBody, node.Value, node) {
+				// Large struct read from an array element and only used via
+				// members: alias the element instead of copying the whole
+				// struct. The member-access emitter consults aliasStructVars
+				// and writes `->` instead of `.`.
+				gen.output.WriteString(cType)
+				gen.output.WriteString("* ")
+				gen.output.WriteString(node.Value)
+				gen.output.WriteString(" = &(")
+				gen.generateNode(valueNode)
+				gen.output.WriteString(");\n")
+				gen.aliasStructVars[node.Value] = true
 			} else {
 				gen.output.WriteString(cType)
 				gen.output.WriteString(" ")
@@ -16136,6 +16159,52 @@ func (gen *CodeGenerator) bufferElemOfNode(node *ahoy.ASTNode) string {
 }
 
 // isBufferVar reports whether name holds a buffer (either lane).
+// varUsedWhole reports whether name appears anywhere in body except as the
+// direct object of a member access. Used to prove a struct local can be a
+// pointer alias: every consumer must be a `name.field` read.
+func varUsedWhole(body *ahoy.ASTNode, name string, skip *ahoy.ASTNode) bool {
+	used := false
+	var walk func(n *ahoy.ASTNode, memberBase bool)
+	walk = func(n *ahoy.ASTNode, memberBase bool) {
+		if n == nil || used || n == skip {
+			return
+		}
+		if n.Value == name && n.Type != ahoy.NODE_MEMBER_ACCESS && !memberBase {
+			// Assignments and declarations store their target name in Value
+			// rather than as a child identifier; a plain reassignment would
+			// otherwise slip through the member-only proof.
+			used = true
+			return
+		}
+		if n.Type == ahoy.NODE_MEMBER_ACCESS && len(n.Children) > 0 {
+			walk(n.Children[0], n.Children[0].Type == ahoy.NODE_IDENTIFIER && n.Children[0].Value == name)
+			for _, c := range n.Children[1:] {
+				walk(c, false)
+			}
+			return
+		}
+		for _, c := range n.Children {
+			walk(c, false)
+		}
+	}
+	walk(body, false)
+	return used
+}
+
+// aliasableStruct reports whether varType names a large Ahoy struct whose
+// local can safely be emitted as a pointer to its array element.
+func (gen *CodeGenerator) aliasableStruct(varType string) bool {
+	if !structAlias || gen.currentBody == nil || gen.currentFunction == "" {
+		return false
+	}
+	ct := strings.TrimPrefix(strings.TrimSpace(varType), "struct:")
+	if ct == "" || gen.structs[ct] == nil {
+		return false
+	}
+	// Field count is a cheap size proxy: Node has ~50 fields, Camera2D 4.
+	return len(gen.structs[ct].Fields) >= 12
+}
+
 func (gen *CodeGenerator) isBufferVar(name string) bool {
 	if varType, exists := gen.variables[name]; exists {
 		if strings.HasPrefix(varType, "buffer[") {
@@ -21024,8 +21093,11 @@ func (gen *CodeGenerator) generateMemberAccess(node *ahoy.ASTNode) {
 
 	gen.generateNodeInternal(object, false)
 
+	// A large struct local aliased to an array element is a C pointer even
+	// though its Ahoy type is a value struct.
+	isAlias := object.Type == ahoy.NODE_IDENTIFIER && gen.aliasStructVars[object.Value]
 	// Check if object is a pointer type (array or struct pointer)
-	if objectType == "AhoyArray*" || objectType == "array" ||
+	if isAlias || objectType == "AhoyArray*" || objectType == "array" ||
 		strings.HasPrefix(objectType, "array[") ||
 		strings.HasSuffix(objectType, "*") {
 		gen.output.WriteString("->")
