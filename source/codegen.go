@@ -802,7 +802,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// the task runtime can add task/spawn attribution when the failure came
 	// from a spawned task. The default (no task runtime) prints and exits.
 	gen.header.WriteString("void ahoy_fatal_exit_at(const char* file, int line);\n\n")
-	gen.header.WriteString("void ahoy_bounds_fail(const char* file, int line, const char* message, const char* label, const char* name, int idx, int len);\n\n")
+	gen.header.WriteString("void ahoy_bounds_fail(const char* file, int line, const char* message, const char* label, const char* name, int idx, int len);\n")
+	gen.header.WriteString("int ahoy_bool_test(_Bool value);\n\n")
 	// Arena globals (defined in main.c).
 	gen.header.WriteString("typedef struct AhoyArena AhoyArena;\n")
 	// tcc (the embedded backend used by `ahoy -r` / bell/run.sh) implements
@@ -937,6 +938,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("};\n\n")
 		gen.header.WriteString("intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int line, const char* name);\n")
 		gen.header.WriteString("AhoyArray* ahoy_array_new_shell(AhoyArena* arena, int typed, AhoyValueType element_type, int length, int capacity);\n")
+		gen.header.WriteString("AhoyArray* ahoy_array_from_values(AhoyArena* arena, int typed, AhoyValueType element_type, const intptr_t* values, const AhoyValueType* types, int length);\n")
+		gen.header.WriteString("intptr_t ahoy_box_struct(const void* src, size_t size);\n")
 		gen.header.WriteString("void ahoy_arena_array_register(AhoyArray* arr, AhoyArena* arena);\n")
 		gen.header.WriteString("void ahoy_arena_array_unregister(AhoyArray* arr);\n")
 		gen.header.WriteString("AhoyArena* ahoy_arena_array_arena(AhoyArray* arr);\n")
@@ -955,6 +958,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("    int length;\n")
 	gen.header.WriteString("    int32_t data[];\n")
 	gen.header.WriteString("} AhoyBufferI32;\n\n")
+	gen.header.WriteString("float ahoy_buffer_f32_get(AhoyBufferF32* b, int idx, const char* file, int line, const char* name);\n")
+	gen.header.WriteString("int32_t ahoy_buffer_i32_get(AhoyBufferI32* b, int idx, const char* file, int line, const char* name);\n")
+	gen.header.WriteString("void* ahoy_buffer_new(size_t header, size_t elem, int n);\n\n")
 	// Flat growable columns (struct:soa numeric fields). A column owns its
 	// data; .push grows it by doubling, .clear only resets length.
 	gen.header.WriteString("// Flat growable SoA columns\n")
@@ -1546,6 +1552,22 @@ func (gen *CodeGenerator) getArrayImplementation() string {
 		// The helper is only needed by bounds-checked reads; -fast must keep
 		// "bounds violation" out of the generated C.
 		src += `
+float ahoy_buffer_f32_get(AhoyBufferF32* b, int idx, const char* file, int line, const char* name) {
+    if (idx < 0 || b == NULL || idx >= b->length) {
+        ahoy_bounds_fail(file, line, "Buffer bounds violation", "Buffer", name, idx, b ? b->length : 0);
+        return 0.0f;
+    }
+    return b->data[idx];
+}
+
+int32_t ahoy_buffer_i32_get(AhoyBufferI32* b, int idx, const char* file, int line, const char* name) {
+    if (idx < 0 || b == NULL || idx >= b->length) {
+        ahoy_bounds_fail(file, line, "Buffer bounds violation", "Buffer", name, idx, b ? b->length : 0);
+        return 0;
+    }
+    return b->data[idx];
+}
+
 // Bounds-checked element load. Keeping the temporary and the check here lets
 // array reads stay ordinary C expressions instead of GNU statement expressions.
 intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int line, const char* name) {
@@ -1558,6 +1580,13 @@ intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int l
 `
 	}
 	src += `
+void* ahoy_buffer_new(size_t header, size_t elem, int n) {
+    if (n < 0) n = 0;
+    void* p = calloc(1, header + (size_t)n * elem);
+    if (p != NULL) *(int*)p = n;
+    return p;
+}
+
 // Heap-boxed float stored in an intptr_t slot. A zero slot allocates a new
 // box; an existing slot is updated in place, preserving the old behavior of
 // the inline statement expression without a GNU extension.
@@ -1596,6 +1625,26 @@ AhoyArray* ahoy_array_new_shell(AhoyArena* arena, int typed, AhoyValueType eleme
     a->element_type = element_type;
     if (arena != NULL) ahoy_arena_array_register(a, arena);
     return a;
+}
+
+AhoyArray* ahoy_array_from_values(AhoyArena* arena, int typed, AhoyValueType element_type,
+                                  const intptr_t* values, const AhoyValueType* types, int length) {
+    AhoyArray* a = ahoy_array_new_shell(arena, typed, element_type, length, length);
+    if (a == NULL || length <= 0) return a;
+    if (values != NULL) memcpy(a->data, values, (size_t)length * sizeof(intptr_t));
+    if (types != NULL) memcpy(a->types, types, (size_t)length * sizeof(AhoyValueType));
+    return a;
+}
+
+// Copy an aggregate value into a private heap box; an array slot stores the
+// pointer. The compound-literal address in generated C avoids a GNU statement
+// expression while preserving pass-by-value semantics.
+intptr_t ahoy_box_struct(const void* src, size_t size) {
+    if (src == NULL || size == 0) return 0;
+    void* box = malloc(size);
+    if (box == NULL) return 0;
+    memcpy(box, src, size);
+    return (intptr_t)box;
 }
 `
 	src += `
@@ -1748,6 +1797,12 @@ void ahoy_bounds_fail(const char* file, int line, const char* message, const cha
     if (idx >= 0) fprintf(stderr, "  Index: %d\n", idx);
     if (len >= 0) fprintf(stderr, "  Valid range: 0 to %d\n", len - 1);
     ahoy_fatal_exit_at(NULL, 0);
+}
+
+// Narrow a bool-typed call result through a real _Bool parameter. Some C
+// backends otherwise keep garbage high bits in an external _Bool return value.
+int ahoy_bool_test(_Bool value) {
+    return value ? 1 : 0;
 }
 
 AhoyArena* ahoy_arena_new(size_t blockSize) {
@@ -6143,11 +6198,10 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 	}
 }
 
-// generateTestCondition emits a boolean-test expression. Bool-typed calls
-// in test position go through a bool temporary: some C compilers misread
-// an indirect external _Bool call tested directly (high garbage bits), so
-// `if fn()` could read true while `t: fn() then if t` reads correctly.
-// The 1-byte store+reload of the temporary narrows to the true low byte.
+// generateTestCondition emits a boolean-test expression. Bool-typed calls in
+// test position pass through ahoy_bool_test, whose _Bool parameter narrows the
+// value to one byte: some C compilers misread an indirect external _Bool call
+// tested directly (high garbage bits). The call is still evaluated once.
 // Only bool-typed calls are rewritten (an int condition like `if f()` keeps
 // full-width truthiness); `not`/`and`/`or` recurse so each tested call is
 // still evaluated lazily in place, preserving short-circuit behavior.
@@ -6157,11 +6211,9 @@ func (gen *CodeGenerator) generateTestCondition(node *ahoy.ASTNode) {
 		return
 	}
 	if (node.Type == ahoy.NODE_CALL || node.Type == ahoy.NODE_METHOD_CALL) && gen.inferType(node) == "bool" {
-		tmp := "__tcc_cond_" + strconv.Itoa(gen.varCounter)
-		gen.varCounter++
-		gen.output.WriteString("({ bool " + tmp + " = ")
+		gen.output.WriteString("ahoy_bool_test(")
 		gen.generateNode(node)
-		gen.output.WriteString("; " + tmp + "; })")
+		gen.output.WriteString(")")
 		return
 	}
 	if node.Type == ahoy.NODE_UNARY_OP && node.Value == "not" && len(node.Children) == 1 {
@@ -12034,24 +12086,24 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 	case "buffer":
 		// buffer(n) allocates a zeroed buffer[f32] of length n: one
 		// flexible allocation (struct + data), length stored up front.
-		gen.output.WriteString("({ int __n = ")
+		gen.output.WriteString("(AhoyBufferF32*)ahoy_buffer_new(sizeof(AhoyBufferF32), sizeof(float), ")
 		if len(node.Children) > 0 {
 			gen.generateNode(node.Children[0])
 		} else {
 			gen.output.WriteString("0")
 		}
-		gen.output.WriteString("; if (__n < 0) __n = 0; AhoyBufferF32* __b = calloc(1, sizeof(AhoyBufferF32) + (size_t)__n * sizeof(float)); __b->length = __n; __b; })")
+		gen.output.WriteString(")")
 
 	case "buffer_int":
 		// buffer_int(n) allocates a zeroed buffer[int] of length n: the
 		// int lane (int32 storage) for counts, grids and lookup tables.
-		gen.output.WriteString("({ int __n = ")
+		gen.output.WriteString("(AhoyBufferI32*)ahoy_buffer_new(sizeof(AhoyBufferI32), sizeof(int32_t), ")
 		if len(node.Children) > 0 {
 			gen.generateNode(node.Children[0])
 		} else {
 			gen.output.WriteString("0")
 		}
-		gen.output.WriteString("; if (__n < 0) __n = 0; AhoyBufferI32* __b = calloc(1, sizeof(AhoyBufferI32) + (size_t)__n * sizeof(int32_t)); __b->length = __n; __b; })")
+		gen.output.WriteString(")")
 
 	case "grow":
 		// grow|buf, n| -> new buffer of the source lane, length n, with
@@ -15773,15 +15825,52 @@ func (gen *CodeGenerator) arrayLiteralAllArenaCompatible(node *ahoy.ASTNode) boo
 	return true
 }
 
+// literalStructCType reports the C type when an array-literal element must be
+// stored as a heap box (C struct or Ahoy struct), mirroring the checks the old
+// statement-expression emitter used.
+func (gen *CodeGenerator) literalStructCType(child *ahoy.ASTNode, valueType string) (string, bool) {
+	isStructType := func(t string) bool {
+		if t == "" {
+			return false
+		}
+		if _, ok := gen.structs[t]; ok {
+			return true
+		}
+		cType := gen.mapType(t)
+		if _, ok := gen.structs[cType]; ok {
+			return true
+		}
+		if gen.cTypeDefinitions[cType] && !strings.HasSuffix(cType, "*") &&
+			cType != "int" && cType != "float" && cType != "double" &&
+			cType != "bool" && cType != "char" && cType != "char*" && cType != "intptr_t" {
+			return true
+		}
+		return false
+	}
+	if isStructType(valueType) {
+		return gen.mapType(valueType), true
+	}
+	if child == nil {
+		return "", false
+	}
+	if child.Type == ahoy.NODE_IDENTIFIER {
+		for _, vars := range []map[string]string{gen.variables, gen.functionVars} {
+			if t, ok := vars[child.Value]; ok && isStructType(t) {
+				return gen.mapType(t), true
+			}
+		}
+	}
+	if child.Type == ahoy.NODE_OBJECT_LITERAL && child.Value != "" && isStructType(child.Value) {
+		return gen.mapType(child.Value), true
+	}
+	return "", false
+}
+
 func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 	defer func() { gen.inRetainingLiteral = false }()
 	gen.inRetainingLiteral = true
 	gen.arrayImpls = true
 	gen.lastArrayLiteralArena = false
-
-	// Create array with initial capacity
-	arrName := "arr_" + strconv.Itoa(gen.varCounter)
-	gen.varCounter++
 
 	// Check if we have an explicit type from context
 	var explicitElementType string
@@ -15817,194 +15906,65 @@ func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 		return
 	}
 
-	// Use simple C array initialization
-	gen.output.WriteString("({ ")
-	// Phase 5: route primitive (all-Value) arrays to the frame arena when
-	// routing is on. Element class is Value, so no frees are needed and the
-	// rewind reclaims the shell + data together.
+	// Non-empty literals build one AhoyArray from standard C compound
+	// literals. Each element expression is emitted exactly once; a helper owns
+	// the shell and copies the slot/type arrays.
 	gen.lastArrayLiteralArena = gen.arenaRouting && gen.arrayLiteralAllPrimitive(node)
-	var arrayAlloc string
+	arenaExpr := "NULL"
 	if gen.lastArrayLiteralArena {
-		arrayAlloc = "ahoy_arena_alloc(__ahoy_frame_arena, "
-	} else {
-		arrayAlloc = "malloc("
+		arenaExpr = "__ahoy_frame_arena"
 	}
-	gen.output.WriteString("AhoyArray* ")
-	gen.output.WriteString(arrName)
-	gen.output.WriteString(" = ")
-	gen.output.WriteString(arrayAlloc)
-	gen.output.WriteString("sizeof(AhoyArray)); ")
-	gen.output.WriteString(arrName)
-	gen.output.WriteString("->length = ")
-	gen.output.WriteString(strconv.Itoa(len(node.Children)))
-	gen.output.WriteString("; ")
-	gen.output.WriteString(arrName)
-	gen.output.WriteString("->capacity = ")
-	gen.output.WriteString(strconv.Itoa(len(node.Children)))
-	gen.output.WriteString("; ")
-	gen.output.WriteString(arrName)
-	gen.output.WriteString("->data = ")
-	gen.output.WriteString(arrayAlloc)
-	gen.output.WriteString(strconv.Itoa(len(node.Children)))
-	gen.output.WriteString(" * sizeof(intptr_t)); ")
-	gen.output.WriteString(arrName)
-	gen.output.WriteString("->types = ")
-	gen.output.WriteString(arrayAlloc)
-	gen.output.WriteString(strconv.Itoa(len(node.Children)))
-	gen.output.WriteString(" * sizeof(AhoyValueType)); ")
-
-	// Set typed/mixed flag - only typed if explicitly annotated
+	typedEnum := "AHOY_TYPE_INT"
 	if isTyped {
-		gen.output.WriteString(arrName)
-		gen.output.WriteString("->is_typed = 1; ")
-		gen.output.WriteString(arrName)
-		gen.output.WriteString("->element_type = ")
-		gen.output.WriteString(gen.getAhoyTypeEnum(elementType))
-		gen.output.WriteString("; ")
-	} else {
-		gen.output.WriteString(arrName)
-		gen.output.WriteString("->is_typed = 0; ")
+		typedEnum = gen.getAhoyTypeEnum(elementType)
 	}
-
-	// Check if array element type is a C struct or Ahoy struct (for typed arrays)
-	var elemCType string
-	var isElemStruct bool
-	if isTyped && elementType != "" {
-		elemCType = gen.mapType(elementType)
-		isCStruct := gen.cTypeDefinitions[elemCType] && !strings.HasSuffix(elemCType, "*") &&
-			elemCType != "int" && elemCType != "double" && elemCType != "char*" && elemCType != "bool"
-		isAhoyStruct := false
-		if !isCStruct {
-			if _, exists := gen.structs[elementType]; exists {
-				isAhoyStruct = true
-			} else if _, exists := gen.structs[elemCType]; exists {
-				isAhoyStruct = true
-			}
-		}
-		isElemStruct = isCStruct || isAhoyStruct
-	}
-
-	// Add elements - cast to intptr_t for pointer safety and track types
+	valueTypes := make([]string, len(node.Children))
 	for i, child := range node.Children {
-		valueType := gen.getValueType(child)
-		gen.output.WriteString(arrName)
-		gen.output.WriteString("->types[")
-		gen.output.WriteString(strconv.Itoa(i))
-		gen.output.WriteString("] = ")
-		gen.output.WriteString(gen.getAhoyTypeEnum(valueType))
-		gen.output.WriteString("; ")
+		valueTypes[i] = gen.getValueType(child)
+	}
 
-		// Special handling for floats - need to allocate heap memory
+	gen.output.WriteString("ahoy_array_from_values(")
+	gen.output.WriteString(arenaExpr)
+	gen.output.WriteString(", ")
+	if isTyped {
+		gen.output.WriteString("1, ")
+	} else {
+		gen.output.WriteString("0, ")
+	}
+	gen.output.WriteString(typedEnum)
+	gen.output.WriteString(", (intptr_t[]){")
+	for i, child := range node.Children {
+		if i > 0 {
+			gen.output.WriteString(", ")
+		}
+		valueType := valueTypes[i]
 		if valueType == "float" || valueType == "double" {
-			gen.output.WriteString(arrName)
-			gen.output.WriteString("->data[")
-			gen.output.WriteString(strconv.Itoa(i))
-			gen.output.WriteString("] = (intptr_t)({ double* __float_ptr_")
-			gen.output.WriteString(strconv.Itoa(gen.varCounter))
-			gen.output.WriteString(" = malloc(sizeof(double)); *__float_ptr_")
-			gen.output.WriteString(strconv.Itoa(gen.varCounter))
-			gen.output.WriteString(" = ")
-			gen.varCounter++
+			gen.output.WriteString("ahoy_float_box(0, ")
 			gen.generateNode(child)
-			gen.output.WriteString("; __float_ptr_")
-			gen.output.WriteString(strconv.Itoa(gen.varCounter - 1))
-			gen.output.WriteString("; }); ")
-		} else if isElemStruct {
-			// For structs (C or Ahoy), determine actual C type from element
-			actualCType := elemCType
-			if child.Type == ahoy.NODE_IDENTIFIER {
-				// Look up the variable's actual declared type
-				if varType, exists := gen.variables[child.Value]; exists {
-					actualCType = gen.mapType(varType)
-				} else if varType, exists := gen.functionVars[child.Value]; exists {
-					actualCType = gen.mapType(varType)
-				}
-			}
-
-			// For structs (C or Ahoy), allocate heap memory and copy the struct
-			gen.output.WriteString(arrName)
-			gen.output.WriteString("->data[")
-			gen.output.WriteString(strconv.Itoa(i))
-			gen.output.WriteString("] = (intptr_t)({ ")
-			gen.output.WriteString(actualCType)
-			gen.output.WriteString("* __struct_ptr_")
-			gen.output.WriteString(strconv.Itoa(gen.varCounter))
-			gen.output.WriteString(" = malloc(sizeof(")
-			gen.output.WriteString(actualCType)
-			gen.output.WriteString(")); *__struct_ptr_")
-			gen.output.WriteString(strconv.Itoa(gen.varCounter))
-			gen.output.WriteString(" = ")
-			gen.varCounter++
+			gen.output.WriteString(")")
+		} else if cType, ok := gen.literalStructCType(child, valueType); ok {
+			gen.output.WriteString("ahoy_box_struct(&(")
+			gen.output.WriteString(cType)
+			gen.output.WriteString("[]){")
 			gen.generateNode(child)
-			gen.output.WriteString("; __struct_ptr_")
-			gen.output.WriteString(strconv.Itoa(gen.varCounter - 1))
-			gen.output.WriteString("; }); ")
+			gen.output.WriteString("}[0], sizeof(")
+			gen.output.WriteString(cType)
+			gen.output.WriteString("))")
 		} else {
-			// Check if this element is a struct (even in untyped arrays)
-			isChildStruct := false
-			childCType := ""
-			if child.Type == ahoy.NODE_IDENTIFIER {
-				if varType, exists := gen.variables[child.Value]; exists {
-					childCType = gen.mapType(varType)
-					// Check if it's a known struct
-					if _, isStruct := gen.structs[varType]; isStruct {
-						isChildStruct = true
-					} else if _, isStruct := gen.structs[childCType]; isStruct {
-						isChildStruct = true
-					}
-				} else if varType, exists := gen.functionVars[child.Value]; exists {
-					childCType = gen.mapType(varType)
-					if _, isStruct := gen.structs[varType]; isStruct {
-						isChildStruct = true
-					} else if _, isStruct := gen.structs[childCType]; isStruct {
-						isChildStruct = true
-					}
-				}
-			} else if child.Type == ahoy.NODE_OBJECT_LITERAL && child.Value != "" {
-				// Object literal with type name
-				childCType = gen.mapType(child.Value)
-				if _, isStruct := gen.structs[child.Value]; isStruct {
-					isChildStruct = true
-				}
-			}
-
-			if isChildStruct && childCType != "" {
-				// Struct in untyped array - need to allocate heap memory
-				gen.output.WriteString(arrName)
-				gen.output.WriteString("->data[")
-				gen.output.WriteString(strconv.Itoa(i))
-				gen.output.WriteString("] = (intptr_t)({ ")
-				gen.output.WriteString(childCType)
-				gen.output.WriteString("* __struct_ptr_")
-				gen.output.WriteString(strconv.Itoa(gen.varCounter))
-				gen.output.WriteString(" = malloc(sizeof(")
-				gen.output.WriteString(childCType)
-				gen.output.WriteString(")); *__struct_ptr_")
-				gen.output.WriteString(strconv.Itoa(gen.varCounter))
-				gen.output.WriteString(" = ")
-				gen.varCounter++
-				gen.generateNode(child)
-				gen.output.WriteString("; __struct_ptr_")
-				gen.output.WriteString(strconv.Itoa(gen.varCounter - 1))
-				gen.output.WriteString("; }); ")
-			} else {
-				gen.output.WriteString(arrName)
-				gen.output.WriteString("->data[")
-				gen.output.WriteString(strconv.Itoa(i))
-				gen.output.WriteString("] = (intptr_t)")
-				gen.generateNode(child)
-				gen.output.WriteString("; ")
-			}
+			gen.output.WriteString("(intptr_t)")
+			gen.generateNode(child)
 		}
 	}
-
-	if gen.lastArrayLiteralArena {
-		gen.output.WriteString("ahoy_arena_array_register(")
-		gen.output.WriteString(arrName)
-		gen.output.WriteString(", __ahoy_frame_arena); ")
+	gen.output.WriteString("}, (AhoyValueType[]){")
+	for i, valueType := range valueTypes {
+		if i > 0 {
+			gen.output.WriteString(", ")
+		}
+		gen.output.WriteString(gen.getAhoyTypeEnum(valueType))
 	}
-	gen.output.WriteString(arrName)
-	gen.output.WriteString("; })")
+	gen.output.WriteString("}, ")
+	gen.output.WriteString(strconv.Itoa(len(node.Children)))
+	gen.output.WriteString(")")
 }
 
 // nameExpr returns the C expression for a variable reference. Accesses that
@@ -16151,21 +16111,25 @@ func (gen *CodeGenerator) isBufferVar(name string) bool {
 // (bounds-checked unless -fast or an lvalue context). elem is the lane:
 // "f32" reads float bits, "int" reads int32.
 func (gen *CodeGenerator) generateBufferRead(node *ahoy.ASTNode, objExpr string, arrayName string, elem string) {
-	cStruct := bufferCStruct(elem)
 	// A hoisted loop guard (see collectProvableBuffers) already proved this
 	// exact index in range for this buffer; emit the unchecked load.
 	if gen.enableBoundsChecking && !gen.skipBoundsCheck && !gen.rangeProvesBuffer(arrayName, node.Children[0]) {
-		gen.output.WriteString("({ ")
-		gen.output.WriteString("int __idx = ")
-		gen.generateNode(node.Children[0])
-		gen.output.WriteString("; ")
-		gen.output.WriteString(cStruct)
-		gen.output.WriteString("* __b = ")
+		helper := "ahoy_buffer_f32_get"
+		if elem == "int" {
+			helper = "ahoy_buffer_i32_get"
+		}
+		gen.output.WriteString(helper)
+		gen.output.WriteString("(")
 		gen.output.WriteString(objExpr)
-		gen.output.WriteString("; ")
-		gen.output.WriteString("if (__idx < 0 || __idx >= __b->length) ")
-		gen.emitBoundsFail("Buffer bounds violation", "Buffer", arrayName, strconv.Itoa(node.Line), "__idx", "__b->length")
-		gen.output.WriteString("__b->data[__idx]; })")
+		gen.output.WriteString(", ")
+		gen.generateNode(node.Children[0])
+		gen.output.WriteString(", \"")
+		gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+		gen.output.WriteString("\", ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString(", \"")
+		gen.output.WriteString(escapeCFilename(arrayName))
+		gen.output.WriteString("\")")
 		return
 	}
 	gen.output.WriteString(objExpr)
@@ -16898,17 +16862,17 @@ func (gen *CodeGenerator) generateChainedArrayAccess(node *ahoy.ASTNode) {
 		if arrayType == "buffer[f32]" || strings.HasPrefix(arrayType, "buffer[") {
 			// Buffer field index: bounds-checked lane load (unless -fast).
 			elemB := bufferElemOf(arrayType)
-			cStructB := bufferCStruct(elemB)
 			if gen.enableBoundsChecking && !gen.skipBoundsCheck {
-				gen.output.WriteString("({ int __idx = ")
-				gen.generateNode(outerIndex)
-				gen.output.WriteString("; ")
-				gen.output.WriteString(cStructB)
-				gen.output.WriteString("* __b = ")
+				helper := "ahoy_buffer_f32_get"
+				if elemB == "int" {
+					helper = "ahoy_buffer_i32_get"
+				}
+				gen.output.WriteString(helper)
+				gen.output.WriteString("(")
 				gen.generateNode(innerAccess)
-				gen.output.WriteString("; if (__idx < 0 || __idx >= __b->length) ")
-				gen.emitBoundsFail("Buffer bounds violation", "", "", "0", "__idx", "__b->length")
-				gen.output.WriteString("__b->data[__idx]; })")
+				gen.output.WriteString(", ")
+				gen.generateNode(outerIndex)
+				gen.output.WriteString(", \"\", 0, \"\")")
 				return
 			}
 			gen.output.WriteString("(")
@@ -20572,54 +20536,46 @@ func (gen *CodeGenerator) generateDefaultValue(node *ahoy.ASTNode) string {
 			return builder.String()
 		}
 	case ahoy.NODE_ARRAY_LITERAL:
-		// Generate array literal inline
+		// Default array values also use the standard helper. Compound literals
+		// keep the expression form valid in struct initializers.
 		var builder strings.Builder
-		dictName := "arr_" + strconv.Itoa(gen.dictCounter)
-		gen.dictCounter++
-		builder.WriteString("({ AhoyArray* ")
-		builder.WriteString(dictName)
-		builder.WriteString(" = malloc(sizeof(AhoyArray)); ")
-		builder.WriteString(dictName)
-		builder.WriteString("->length = 0; ")
-		builder.WriteString(dictName)
-		builder.WriteString("->capacity = 0; ")
-		builder.WriteString(dictName)
-		builder.WriteString("->data = malloc(0 * sizeof(intptr_t)); ")
-		builder.WriteString(dictName)
-		builder.WriteString("->types = malloc(0 * sizeof(AhoyValueType)); ")
-		builder.WriteString(dictName)
-		builder.WriteString("->is_typed = 0; ")
-		for _, elem := range node.Children {
-			builder.WriteString("ahoy_array_push(")
-			builder.WriteString(dictName)
-			builder.WriteString(", ")
-			valueType := gen.inferType(elem)
+		valueTypes := make([]string, len(node.Children))
+		for i, elem := range node.Children {
+			valueTypes[i] = gen.inferType(elem)
+		}
+		builder.WriteString("ahoy_array_from_values(NULL, 0, AHOY_TYPE_INT, (intptr_t[]){")
+		for i, elem := range node.Children {
+			if i > 0 {
+				builder.WriteString(", ")
+			}
+			valueType := valueTypes[i]
 			if valueType == "float" || valueType == "double" {
-				// Ahoy arrays store floats as heap double*, matching the
-				// runtime and the normal array-literal path. A plain
-				// (intptr_t)1.5 truncated the value and later crashed
-				// print_array_helper when it dereferenced address 0x1.
-				floatVar := "__fp_" + strconv.Itoa(gen.dictCounter)
-				gen.dictCounter++
-				builder.WriteString("(intptr_t)({ double* ")
-				builder.WriteString(floatVar)
-				builder.WriteString(" = malloc(sizeof(double)); *")
-				builder.WriteString(floatVar)
-				builder.WriteString(" = ")
+				builder.WriteString("ahoy_float_box(0, ")
 				builder.WriteString(gen.generateDefaultValue(elem))
-				builder.WriteString("; ")
-				builder.WriteString(floatVar)
-				builder.WriteString("; })")
+				builder.WriteString(")")
+			} else if cType, ok := gen.literalStructCType(elem, valueType); ok {
+				builder.WriteString("ahoy_box_struct(&(")
+				builder.WriteString(cType)
+				builder.WriteString("[]){")
+				builder.WriteString(gen.generateDefaultValue(elem))
+				builder.WriteString("}[0], sizeof(")
+				builder.WriteString(cType)
+				builder.WriteString("))")
 			} else {
 				builder.WriteString("(intptr_t)")
 				builder.WriteString(gen.generateDefaultValue(elem))
 			}
-			builder.WriteString(", ")
-			builder.WriteString(gen.getAhoyTypeEnum(valueType))
-			builder.WriteString("); ")
 		}
-		builder.WriteString(dictName)
-		builder.WriteString("; })")
+		builder.WriteString("}, (AhoyValueType[]){")
+		for i, valueType := range valueTypes {
+			if i > 0 {
+				builder.WriteString(", ")
+			}
+			builder.WriteString(gen.getAhoyTypeEnum(valueType))
+		}
+		builder.WriteString("}, ")
+		builder.WriteString(strconv.Itoa(len(node.Children)))
+		builder.WriteString(")")
 		return builder.String()
 	case ahoy.NODE_DICT_LITERAL:
 		// Generate dict literal inline
