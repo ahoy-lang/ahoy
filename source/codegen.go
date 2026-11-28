@@ -20433,7 +20433,17 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	// fields whose generated default actually allocates — strings with a
 	// static "" default and borrowed pointers stay untouched.
 	for _, f := range structInfo.Fields {
-		if !strings.Contains(f.DefaultValue, "malloc(") {
+		// Defaults are emitted as C expressions. An empty array default is
+		// ahoy_array_new_shell(NULL, ...) which mallocs its shell and data;
+		// checking only for the literal "malloc(" misses every one of them.
+		dv := f.DefaultValue
+		allocatesDefault := strings.Contains(dv, "malloc(") ||
+			strings.Contains(dv, "strdup(") ||
+			strings.Contains(dv, "ahoy_array_new_shell(") ||
+			strings.Contains(dv, "ahoy_array_from_values(") ||
+			strings.Contains(dv, "ahoy_buffer_new(") ||
+			strings.Contains(dv, "ahoy_dict_new(")
+		if !allocatesDefault {
 			continue
 		}
 		fieldExpr := "p->" + f.Name
