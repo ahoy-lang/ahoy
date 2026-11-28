@@ -909,6 +909,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("    AHOY_TYPE_CHAR,\n")
 	gen.header.WriteString("    AHOY_TYPE_STRUCT\n")
 	gen.header.WriteString("} AhoyValueType;\n\n")
+	gen.header.WriteString("intptr_t ahoy_float_box(intptr_t slot, double value);\n\n")
 
 	gen.header.WriteString(gen.getHashMapDeclarations())
 	gen.header.WriteString("\n")
@@ -935,6 +936,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("    AhoyValueType element_type;\n")
 		gen.header.WriteString("};\n\n")
 		gen.header.WriteString("intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int line, const char* name);\n")
+		gen.header.WriteString("AhoyArray* ahoy_array_new_shell(AhoyArena* arena, int typed, AhoyValueType element_type, int length, int capacity);\n")
 		gen.header.WriteString("void ahoy_arena_array_register(AhoyArray* arr, AhoyArena* arena);\n")
 		gen.header.WriteString("void ahoy_arena_array_unregister(AhoyArray* arr);\n")
 		gen.header.WriteString("AhoyArena* ahoy_arena_array_arena(AhoyArray* arr);\n")
@@ -1555,6 +1557,47 @@ intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int l
 }
 `
 	}
+	src += `
+// Heap-boxed float stored in an intptr_t slot. A zero slot allocates a new
+// box; an existing slot is updated in place, preserving the old behavior of
+// the inline statement expression without a GNU extension.
+intptr_t ahoy_float_box(intptr_t slot, double value) {
+    double* box = (double*)slot;
+    if (box == NULL) {
+        box = (double*)malloc(sizeof(double));
+        if (box == NULL) return 0;
+    }
+    *box = value;
+    return (intptr_t)box;
+}
+
+// Empty array shell, optionally arena-owned. The old emitter opened a GNU
+// statement expression just to initialize five fields and return the shell.
+AhoyArray* ahoy_array_new_shell(AhoyArena* arena, int typed, AhoyValueType element_type, int length, int capacity) {
+    AhoyArray* a;
+    if (arena != NULL) a = (AhoyArray*)ahoy_arena_alloc(arena, sizeof(AhoyArray));
+    else a = (AhoyArray*)malloc(sizeof(AhoyArray));
+    if (a == NULL) return NULL;
+    a->length = length;
+    a->capacity = capacity;
+    if (capacity > 0) {
+        if (arena != NULL) {
+            a->data = (intptr_t*)ahoy_arena_alloc(arena, (size_t)capacity * sizeof(intptr_t));
+            a->types = (AhoyValueType*)ahoy_arena_alloc(arena, (size_t)capacity * sizeof(AhoyValueType));
+        } else {
+            a->data = (intptr_t*)malloc((size_t)capacity * sizeof(intptr_t));
+            a->types = (AhoyValueType*)malloc((size_t)capacity * sizeof(AhoyValueType));
+        }
+    } else {
+        a->data = NULL;
+        a->types = NULL;
+    }
+    a->is_typed = typed;
+    a->element_type = element_type;
+    if (arena != NULL) ahoy_arena_array_register(a, arena);
+    return a;
+}
+`
 	src += `
 // Dynamic Array Implementation
 typedef struct {
@@ -4700,7 +4743,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 					// AHOY_TYPE_FLOAT elements as double*. A numeric cast stored
 					// 4.25 as 4, and the next read dereferenced address 4.
 					if gen.enableBoundsChecking {
-						gen.output.WriteString("__arr->data[__idx] = (intptr_t)({ double* __fp = (double*)(intptr_t)__arr->data[__idx]; if (!__fp) __fp = malloc(sizeof(double)); *__fp = ")
+						gen.output.WriteString("__arr->data[__idx] = ahoy_float_box(__arr->data[__idx], ")
 					} else {
 						if needsArrayCast {
 							gen.output.WriteString("((AhoyArray*)")
@@ -4711,10 +4754,10 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 							gen.output.WriteString("->data[")
 						}
 						gen.generateNode(indexNode)
-						gen.output.WriteString("] = (intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = ")
+						gen.output.WriteString("] = ahoy_float_box(0, ")
 					}
 					gen.generateNode(valueNode)
-					gen.output.WriteString("; __fp; });")
+					gen.output.WriteString(");")
 				} else if cType == "char*" {
 					// For strings, store as pointer. An owned-read element
 					// is duplicated so the slot survives the source array.
@@ -11868,30 +11911,23 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// the way a fixed 256-byte buffer would. This is the user-level
 		// replacement for C variadic snprintf: Ahoy has no direct variadic
 		// C-call syntax, so all formatted building goes through here.
-		// NOTE: arguments with side effects (calls) evaluate twice
-		// (size probe + format); bind them first (`t: foo||` then
-		// `format|"%d", t|`). Pure values (vars, literals) are unaffected.
+		// NOTE: arguments with side effects used to evaluate twice (size
+		// probe + format). ahoy_owned_sprintf does the sizing internally,
+		// so the code generator emits each argument exactly once.
 		if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_STRING {
 			formatStr := node.Children[0].Value
 			args := node.Children[1:]
 
 			processedFormat, processedArgs := gen.processFormatString(formatStr, args)
 
-			gen.output.WriteString("({ int __fmt_n = snprintf(NULL, 0, \"")
+			gen.output.WriteString("ahoy_owned_sprintf(\"")
 			gen.output.WriteString(processedFormat)
 			gen.output.WriteString("\"")
 			for _, arg := range processedArgs {
 				gen.output.WriteString(", ")
 				gen.generateNode(arg)
 			}
-			gen.output.WriteString("); char* __fmt_b = malloc(__fmt_n + 1); snprintf(__fmt_b, __fmt_n + 1, \"")
-			gen.output.WriteString(processedFormat)
-			gen.output.WriteString("\"")
-			for _, arg := range processedArgs {
-				gen.output.WriteString(", ")
-				gen.generateNode(arg)
-			}
-			gen.output.WriteString("); __fmt_b; })")
+			gen.output.WriteString(")")
 		} else {
 			// Non-literal format: fall back to empty string (checker flags it).
 			gen.output.WriteString("ahoy_string_dup(\"\")")
@@ -14022,9 +14058,9 @@ func (gen *CodeGenerator) generateSoaPush(object *ahoy.ASTNode, recvType string,
 		cElem := gen.mapType(elem)
 		switch cElem {
 		case "double", "float":
-			gen.output.WriteString("(intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = (double)(")
+			gen.output.WriteString("ahoy_float_box(0, (double)(")
 			gen.generateNode(arg)
-			gen.output.WriteString("); __fp; })")
+			gen.output.WriteString("))")
 		case "char*":
 			gen.output.WriteString("(intptr_t)strdup(")
 			gen.generateNode(arg)
@@ -14890,9 +14926,9 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 					// AHOY_TYPE_FLOAT elements as double* (same as dicts).
 					argValueType := gen.inferType(arg)
 					if methodName == "push" && (argValueType == "float" || argValueType == "double") {
-						gen.output.WriteString("(intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = ")
+						gen.output.WriteString("ahoy_float_box(0, ")
 						gen.generateNodeInternal(arg, false)
-						gen.output.WriteString("; __fp; })")
+						gen.output.WriteString(")")
 					} else {
 						gen.output.WriteString("(intptr_t)")
 
@@ -15754,6 +15790,27 @@ func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 		elementType = explicitElementType
 	}
 
+	// An empty literal only allocates a zero-filled shell. The helper avoids a
+	// GNU statement expression and is valid in any expression context.
+	if len(node.Children) == 0 {
+		gen.lastArrayLiteralArena = gen.arenaRouting && gen.arrayLiteralAllPrimitive(node)
+		gen.output.WriteString("ahoy_array_new_shell(")
+		if gen.lastArrayLiteralArena {
+			gen.output.WriteString("__ahoy_frame_arena")
+		} else {
+			gen.output.WriteString("NULL")
+		}
+		gen.output.WriteString(", ")
+		if isTyped {
+			gen.output.WriteString("1, ")
+			gen.output.WriteString(gen.getAhoyTypeEnum(elementType))
+		} else {
+			gen.output.WriteString("0, AHOY_TYPE_INT")
+		}
+		gen.output.WriteString(", 0, 0)")
+		return
+	}
+
 	// Use simple C array initialization
 	gen.output.WriteString("({ ")
 	// Phase 5: route primitive (all-Value) arrays to the frame arena when
@@ -16429,9 +16486,9 @@ func (gen *CodeGenerator) generateViewWriteExpr(objExpr, name, viewType string, 
 	case cElem == "double" || cElem == "float":
 		gen.output.WriteString("if (__v.kind == " + flatKind + ") { ((" + flatCast + "*)__v.data)[__v.start + __idx] = (" + flatCast + ")(")
 		gen.generateNode(valueNode)
-		gen.output.WriteString("); } else { ((intptr_t*)__v.arr->data)[__v.start + __idx] = (intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = (double)(")
+		gen.output.WriteString("); } else { ((intptr_t*)__v.arr->data)[__v.start + __idx] = ahoy_float_box(0, (double)(")
 		gen.generateNode(valueNode)
-		gen.output.WriteString("); __fp; }); }")
+		gen.output.WriteString(")); }")
 	case cElem == "char*":
 		gen.output.WriteString("if (__v.kind == AHOY_VIEW_STR) { char** __d = (char**)__v.data; char* __ahoy_nv = strdup(")
 		gen.generateNode(valueNode)
@@ -16966,9 +17023,9 @@ func (gen *CodeGenerator) generateChainedArrayAssignment(node *ahoy.ASTNode) {
 		gen.generateNode(innerAccess)
 		gen.output.WriteString(")->data[")
 		gen.generateNode(outerIndex)
-		gen.output.WriteString("] = (intptr_t)({ double* __fp = malloc(sizeof(double)); *__fp = ")
+		gen.output.WriteString("] = ahoy_float_box(0, ")
 		gen.generateNode(valueNode)
-		gen.output.WriteString("; __fp; });\n")
+		gen.output.WriteString(");\n")
 		return
 	}
 	{
