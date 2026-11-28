@@ -73,11 +73,20 @@ func isTCCValid(dir string) bool {
 		}
 		return true
 	case "windows":
-		tccBin := filepath.Join(dir, "windows", "tcc.exe")
-		if _, err := os.Stat(tccBin); err != nil {
-			return false
+		// The official 0.9.27 win32 binary ships both a 32-bit-target
+		// tcc.exe and an x86-64-target x86_64-win32-tcc.exe (the latter is
+		// a PE32 host exe that runs under WoW64). Either is enough for
+		// debug builds; GetEmbeddedTCCPath picks one matching GOARCH.
+		candidates := []string{
+			filepath.Join(dir, "windows", "tcc.exe"),
+			filepath.Join(dir, "windows", "x86_64-win32-tcc.exe"),
 		}
-		return true
+		for _, bin := range candidates {
+			if _, err := os.Stat(bin); err == nil {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -141,7 +150,17 @@ func GetEmbeddedTCCPath() (string, []string, error) {
 		return tccPath, tccArgs, nil
 
 	case "windows":
-		tccPath := filepath.Join(tccDir, "windows", "tcc.exe")
+		// Prefer the x86-64 target compiler on amd64; fall back to the
+		// 32-bit-target tcc.exe (it also runs on 64-bit Windows) when an
+		// older extracted cache lacks the x86-64 binary.
+		name := "tcc.exe"
+		if runtime.GOARCH != "386" {
+			name = "x86_64-win32-tcc.exe"
+		}
+		tccPath := filepath.Join(tccDir, "windows", name)
+		if _, err := os.Stat(tccPath); err != nil {
+			tccPath = filepath.Join(tccDir, "windows", "tcc.exe")
+		}
 		tccArgs := []string{"-B" + filepath.Join(tccDir, "windows")}
 		return tccPath, tccArgs, nil
 

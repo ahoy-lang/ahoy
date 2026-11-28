@@ -203,16 +203,24 @@ var keywords = map[string]TokenType{
 
 // Tokenize converts source code into tokens
 func Tokenize(input string) []Token {
-	lines := strings.Split(input, "\n")
+	lineCount := strings.Count(input, "\n") + 1
 	// Pre-allocate the token slice. Bell's engine+demos measure ~7.5 tokens
 	// per non-empty line; 20/line over-allocated by ~2.7x (34MB vs 12MB for
 	// 34.6k lines) and the resulting GC scanning showed up as a large share
 	// of Tokenize's profile. Eight keeps the common case exact and lets the
 	// append path grow the rare dense lines.
-	tokens := make([]Token, 0, len(lines)*8)
+	tokens := make([]Token, 0, lineCount*8)
 	indentStack := []int{0}
 
-	for lineNum, line := range lines {
+	lineOffset := 0
+	for lineNum := 0; lineOffset <= len(input); lineNum++ {
+		line := input[lineOffset:]
+		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+			line = line[:nl]
+			lineOffset += nl + 1
+		} else {
+			lineOffset = len(input) + 1
+		}
 		trimmed := trimLineSpace(line)
 		if trimmed == "" {
 			continue

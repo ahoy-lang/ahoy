@@ -41,9 +41,46 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 		"pid_alive": "pid_alive", "kill": "proc_kill",
 		"open_folder": "open_folder", "errno": "errno",
 		"errno_str": "errno_str", "exit": "exit",
+		// command line (captured from the generated C main)
+		"argc": "argc", "argv": "argv",
 	},
 	"rand": {
 		"int": "rand", "rand_int": "rand", "range": "rand_range",
+	},
+	// Bump arenas for compiler-shaped programs (token/node arenas, scope
+	// marks, bulk reset). The runtime is the same one the generated program
+	// uses for frame/scene temporaries; these calls hand a handle to it.
+	"arena": {
+		"compiler":   "compiler_arena",
+		"new":        "arena_new",
+		"alloc":      "arena_alloc",
+		"calloc":     "arena_calloc",
+		"realloc":    "arena_realloc",
+		"reset":      "arena_reset",
+		"destroy":    "arena_destroy",
+		"mark":       "arena_mark",
+		"rewind":     "arena_rewind",
+		"high_water": "arena_high_water",
+	},
+	// Go-style command-line flags for tools written in Ahoy. Define them,
+	// call parse(), then read them by name.
+	"flags": {
+		"str": "flags_str",
+		// Ahoy reserves `int`, `bool` and `float` as type keywords, so the
+		// namespace spellings use longer names; the bare builtins keep the
+		// short canonical forms (flags_int, flags_bool, flags_float).
+		"integer":   "flags_int",
+		"boolean":   "flags_bool",
+		"number":    "flags_float",
+		"parse":     "flags_parse",
+		"get_str":   "flags_get_str",
+		"get_int":   "flags_get_int",
+		"get_bool":  "flags_get_bool",
+		"get_float": "flags_get_float",
+		"arg":       "flags_arg",
+		"narg":      "flags_narg",
+		"args":      "flags_args",
+		"usage":     "flags_usage",
 	},
 	// Ungrouped built-ins: useful, but not so common that they need a bare
 	// name in every file. The std prefix keeps the global namespace clear and
@@ -104,7 +141,7 @@ func StdlibNamespaceMembers(ns string) map[string]string {
 
 // StdlibNamespaces lists the namespaces in a stable order for tooling.
 func StdlibNamespaces() []string {
-	return []string{"math", "time", "file", "os", "rand", "std"}
+	return []string{"math", "time", "file", "os", "rand", "arena", "flags", "std"}
 }
 
 // StdlibNamespaceFromNode reconstructs a dotted namespace path from an

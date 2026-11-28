@@ -209,7 +209,7 @@ func validateSemanticsWithTokens(tokens []ahoy.Token, filePath string, programNa
 	// False positive: the editor's type index goes stale for symbols recently
 	// added to the ahoy module. `gopls check package.go`, `go build -a` and
 	// `go vet` all pass on this call, and source/semantics_test.go covers it.
-	_, diagnostics = ahoy.ParseLintWithPathInProgramTypes(tokens, filePath, programNames, programMethods, programStructs, programEnums)
+	diagnostics = ahoy.ValidateSemanticsWithPathInProgramTypes(tokens, filePath, programNames, programMethods, programStructs, programEnums)
 	return diagnostics
 }
 
@@ -296,7 +296,16 @@ func (pm *PackageManager) LoadPackageFromFile(mainFilePath string) (*Package, er
 		wg.Add(1)
 		go func(fp string, idx int) {
 			defer wg.Done()
-			pf, err := pm.LoadFile(fp)
+			var pf *PackageFile
+			var err error
+			if filepath.Clean(fp) == filepath.Clean(mainFilePath) {
+				// The entry file was loaded above to discover the program name.
+				// Reuse that parse instead of tokenizing/parsing it again with the
+				// rest of the directory on cold builds (where -cache is off).
+				pf = mainFile
+			} else {
+				pf, err = pm.LoadFile(fp)
+			}
 			mu.Lock()
 			resultSlice[idx] = &fileResult{file: pf, err: err, path: fp, index: idx}
 			mu.Unlock()

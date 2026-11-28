@@ -423,7 +423,8 @@ type Parser struct {
 	pos                 int
 	astChunks           []*astChunk // chunked storage for parser AST nodes
 	astChunk            *astChunk
-	inFunctionCall      int // Depth counter for nested function calls
+	recycleAST          bool // lint-only parser whose AST is discarded after checking
+	inFunctionCall      int  // Depth counter for nested function calls
 	inArrayLiteral      bool
 	inObjectLiteral     bool
 	inDictLiteral       bool
@@ -515,6 +516,12 @@ const astChunkSize = 1024
 func (p *Parser) newNode(n ASTNode) *ASTNode {
 	if p.astChunk == nil || p.astChunk.used == len(p.astChunk.nodes) {
 		c := &astChunk{nodes: make([]ASTNode, astChunkSize)}
+		if p.recycleAST {
+			if pooled := getLintASTChunk(); pooled != nil {
+				c = pooled
+				c.used = 0
+			}
+		}
 		p.astChunks = append(p.astChunks, c)
 		p.astChunk = c
 	}

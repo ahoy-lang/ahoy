@@ -143,9 +143,12 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 				tccArgs = []string{"-B" + filepath.Join(ahoyDir, "tcc", "linux")}
 			case "windows":
 				if runtime.GOARCH == "386" {
-					tccPath = filepath.Join(ahoyDir, "tcc", "windows", "i386-win32-tcc.exe")
-				} else {
 					tccPath = filepath.Join(ahoyDir, "tcc", "windows", "tcc.exe")
+				} else {
+					tccPath = filepath.Join(ahoyDir, "tcc", "windows", "x86_64-win32-tcc.exe")
+					if _, err := os.Stat(tccPath); err != nil {
+						tccPath = filepath.Join(ahoyDir, "tcc", "windows", "tcc.exe")
+					}
 				}
 				tccArgs = []string{"-B" + filepath.Join(ahoyDir, "tcc", "windows")}
 			default:
@@ -1962,6 +1965,7 @@ func main() {
 		SourceFile:   sourceFile,
 		AbsPath:      absPath,
 		OutputName:   *outputNameFlag,
+		OutputDir:    *outputDirFlag,
 		Target:       *targetFlag,
 		Inc:          *incFlag,
 		Run:          *runFlag,
@@ -1969,6 +1973,8 @@ func main() {
 		HotReload:    *hotReloadFlag,
 		ColdReload:   *coldReloadFlag,
 		Sea:          *seaFlag,
+		TokenPass:    *tokenPassFlag,
+		Race:         *raceFlag,
 		Release:      *releaseFlag,
 		ShowLeaks:    *debugFlag,
 		Fast:         *fastFlag,

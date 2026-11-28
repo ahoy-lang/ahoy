@@ -1,7 +1,9 @@
 package ahoy
 
 import (
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -98,5 +100,42 @@ func TestBalancedBlocksReportNothing(t *testing.T) {
 	_, errs := ParseLintWithPath(Tokenize(src), "test.ahoy")
 	if got := closeErrors(errs); len(got) != 0 {
 		t.Fatalf("want no unclosed-block errors, got %v", got)
+	}
+}
+
+func TestValidateSemanticsMatchesParseLint(t *testing.T) {
+	tokens := Tokenize(syntaxOnlySrc)
+	ast, want := ParseLintWithPath(tokens, "test.ahoy")
+	if !hasUndefinedError(want) {
+		t.Fatalf("test source did not produce the expected diagnostic: %v", want)
+	}
+	got := ValidateSemanticsWithPathInProgramTypes(tokens, "test.ahoy", nil, nil, nil, nil)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("discarding validation diagnostics = %#v; want %#v", got, want)
+	}
+	// Public ASTs must remain valid after the discarding validator reuses its
+	// own chunk pool.
+	if ast == nil || ast.Type != NODE_PROGRAM || len(ast.Children) != 2 || ast.Children[1].Value != "main" {
+		t.Fatalf("public AST was invalidated by validation: %+v", ast)
+	}
+}
+
+func TestValidateSemanticsConcurrentPoolUse(t *testing.T) {
+	const workers = 8
+	results := make([][]ParseError, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tokens := Tokenize(syntaxOnlySrc)
+			results[idx] = ValidateSemanticsWithPathInProgramTypes(tokens, "test.ahoy", nil, nil, nil, nil)
+		}(i)
+	}
+	wg.Wait()
+	for i, got := range results {
+		if !hasUndefinedError(got) {
+			t.Fatalf("worker %d lost diagnostics: %v", i, got)
+		}
 	}
 }

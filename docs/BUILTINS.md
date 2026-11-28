@@ -179,3 +179,85 @@ write a loop instead.
 `read_json|path|` and `write_json|path, data|` return `(value, error)`
 with `null` for ok — the `(T, err)` convention every fallible function
 should follow. See `docs/ERROR_HANDLING.md`.
+
+## Command line
+
+The generated C `main` has the normal signature, and copies its arguments
+into process globals before any Ahoy code runs. Both bare and `os.*` forms
+work from any function, not just `main`:
+
+```
+n: int = argc()          ? same as os.argc()
+a: string = argv(0)      ? same as os.argv(0)
+```
+
+`argc()` is the number of arguments (including the program name) and
+`argv(i)` is argument `i` as a **borrowed** string: it is never allocated
+or freed by Ahoy, so do not `free` it or append to it in place. Out-of-range
+indices and null slots yield `""`. This makes command-line tools (compilers,
+linters, asset packers) possible without a C entry shim.
+
+## Flags (Go-style CLI flags)
+
+For command-line tools, declare flags, parse once, then read them by name.
+The parse state lives in C helper state, so no mutable Ahoy global is
+needed (which matters because spawned tasks cannot write globals):
+
+```
+flags.str("input", "", "input file")
+flags.integer("count", 1, "how many")       ? `flags.int` is a type keyword
+flags.boolean("verbose", false, "verbose")  ? `flags.bool` is a type keyword
+flags.number("scale", 1.0, "scale")         ? `flags.float` is a type keyword
+ok: bool = flags.parse()                    ? false on -h/--help or a bad flag
+path: string = flags.get_str("input")
+count: int = flags.get_int("count")
+verbose: bool = flags.get_bool("verbose")
+scale: float = flags.get_float("scale")
+first: string = flags.arg(0)                ? first positional argument
+rest: array[string] = flags.args()          ? all positional args (fresh)
+help: string = flags.usage()                ? usage text (fresh)
+```
+
+Both `-name value` / `--name=value` and bare `-boolean_flag` forms work;
+`--` ends flag parsing. `-h` / `--help` prints usage and returns false from
+`flags.parse()` so the program decides whether to exit. Unknown flags and
+missing/invalid values also return false and print a diagnostic. Getters
+work with the bare names too (`flags_get_str`, `flags_parse`, ...).
+
+`flags.get_str` and `flags.arg` are borrowed (do not free); `flags.args`
+and `flags.usage` are fresh copies the caller owns. Call every declaration
+before `flags.parse()` — a flag registered afterwards keeps its default.
+Call `flags.parse()` explicitly when you care about the return value; the
+getters and positional accessors parse automatically as a convenience.
+
+## Compiler arenas
+
+For token/node trees and other compiler data, Ahoy exposes the same bump
+allocator the language runtime uses for frame/scene temporaries, through
+small integer handles:
+
+```
+h: int = compiler_arena()               ? program-wide arena, slot 0
+h2: int = arena.new(1 << 20)             ? private arena with 1 MiB blocks
+p: intptr_t = arena_alloc(h, 64)         ? 16-byte aligned bump allocation
+ptr_set_i32(p, 0, 42)                    ? write it with the ptr_* builtins
+m: int = arena.mark(h)                   ? scope-style position
+arena_rewind(h, m)                       ? drop everything allocated since mark
+arena_reset(h)                           ? drop everything at once
+hw: int = arena.high_water(h)            ? peak live bytes, for diagnostics
+arena.destroy(h2)                        ? private arena memory released
+```
+
+`arena_alloc`, `arena_calloc` and `arena_realloc` return `intptr_t`-sized
+opaque pointers; declare the receiving local as `intptr_t` so it is not
+narrowed to 32 bits. The `arena.*` namespace is a spelling alias for the
+bare names (`arena.alloc` == `arena_alloc`, and so on). Each arena has a
+fixed handle table, and a rewind consumes its mark so stale marks cannot
+be replayed after a reset. `arena_destroy` never destroys slot 0 — the
+compiler arena is meant to be reset between compiles and reused. The
+handle and mark tables are thread-local, so each worker gets its own
+compiler arena; do not pass a handle into a spawned task.
+
+Everything allocated in an arena dies in one `arena_reset` (or with the
+private arena's `arena_destroy`), so a compiler can free an entire AST or
+token stream without per-node bookkeeping or task-visible global state.

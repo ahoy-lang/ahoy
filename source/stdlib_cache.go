@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -136,12 +137,127 @@ func generateStdlibCFile() string {
 		writeCMethodDoc(&sb, fn)
 	}
 
+	// Most builtins have no StdlibFunc.Code: their C is emitted on demand
+	// by codegen.go. Re-run those emitters into a private buffer and append
+	// the real bodies here, with markers so the LSP can jump to them.
+	sb.WriteString("/* =============================================================================\n")
+	sb.WriteString(" * ON-DEMAND C HELPERS (emitted by codegen for programs that call them)\n")
+	sb.WriteString(" * ============================================================================= */\n\n")
+	sb.WriteString(annotateCHelpers(generatedHelpersForReference()))
+
 	sb.WriteString("/* =============================================================================\n")
 	sb.WriteString(" * END OF AHOY STANDARD LIBRARY\n")
 	sb.WriteString(" * ============================================================================= */\n\n")
 	sb.WriteString("#endif /* AHOY_STDLIB_H */\n")
 
 	return sb.String()
+}
+
+// Names passed to the codegen helper emitters when building the C reference.
+// Every builtin the compiler can emit on demand is included so F12 reaches
+// the real implementation instead of a stub in the .ahoy signature file.
+var referenceFSBuiltins = []string{
+	"path_join", "path_parent", "path_name", "path_ends_with",
+	"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
+	"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
+	"fs_read_text", "fs_read_bytes", "fs_write_bytes", "exec_capture",
+	"bytes_to_string", "string_to_bytes", "shell_quote", "clipboard_set",
+	"env_get", "ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
+	"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
+	"clock_string", "clock_ms", "cwd", "exe_dir",
+	"spawn_detached", "pid_alive", "proc_kill", "open_folder",
+	"argc", "argv",
+	"compiler_arena", "arena_new", "arena_alloc", "arena_calloc",
+	"arena_realloc", "arena_reset", "arena_destroy", "arena_mark",
+	"arena_rewind", "arena_high_water",
+	"flags_str", "flags_int", "flags_bool", "flags_float", "flags_parse",
+	"flags_get_str", "flags_get_int", "flags_get_bool", "flags_get_float",
+	"flags_arg", "flags_narg", "flags_args", "flags_usage",
+}
+
+var referenceMathBuiltins = []string{
+	"abs", "min", "max", "clamp", "lerp", "sign", "floor", "ceil",
+	"round", "sqrt", "pow", "hypot", "mod", "sin", "cos", "tan",
+	"asin", "acos", "atan", "atan2", "fmod", "ln", "exp",
+	"rect_contains", "rect_intersects",
+}
+
+var referenceSBBuiltins = []string{
+	"sb_new", "sb_add", "sb_add_int", "sb_add_float", "sb_text",
+	"sb_length", "sb_clear", "sb_free", "sb_save",
+}
+
+func boolSet(names []string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, name := range names {
+		m[name] = true
+	}
+	return m
+}
+
+// generatedHelpersForReference reuses the exact emitters that build real
+// programs, so the C reference cannot drift from what ahoy-bin generates.
+func generatedHelpersForReference() string {
+	gen := &CodeGenerator{
+		includes:        make(map[string]bool),
+		orderedIncludes: []string{},
+		stringMethods:   make(map[string]bool),
+		fsBuiltins:      boolSet(referenceFSBuiltins),
+		mathBuiltins:    boolSet(referenceMathBuiltins),
+		sbBuiltins:      boolSet(referenceSBBuiltins),
+	}
+	gen.writeMathHelperFunctions()
+	gen.writeFsStdlibHelpers()
+	gen.writeArenaStdlibHelpers()
+	gen.writeFlagsStdlibHelpers()
+	gen.writeSbStdlibHelpers()
+	return gen.funcDecls.String()
+}
+
+var cHelperDefinitionRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*[ \t*]*ahoy_[A-Za-z0-9_]+[ \t]*\(`)
+
+// annotateCHelpers inserts LSP markers before each emitted C function so a
+// builtin like fs_list or flags_parse can resolve to its real body.
+func annotateCHelpers(src string) string {
+	lines := strings.Split(src, "\n")
+	var out strings.Builder
+	for _, line := range lines {
+		if cHelperDefinitionRE.MatchString(line) {
+			name := cHelperCanonical(line)
+			if name != "" {
+				out.WriteString("/*\n * @ ")
+				out.WriteString(name)
+				out.WriteString(" || :\n */\n")
+			}
+		}
+		out.WriteString(line)
+		out.WriteString("\n")
+	}
+	return out.String()
+}
+
+func cHelperCanonical(line string) string {
+	// Function name is the identifier directly before the parameter list.
+	open := strings.IndexByte(line, '(')
+	if open < 0 {
+		return ""
+	}
+	before := strings.TrimSpace(line[:open])
+	start := strings.LastIndexAny(before, " \t*")
+	name := strings.TrimSpace(before[start+1:])
+	switch {
+	case strings.HasPrefix(name, "ahoy_std_"):
+		return strings.TrimPrefix(name, "ahoy_std_")
+	case strings.HasPrefix(name, "ahoy_array_"):
+		return "array." + strings.TrimPrefix(name, "ahoy_array_")
+	case strings.HasPrefix(name, "ahoy_dict_"):
+		return "dict." + strings.TrimPrefix(name, "ahoy_dict_")
+	case strings.HasPrefix(name, "ahoy_string_"):
+		return "string." + strings.TrimPrefix(name, "ahoy_string_")
+	case strings.HasPrefix(name, "ahoy_"):
+		return strings.TrimPrefix(name, "ahoy_")
+	}
+	return ""
 }
 
 func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
@@ -206,7 +322,7 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 // reference each time was pure repeated cost. A sidecar version file lets a
 // steady-state build skip the generation entirely; bump this when stdlib.go's
 // definitions change so the LSP's copy is refreshed.
-const stdlibCacheVersion = "3"
+const stdlibCacheVersion = "6"
 
 // EnsureStdlibExists ensures the stdlib file exists in cache
 // This should be called during compiler initialization
@@ -228,13 +344,20 @@ func EnsureStdlibExists() error {
 
 	ahoyDir := filepath.Join(cacheDir, "ahoy")
 	ahoyFilePath := filepath.Join(ahoyDir, "ahoy_stdlib.ahoy")
+	cFilePath := filepath.Join(ahoyDir, "ahoy_stdlib.c")
 	versionPath := filepath.Join(ahoyDir, "ahoy_stdlib.version")
 
-	// Steady state: the file and its version marker are present. Avoid
-	// generating 41KB of text and hashing it on every compile.
+	if err := os.MkdirAll(ahoyDir, 0755); err != nil {
+		return fmt.Errorf("failed to create stdlib cache dir: %w", err)
+	}
+
+	// Steady state: both files and the version marker are present. Avoid
+	// generating the references and hashing them on every compile.
 	if v, err := os.ReadFile(versionPath); err == nil && strings.TrimSpace(string(v)) == stdlibCacheVersion {
 		if fi, err := os.Stat(ahoyFilePath); err == nil && fi.Size() > 0 {
-			return nil
+			if fc, err := os.Stat(cFilePath); err == nil && fc.Size() > 0 {
+				return nil
+			}
 		}
 	}
 
@@ -242,18 +365,26 @@ func EnsureStdlibExists() error {
 	ahoyContent := GenerateStdlibAhoyFile()
 	newChecksum := md5.Sum([]byte(ahoyContent))
 
-	// Check if file exists with same content
+	// Check if both files exist with the expected content. The C reference is
+	// documentation only (never compiled); it carries the actual C bodies for
+	// the functions whose implementation lives in the stdlib registry, so the
+	// LSP can jump to real code instead of a signature line.
+	cContent := generateStdlibCFile()
+	cChecksum := md5.Sum([]byte(cContent))
 	if existingContent, err := os.ReadFile(ahoyFilePath); err == nil {
-		existingChecksum := md5.Sum(existingContent)
-		if existingChecksum == newChecksum {
-			_ = os.WriteFile(versionPath, []byte(stdlibCacheVersion+"\n"), 0644)
-			return nil // Already up to date
+		if existingC, err := os.ReadFile(cFilePath); err == nil {
+			if md5.Sum(existingContent) == newChecksum && md5.Sum(existingC) == cChecksum {
+				_ = os.WriteFile(versionPath, []byte(stdlibCacheVersion+"\n"), 0644)
+				return nil // Already up to date
+			}
 		}
 	}
 
-	// Write the .ahoy file
 	if err := os.WriteFile(ahoyFilePath, []byte(ahoyContent), 0644); err != nil {
 		return fmt.Errorf("failed to write stdlib .ahoy file: %w", err)
+	}
+	if err := os.WriteFile(cFilePath, []byte(cContent), 0644); err != nil {
+		return fmt.Errorf("failed to write stdlib C reference file: %w", err)
 	}
 	if err := os.WriteFile(versionPath, []byte(stdlibCacheVersion+"\n"), 0644); err != nil {
 		return fmt.Errorf("failed to write stdlib version marker: %w", err)

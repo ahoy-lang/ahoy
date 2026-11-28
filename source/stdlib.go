@@ -381,6 +381,42 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	"ptr_set_f32": {Name: "ptr_set_f32", Category: "builtin", MethodName: "ptr_set_f32", ReturnType: "void", Params: "p:any, i:int, v:float", Doc: "Write a float lane through a raw pointer"},
 	"ptr_str_at":  {Name: "ptr_str_at", Category: "builtin", MethodName: "ptr_str_at", ReturnType: "string", Params: "p:any, i:int", Doc: "Read a char* from a char** table (borrowed, never freed)"},
 	"env_get":     {Name: "env_get", Category: "builtin", MethodName: "env_get", ReturnType: "string", Params: "name:string", Doc: "Environment variable value, or '' when unset"},
+	// Command line. The generated C main() copies its argc/argv into two
+	// globals before running the Ahoy entry point, so these work from any
+	// function (not just main) and from every translation unit.
+	"argc": {Name: "argc", Category: "builtin", MethodName: "argc", ReturnType: "int", Params: "", Doc: "Number of command-line arguments, including the program name (0 when unavailable)"},
+	"argv": {Name: "argv", Category: "builtin", MethodName: "argv", ReturnType: "string", Params: "i:int", Doc: "Command-line argument i as a borrowed string ('' when i is out of range; do not free)"},
+	// Go-style flag package. Flags are declared by name with a default and a
+	// usage string; parse() reads argv once and the get_* functions look the
+	// values up by name. Everything lives in C helper state, so tool code
+	// needs no mutable Ahoy globals.
+	"flags_str":       {Name: "flags_str", Category: "builtin", MethodName: "flags_str", ReturnType: "void", Params: "name:string, default:string, usage:string", Doc: "Declares a string flag (flags.str); must be called before flags.parse"},
+	"flags_int":       {Name: "flags_int", Category: "builtin", MethodName: "flags_int", ReturnType: "void", Params: "name:string, default:int, usage:string", Doc: "Declares an int flag (flags.int)"},
+	"flags_bool":      {Name: "flags_bool", Category: "builtin", MethodName: "flags_bool", ReturnType: "void", Params: "name:string, default:bool, usage:string", Doc: "Declares a bool flag (flags.bool); -name alone means true"},
+	"flags_float":     {Name: "flags_float", Category: "builtin", MethodName: "flags_float", ReturnType: "void", Params: "name:string, default:float, usage:string", Doc: "Declares a float flag (flags.float)"},
+	"flags_parse":     {Name: "flags_parse", Category: "builtin", MethodName: "flags_parse", ReturnType: "bool", Params: "", Doc: "Parses argv for declared flags; false on error or -h/--help (usage is printed). Idempotent"},
+	"flags_get_str":   {Name: "flags_get_str", Category: "builtin", MethodName: "flags_get_str", ReturnType: "string", Params: "name:string", Doc: "Value of a declared string flag (borrowed; '' when unknown)"},
+	"flags_get_int":   {Name: "flags_get_int", Category: "builtin", MethodName: "flags_get_int", ReturnType: "int", Params: "name:string", Doc: "Value of a declared int flag (default when unknown)"},
+	"flags_get_bool":  {Name: "flags_get_bool", Category: "builtin", MethodName: "flags_get_bool", ReturnType: "bool", Params: "name:string", Doc: "Value of a declared bool flag (false when unknown)"},
+	"flags_get_float": {Name: "flags_get_float", Category: "builtin", MethodName: "flags_get_float", ReturnType: "float", Params: "name:string", Doc: "Value of a declared float flag (0 when unknown)"},
+	"flags_arg":       {Name: "flags_arg", Category: "builtin", MethodName: "flags_arg", ReturnType: "string", Params: "i:int", Doc: "Positional argument i after flag parsing (borrowed; '' out of range)"},
+	"flags_narg":      {Name: "flags_narg", Category: "builtin", MethodName: "flags_narg", ReturnType: "int", Params: "", Doc: "Number of positional arguments left after flags"},
+	"flags_args":      {Name: "flags_args", Category: "builtin", MethodName: "flags_args", ReturnType: "array[string]", Params: "", Doc: "Fresh array of positional arguments (caller owns it)"},
+	"flags_usage":     {Name: "flags_usage", Category: "builtin", MethodName: "flags_usage", ReturnType: "string", Params: "", Doc: "Usage text for all declared flags (fresh string)"},
+	// Compiler-friendly arenas. A handle is a small integer; allocations are
+	// raw pointers read/written with the ptr_u8_at/ptr_i32_at/ptr_f32_at/
+	// ptr_str_at family. Everything dies in one reset() or destroy() call,
+	// and marks give scope-like rewinds without per-node bookkeeping.
+	"compiler_arena":   {Name: "compiler_arena", Category: "builtin", MethodName: "compiler_arena", ReturnType: "int", Params: "", Doc: "Handle to a lazily created program-wide arena for compiler data (bulk reset between compiles)"},
+	"arena_new":        {Name: "arena_new", Category: "builtin", MethodName: "arena_new", ReturnType: "int", Params: "block_size:int", Doc: "Creates a private bump arena; returns a handle (-1 when the handle table is full)"},
+	"arena_alloc":      {Name: "arena_alloc", Category: "builtin", MethodName: "arena_alloc", ReturnType: "any", Params: "h:int, size:int", Doc: "Bump-allocates size bytes (16-byte aligned) from arena h; freed by arena_reset/arena_destroy"},
+	"arena_calloc":     {Name: "arena_calloc", Category: "builtin", MethodName: "arena_calloc", ReturnType: "any", Params: "h:int, n:int, size:int", Doc: "Bump-allocates n*size zeroed bytes from arena h"},
+	"arena_realloc":    {Name: "arena_realloc", Category: "builtin", MethodName: "arena_realloc", ReturnType: "any", Params: "h:int, p:any, old_size:int, new_size:int", Doc: "Grows/shrinks the last arena allocation in place when possible; otherwise copies"},
+	"arena_reset":      {Name: "arena_reset", Category: "builtin", MethodName: "arena_reset", ReturnType: "void", Params: "h:int", Doc: "Frees every allocation in arena h at once but keeps the arena usable"},
+	"arena_destroy":    {Name: "arena_destroy", Category: "builtin", MethodName: "arena_destroy", ReturnType: "void", Params: "h:int", Doc: "Releases all arena memory and recycles its handle (compiler_arena is never destroyed)"},
+	"arena_mark":       {Name: "arena_mark", Category: "builtin", MethodName: "arena_mark", ReturnType: "int", Params: "h:int", Doc: "Captures an arena position as a small integer mark for scope-style rewinds"},
+	"arena_rewind":     {Name: "arena_rewind", Category: "builtin", MethodName: "arena_rewind", ReturnType: "void", Params: "h:int, mark:int", Doc: "Rewinds arena h to a mark taken earlier; invalid marks are ignored"},
+	"arena_high_water": {Name: "arena_high_water", Category: "builtin", MethodName: "arena_high_water", ReturnType: "int", Params: "h:int", Doc: "Peak live bytes held by arena h across resets (for compiler memory diagnostics)"},
 	// Growable text builders (the ahoy_sb_* pattern, in the language runtime).
 	// Handles are small integers; sb_text returns the builder's live buffer,
 	// so copy it ("" + sb_text(...)) when it must outlive the next append.
@@ -427,7 +463,7 @@ func stdlibReturnType(name string) string {
 		return ""
 	}
 	switch fn.ReturnType {
-	case "float", "int", "bool", "string", "void", "array", "dict",
+	case "float", "int", "bool", "string", "void", "array", "dict", "any",
 		"array[string]", "array[int]", "buffer[f32]", "buffer[int]",
 		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32":
 		return fn.ReturnType
@@ -560,6 +596,8 @@ func GenerateStdlibAhoyFile() string {
 	writeGroup("Files and paths (file.*)", "file", grouped["file"])
 	writeGroup("Operating system (os.*)", "os", grouped["os"])
 	writeGroup("Random (rand.*)", "rand", grouped["rand"])
+	writeGroup("Flags (flags.*)", "flags", grouped["flags"])
+	writeGroup("Arenas (arena.*)", "arena", grouped["arena"])
 	writeGroup("Standard library (std.*)", "std", grouped["std"])
 
 	// Generate detailed documentation with C implementations

@@ -648,9 +648,11 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 	if cached, ok := gen.callAliasCache[fn]; ok {
 		return cached
 	}
-	// sb_text returns the builder's live buffer, not a fresh string. Treat
-	// it like a global/static alias so callers do not free the builder.
-	if fn == "sb_text" || fn == "ptr_str_at" || fn == "env_get" {
+	// sb_text returns the builder's live buffer, argv(i) returns one of the
+	// process's original argument strings; neither is fresh storage. Treat
+	// them like globals/static aliases so callers do not free them.
+	if fn == "sb_text" || fn == "ptr_str_at" || fn == "env_get" || fn == "argv" ||
+		fn == "flags_get_str" || fn == "flags_arg" {
 		return callAliasInfo{isAlias: true, isStatic: true}
 	}
 	info := callAliasInfo{}

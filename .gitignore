@@ -5,6 +5,15 @@
 simple
 raylib_test
 *.exe
+# Vendored Windows TCC debug backend (official 0.9.27 binary package).
+!tcc/windows/tcc.exe
+!tcc/windows/x86_64-win32-tcc.exe
+!tcc/windows/lib/libtcc1-32.a
+!tcc/windows/lib/libtcc1-64.a
+!source/tcc/windows/tcc.exe
+!source/tcc/windows/x86_64-win32-tcc.exe
+!source/tcc/windows/lib/libtcc1-32.a
+!source/tcc/windows/lib/libtcc1-64.a
 output/
 repos/
 

@@ -384,6 +384,13 @@ func (bc *BuildCache) GetCachedCHeader(headerPath string) (*ahoy.CHeaderInfo, bo
 		return nil, false
 	}
 
+	// Verify content as well. Editing a header and restoring its timestamp and
+	// size must not serve stale signatures to code generation.
+	content, err := os.ReadFile(absPath)
+	if err != nil || computeChecksum(string(content)) != cached.Checksum {
+		return nil, false
+	}
+
 	bc.mu.Lock()
 	bc.CacheHits++
 	bc.mu.Unlock()

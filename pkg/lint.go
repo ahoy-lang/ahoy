@@ -1,5 +1,50 @@
 package ahoy
 
+import "sync"
+
+// lintASTChunkPool recycles node storage for validation parses whose AST is
+// discarded immediately after checking. Public parse entry points never put
+// chunks back, so their ASTs remain valid for callers. A mutex-protected free
+// list (rather than sync.Pool) keeps chunks across the GCs that a large compile
+// triggers. The free list is capped so long-lived LSP processes do not retain an
+// unbounded high-water mark.
+var lintASTChunkPool = struct {
+	sync.Mutex
+	free []*astChunk
+}{}
+
+const maxLintASTChunks = 512 // 64 MiB of reusable 128-byte AST nodes
+
+func getLintASTChunk() *astChunk {
+	lintASTChunkPool.Lock()
+	n := len(lintASTChunkPool.free)
+	if n == 0 {
+		lintASTChunkPool.Unlock()
+		return nil
+	}
+	chunk := lintASTChunkPool.free[n-1]
+	lintASTChunkPool.free = lintASTChunkPool.free[:n-1]
+	lintASTChunkPool.Unlock()
+	return chunk
+}
+
+func recycleLintParserAST(p *Parser) {
+	if p == nil {
+		return
+	}
+	lintASTChunkPool.Lock()
+	defer lintASTChunkPool.Unlock()
+	for _, chunk := range p.astChunks {
+		clear(chunk.nodes[:chunk.used])
+		chunk.used = 0
+		if len(lintASTChunkPool.free) < maxLintASTChunks {
+			lintASTChunkPool.free = append(lintASTChunkPool.free, chunk)
+		}
+	}
+	p.astChunks = nil
+	p.astChunk = nil
+}
+
 // Public parse entry points.
 //
 // These live here rather than in parser.go, which is large enough that some
@@ -114,7 +159,25 @@ func parseLint(tokens []Token, sourceFilePath string, programNames []string, pro
 }
 
 func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
+	return parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, false)
+}
+
+// ValidateSemanticsWithPathInProgramTypes runs the same parse and semantic
+// checks as ParseLintWithPathInProgramTypes, but discards and recycles the AST
+// before returning. The compiler's whole-program validation only needs the
+// diagnostics; reusing node chunks avoids allocating and GC'ing a second full
+// AST for every source file on cold builds.
+func ValidateSemanticsWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) []ParseError {
+	_, diagnostics := parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, true)
+	return diagnostics
+}
+
+func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, recycleAST bool) (*ASTNode, []ParseError) {
 	parser := newParser(tokens, sourceFilePath, true)
+	parser.recycleAST = recycleAST
+	if recycleAST {
+		defer recycleLintParserAST(parser)
+	}
 	if len(programNames) > 0 {
 		parser.programNames = make(map[string]bool, len(programNames))
 		for _, name := range programNames {

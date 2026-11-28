@@ -47,6 +47,17 @@ func init() {
 		"bytes_to_string", "string_to_bytes",
 		"exec_capture", "shell_quote", "clipboard_set",
 		"env_get",
+		// command line: argc() and argv(i) read the real C main() arguments
+		"argc", "argv",
+		// Go-style flag package (define, parse, read by name)
+		"flags_str", "flags_int", "flags_bool", "flags_float",
+		"flags_parse", "flags_get_str", "flags_get_int", "flags_get_bool",
+		"flags_get_float", "flags_arg", "flags_narg", "flags_args",
+		"flags_usage",
+		// compiler-friendly arenas: bump allocation with bulk reset/marks
+		"compiler_arena", "arena_new", "arena_alloc", "arena_calloc",
+		"arena_realloc", "arena_reset", "arena_destroy",
+		"arena_mark", "arena_rewind", "arena_high_water",
 		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
 		"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
 		"sb_new", "sb_add", "sb_add_int", "sb_add_float",

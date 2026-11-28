@@ -1,6 +1,7 @@
 package ahoy
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,6 +63,21 @@ var headerMemCache = struct {
 	m map[string]*headerMemEntry
 }{m: make(map[string]*headerMemEntry)}
 
+// headerMemInflight collapses concurrent cold parses of the same header. The
+// package loader parses many Ahoy files at once; without this, every worker can
+// observe an empty cache and parse the same large raylib/SDL header before the
+// first worker publishes its result.
+type headerMemCall struct {
+	done chan struct{}
+	info *CHeaderInfo
+	err  error
+}
+
+var headerMemInflight = struct {
+	sync.Mutex
+	m map[string]*headerMemCall
+}{m: make(map[string]*headerMemCall)}
+
 // headerCacheKey normalises a header path so relative and absolute spellings
 // of the same file share one cache entry.
 func headerCacheKey(path string) string {
@@ -84,16 +100,64 @@ func ParseCHeader(path string) (*CHeaderInfo, error) {
 		headerMemCache.RUnlock()
 	}
 
-	info, err := parseCHeaderUncached(path)
-	if err != nil {
-		return nil, err
-	}
+	// Claim the cold parse. A second cache check closes the race where another
+	// worker finished between the fast path above and this mutex acquisition.
+	headerMemInflight.Lock()
 	if fi, statErr := os.Stat(path); statErr == nil {
-		headerMemCache.Lock()
-		headerMemCache.m[key] = &headerMemEntry{modTime: fi.ModTime(), size: fi.Size(), info: info}
-		headerMemCache.Unlock()
+		headerMemCache.RLock()
+		if e, ok := headerMemCache.m[key]; ok && e.modTime.Equal(fi.ModTime()) && e.size == fi.Size() {
+			info := e.info
+			headerMemCache.RUnlock()
+			headerMemInflight.Unlock()
+			return info, nil
+		}
+		headerMemCache.RUnlock()
 	}
-	return info, nil
+	if call, ok := headerMemInflight.m[key]; ok {
+		headerMemInflight.Unlock()
+		<-call.done
+		return call.info, call.err
+	}
+	call := &headerMemCall{done: make(chan struct{})}
+	headerMemInflight.m[key] = call
+	headerMemInflight.Unlock()
+
+	// A malformed header can panic the line parser. Always release waiters,
+	// even though the panicking worker still propagates the original failure.
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		r := recover()
+		if r == nil {
+			r = "parser exited before completing"
+		}
+		finishHeaderMemCall(key, call, nil, fmt.Errorf("panic parsing C header %s: %v", path, r))
+		panic(r)
+	}()
+
+	info, err := parseCHeaderUncached(path)
+	if err == nil {
+		if fi, statErr := os.Stat(path); statErr == nil {
+			headerMemCache.Lock()
+			headerMemCache.m[key] = &headerMemEntry{modTime: fi.ModTime(), size: fi.Size(), info: info}
+			headerMemCache.Unlock()
+		}
+	}
+
+	completed = true
+	finishHeaderMemCall(key, call, info, err)
+	return info, err
+}
+
+func finishHeaderMemCall(key string, call *headerMemCall, info *CHeaderInfo, err error) {
+	headerMemInflight.Lock()
+	call.info = info
+	call.err = err
+	delete(headerMemInflight.m, key)
+	close(call.done)
+	headerMemInflight.Unlock()
 }
 
 // parseCHeaderUncached does the actual line-by-line header parsing.
@@ -927,6 +991,95 @@ func parseEnumValue(line string, values *map[string]int, valueLines *map[string]
 // per process, but the per-file conversion of CStruct.Fields into
 // StructField slices was repeated for every Ahoy file.
 var cHeaderStructDefCache sync.Map // *CHeaderInfo -> map[string]*StructDefinition
+
+// globalCHeaderView exposes the same symbol tables the parser's historical
+// merge populated. Plain Typedefs were not part of that global merge, so keep
+// them out of the shared view as well; FuncPtrTypedefs were included.
+func globalCHeaderView(info *CHeaderInfo) *CHeaderInfo {
+	if info == nil {
+		return nil
+	}
+	return &CHeaderInfo{
+		Functions:       info.Functions,
+		Enums:           info.Enums,
+		Defines:         info.Defines,
+		Structs:         info.Structs,
+		FuncPtrTypedefs: info.FuncPtrTypedefs,
+	}
+}
+
+// mergeCHeaderGlobal builds the immutable union for an ordered global-import
+// prefix. The first header is shared without copying its maps; later imports
+// get a parser-local union, with the same "last header wins" precedence as the
+// old per-symbol merge. Nothing retained in the process-wide header cache is
+// mutated.
+func mergeCHeaderGlobal(a, b *CHeaderInfo) *CHeaderInfo {
+	if a == nil {
+		return globalCHeaderView(b)
+	}
+	if b == nil || a == b {
+		return a
+	}
+	out := &CHeaderInfo{
+		Functions:       make(map[string]*CFunction, len(a.Functions)+len(b.Functions)),
+		Enums:           make(map[string]*CEnum, len(a.Enums)+len(b.Enums)),
+		Defines:         make(map[string]*CDefine, len(a.Defines)+len(b.Defines)),
+		Structs:         make(map[string]*CStruct, len(a.Structs)+len(b.Structs)),
+		FuncPtrTypedefs: make(map[string]*CFuncPtrTypedef, len(a.FuncPtrTypedefs)+len(b.FuncPtrTypedefs)),
+	}
+	for name, fn := range a.Functions {
+		out.Functions[name] = fn
+	}
+	for name, fn := range b.Functions {
+		out.Functions[name] = fn
+	}
+	for name, enum := range a.Enums {
+		out.Enums[name] = enum
+	}
+	for name, enum := range b.Enums {
+		out.Enums[name] = enum
+	}
+	for name, def := range a.Defines {
+		out.Defines[name] = def
+	}
+	for name, def := range b.Defines {
+		out.Defines[name] = def
+	}
+	for name, str := range a.Structs {
+		out.Structs[name] = str
+	}
+	for name, str := range b.Structs {
+		out.Structs[name] = str
+	}
+	for name, td := range a.FuncPtrTypedefs {
+		out.FuncPtrTypedefs[name] = td
+	}
+	for name, td := range b.FuncPtrTypedefs {
+		out.FuncPtrTypedefs[name] = td
+	}
+	return out
+}
+
+// cHeaderZeroArgCache avoids re-running PascalToSnake for every zero-argument
+// C function each time a header is imported by another Ahoy file.
+var cHeaderZeroArgCache sync.Map // *CHeaderInfo -> []string
+
+func cHeaderZeroArgNames(info *CHeaderInfo) []string {
+	if info == nil {
+		return nil
+	}
+	if cached, ok := cHeaderZeroArgCache.Load(info); ok {
+		return cached.([]string)
+	}
+	names := make([]string, 0)
+	for name, fn := range info.Functions {
+		if fn != nil && len(fn.Parameters) == 0 {
+			names = append(names, PascalToSnake(name))
+		}
+	}
+	actual, _ := cHeaderZeroArgCache.LoadOrStore(info, names)
+	return actual.([]string)
+}
 
 func cHeaderStructDefs(info *CHeaderInfo) map[string]*StructDefinition {
 	if info == nil {

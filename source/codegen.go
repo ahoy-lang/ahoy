@@ -735,6 +735,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// Generate the fs/path/clock/process stdlib builtins the program uses
 	gen.writeFsStdlibHelpers()
 
+	// Generate compiler-friendly arena helpers the program uses
+	gen.writeArenaStdlibHelpers()
+
+	// Generate Go-style command-line flag helpers the program uses
+	gen.writeFlagsStdlibHelpers()
+
 	// Generate growable text-builder helpers the program uses
 	gen.writeSbStdlibHelpers()
 
@@ -788,6 +794,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("extern const char* volatile __ahoy_file;\n")
 	gen.header.WriteString("extern volatile int __ahoy_line;\n")
 	gen.header.WriteString("extern const char* volatile __ahoy_func;\n\n")
+	// Command line. main() copies its C argc/argv here before any Ahoy code
+	// runs, so argc()/argv(i) work from any function or translation unit.
+	gen.header.WriteString("extern int __ahoy_argc;\n")
+	gen.header.WriteString("extern char** __ahoy_argv;\n\n")
 	// Fatal runtime errors (panic, bounds checks) report through this hook so
 	// the task runtime can add task/spawn attribution when the failure came
 	// from a spawned task. The default (no task runtime) prints and exits.
@@ -861,6 +871,13 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		}
 	}
 	result.WriteString("\n")
+
+	// Command-line capture. Defined in main.c only; per-file TUs see the
+	// extern declarations in main.h. Hot-reload modules inherit the host's
+	// values (the host runs the same main() prologue).
+	result.WriteString("/* Command line captured by main() for argc()/argv(i). */\n")
+	result.WriteString("int __ahoy_argc = 0;\n")
+	result.WriteString("char** __ahoy_argv = NULL;\n\n")
 
 	// Signal handler stays in .c (definition).
 	if gen.enableSignalHandler {
@@ -1189,6 +1206,75 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	if gen.fsBuiltins["env_get"] {
 		gen.header.WriteString("char* ahoy_std_env_get(const char* name);\n")
 	}
+	if gen.fsBuiltins["argc"] || gen.fsBuiltins["argv"] {
+		gen.header.WriteString("int ahoy_std_argc(void);\n")
+	}
+	if gen.fsBuiltins["argv"] {
+		gen.header.WriteString("char* ahoy_std_argv(int i);\n")
+	}
+	if gen.fsBuiltins["compiler_arena"] || gen.fsBuiltins["arena_new"] {
+		gen.header.WriteString("int ahoy_std_compiler_arena(void);\n")
+		gen.header.WriteString("int ahoy_std_arena_new(int block_size);\n")
+	}
+	if gen.fsBuiltins["arena_alloc"] {
+		gen.header.WriteString("void* ahoy_std_arena_alloc(int h, int size);\n")
+	}
+	if gen.fsBuiltins["arena_calloc"] {
+		gen.header.WriteString("void* ahoy_std_arena_calloc(int h, int n, int size);\n")
+	}
+	if gen.fsBuiltins["arena_realloc"] {
+		gen.header.WriteString("void* ahoy_std_arena_realloc(int h, void* p, int old_size, int new_size);\n")
+	}
+	if gen.fsBuiltins["arena_reset"] {
+		gen.header.WriteString("void ahoy_std_arena_reset(int h);\n")
+	}
+	if gen.fsBuiltins["arena_destroy"] {
+		gen.header.WriteString("void ahoy_std_arena_destroy(int h);\n")
+	}
+	if gen.fsBuiltins["arena_mark"] || gen.fsBuiltins["arena_rewind"] {
+		gen.header.WriteString("int ahoy_std_arena_mark(int h);\n")
+	}
+	if gen.fsBuiltins["arena_rewind"] {
+		gen.header.WriteString("void ahoy_std_arena_rewind(int h, int mark);\n")
+	}
+	if gen.fsBuiltins["arena_high_water"] {
+		gen.header.WriteString("int ahoy_std_arena_high_water(int h);\n")
+	}
+	if gen.fsBuiltins["flags_str"] || gen.fsBuiltins["flags_int"] || gen.fsBuiltins["flags_bool"] || gen.fsBuiltins["flags_float"] {
+		gen.header.WriteString("void ahoy_std_flags_str(const char* name, const char* def, const char* usage);\n")
+		gen.header.WriteString("void ahoy_std_flags_int(const char* name, int def, const char* usage);\n")
+		gen.header.WriteString("void ahoy_std_flags_bool(const char* name, int def, const char* usage);\n")
+		gen.header.WriteString("void ahoy_std_flags_float(const char* name, double def, const char* usage);\n")
+	}
+	if gen.fsBuiltins["flags_parse"] || gen.fsBuiltins["flags_get_str"] || gen.fsBuiltins["flags_get_int"] ||
+		gen.fsBuiltins["flags_get_bool"] || gen.fsBuiltins["flags_get_float"] ||
+		gen.fsBuiltins["flags_arg"] || gen.fsBuiltins["flags_narg"] || gen.fsBuiltins["flags_args"] {
+		gen.header.WriteString("int ahoy_std_flags_parse(void);\n")
+	}
+	if gen.fsBuiltins["flags_get_str"] {
+		gen.header.WriteString("char* ahoy_std_flags_get_str(const char* name);\n")
+	}
+	if gen.fsBuiltins["flags_get_int"] {
+		gen.header.WriteString("int ahoy_std_flags_get_int(const char* name);\n")
+	}
+	if gen.fsBuiltins["flags_get_bool"] {
+		gen.header.WriteString("int ahoy_std_flags_get_bool(const char* name);\n")
+	}
+	if gen.fsBuiltins["flags_get_float"] {
+		gen.header.WriteString("double ahoy_std_flags_get_float(const char* name);\n")
+	}
+	if gen.fsBuiltins["flags_arg"] {
+		gen.header.WriteString("char* ahoy_std_flags_arg(int i);\n")
+	}
+	if gen.fsBuiltins["flags_narg"] {
+		gen.header.WriteString("int ahoy_std_flags_narg(void);\n")
+	}
+	if gen.fsBuiltins["flags_args"] {
+		gen.header.WriteString("AhoyArray* ahoy_std_flags_args(void);\n")
+	}
+	if gen.fsBuiltins["flags_usage"] {
+		gen.header.WriteString("char* ahoy_std_flags_usage(void);\n")
+	}
 	if gen.fsBuiltins["ptr_u8_at"] {
 		gen.header.WriteString("int ahoy_std_ptr_u8_at(void* p, int i);\n")
 	}
@@ -1304,10 +1390,14 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("\n")
 	}
 
-	// main() stays in .c.
+	// main() stays in .c. Keep the ordinary C signature so argc()/argv(i)
+	// have real arguments to read; hot-reload rewrites this very spelling
+	// to ahoy_game_main(int argc, char** argv).
 	if gen.hasMainFunc {
 		result.WriteString("#line 1 \"<ahoy-generated>\"\n")
-		result.WriteString("int main() {\n")
+		result.WriteString("int main(int argc, char** argv) {\n")
+		result.WriteString("    __ahoy_argc = argc;\n")
+		result.WriteString("    __ahoy_argv = argv;\n")
 		result.WriteString("    srand((unsigned)time(NULL));\n")
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
@@ -1329,7 +1419,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		// __ahoy_marks rewinds with no array (undeclared identifier) and
 		// arena allocs dereference NULL arenas.
 		result.WriteString("#line 1 \"<ahoy-generated>\"\n")
-		result.WriteString("int main() {\n")
+		result.WriteString("int main(int argc, char** argv) {\n")
+		result.WriteString("    __ahoy_argc = argc;\n")
+		result.WriteString("    __ahoy_argv = argv;\n")
 		result.WriteString("    srand((unsigned)time(NULL));\n")
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
@@ -12088,13 +12180,22 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
 		"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
 		"clock_string", "clock_ms", "cwd", "exe_dir",
-		"spawn_detached", "pid_alive", "proc_kill", "open_folder":
-		// Filesystem/path/clock/process stdlib: one C helper per
-		// builtin, emitted on demand by writeFsStdlibHelpers. Helpers
-		// use the ahoy_std_ prefix so they never collide with bell's
-		// glue.h (ahoy_fs_list et al. are static there).
+		"spawn_detached", "pid_alive", "proc_kill", "open_folder",
+		"argc", "argv",
+		"compiler_arena", "arena_new", "arena_alloc", "arena_calloc",
+		"arena_realloc", "arena_reset", "arena_destroy",
+		"arena_mark", "arena_rewind", "arena_high_water",
+		"flags_str", "flags_int", "flags_bool", "flags_float",
+		"flags_parse", "flags_get_str", "flags_get_int", "flags_get_bool",
+		"flags_get_float", "flags_arg", "flags_narg", "flags_args",
+		"flags_usage":
+		// Filesystem/path/clock/process/CLI/arena/flags stdlib: one C helper
+		// per builtin, emitted on demand by writeFsStdlibHelpers /
+		// writeArenaStdlibHelpers / writeFlagsStdlibHelpers. Helpers use the
+		// ahoy_std_ prefix so they never collide with bell's glue.h
+		// (ahoy_fs_list et al. are static there).
 		gen.fsBuiltins[node.Value] = true
-		if node.Value == "fs_list" || node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" {
+		if node.Value == "fs_list" || node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" || node.Value == "flags_args" {
 			gen.arrayImpls = true
 		}
 		gen.output.WriteString("ahoy_std_")
@@ -17249,6 +17350,11 @@ func (gen *CodeGenerator) mapType(langType string) string {
 		return "intptr_t"
 	case "int":
 		return "int"
+	// Opaque pointer-sized values (arena allocations, FFI handles). The
+	// checker already accepts intptr_t; without this mapping a 64-bit
+	// pointer was narrowed to int and dereferencing it crashed.
+	case "intptr_t", "uintptr_t":
+		return langType
 	case "float":
 		return "double"
 	case "f32":
@@ -17537,6 +17643,31 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			// For single return, return that type
 			// For multiple returns, this will be used in tuple assignment context
 			return returnTypes[0]
+		}
+		// CLI and arena builtins are typed here as well as in the
+		// registry: arena_alloc returns an opaque pointer ("any"), which
+		// must not be narrowed to int by the fallthrough.
+		switch node.Value {
+		case "argc", "compiler_arena", "arena_new", "arena_mark", "arena_high_water":
+			return "int"
+		case "argv":
+			return "string"
+		case "arena_alloc", "arena_calloc", "arena_realloc":
+			return "any"
+		case "arena_reset", "arena_destroy", "arena_rewind":
+			return "void"
+		case "flags_str", "flags_int", "flags_bool", "flags_float":
+			return "void"
+		case "flags_parse", "flags_get_bool":
+			return "bool"
+		case "flags_get_int", "flags_narg":
+			return "int"
+		case "flags_get_float":
+			return "float"
+		case "flags_get_str", "flags_arg", "flags_usage":
+			return "string"
+		case "flags_args":
+			return "array[string]"
 		}
 		// Stdlib builtins declare their return types in the registry.
 		// Without this every builtin fell through to int, silently
@@ -23402,6 +23533,19 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("    return strdup(v ? v : \"\");\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
+
+	// ---- command line ----
+	// The strings are borrowed from the C runtime: do not free them.
+	if use("argc") || use("argv") {
+		gen.funcDecls.WriteString("int ahoy_std_argc(void) { return __ahoy_argc; }\n")
+	}
+	if use("argv") {
+		gen.funcDecls.WriteString("char* ahoy_std_argv(int i) {\n")
+		gen.funcDecls.WriteString("    if (!__ahoy_argv || i < 0 || i >= __ahoy_argc) return \"\";\n")
+		gen.funcDecls.WriteString("    char* s = __ahoy_argv[i];\n")
+		gen.funcDecls.WriteString("    return s ? s : \"\";\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
 	if use("ptr_u8_at") || use("ptr_set_u8") {
 		gen.funcDecls.WriteString("int ahoy_std_ptr_u8_at(void* p, int i) { return p ? (int)((unsigned char*)p)[i] : 0; }\n")
 		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u8(void* p, int i, int v) { if (p) ((unsigned char*)p)[i] = (unsigned char)v; }\n\n")
@@ -23507,6 +23651,397 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("}\n\n")
 	}
 }
+
+// writeArenaStdlibHelpers emits the C behind the compiler-friendly arena
+// builtins. Handles are small integers (like sb_* builders), so an Ahoy
+// compiler can pass one through functions or keep it in a global without
+// any pointer syntax. Slot 0 is reserved for compiler_arena(); arena_new()
+// starts at slot 1. Marks are small integers too, and a rewind consumes
+// its mark so stale marks cannot be replayed after a reset.
+func (gen *CodeGenerator) writeArenaStdlibHelpers() {
+	names := []string{
+		"compiler_arena", "arena_new", "arena_alloc", "arena_calloc",
+		"arena_realloc", "arena_reset", "arena_destroy",
+		"arena_mark", "arena_rewind", "arena_high_water",
+	}
+	used := false
+	for _, name := range names {
+		if gen.fsBuiltins[name] {
+			used = true
+			break
+		}
+	}
+	if !used {
+		return
+	}
+	use := func(name string) bool { return gen.fsBuiltins[name] }
+
+	gen.funcDecls.WriteString("// Compiler-friendly bump arenas (arena_* / compiler_arena)\n")
+	gen.funcDecls.WriteString("#define AHOY_STD_ARENA_MAX 32\n")
+	gen.funcDecls.WriteString("#define AHOY_STD_ARENA_MARK_MAX 64\n")
+	// Thread-local tables: each spawned worker gets its own slot 0 compiler
+	// arena, so independent compiler tasks cannot clobber each other's data.
+	// Handles are therefore thread-local too — do not pass them to a task.
+	gen.funcDecls.WriteString("static AHOY_TLS AhoyArena* ahoy_std_arenas[AHOY_STD_ARENA_MAX];\n")
+	gen.funcDecls.WriteString("typedef struct { AhoyArenaMark m; int used; } AhoyStdArenaMark;\n")
+	gen.funcDecls.WriteString("static AHOY_TLS AhoyStdArenaMark ahoy_std_arena_marks[AHOY_STD_ARENA_MARK_MAX];\n")
+	gen.funcDecls.WriteString("static AhoyArena* ahoy_std_arena_get(int h) {\n")
+	gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_ARENA_MAX) return NULL;\n")
+	gen.funcDecls.WriteString("    return ahoy_std_arenas[h];\n")
+	gen.funcDecls.WriteString("}\n\n")
+
+	if use("compiler_arena") || use("arena_new") {
+		gen.funcDecls.WriteString("int ahoy_std_compiler_arena(void) {\n")
+		gen.funcDecls.WriteString("    if (!ahoy_std_arenas[0]) ahoy_std_arenas[0] = ahoy_arena_new(1 << 20);\n")
+		gen.funcDecls.WriteString("    return 0;\n")
+		gen.funcDecls.WriteString("}\n\n")
+		gen.funcDecls.WriteString("int ahoy_std_arena_new(int block_size) {\n")
+		gen.funcDecls.WriteString("    int i;\n")
+		gen.funcDecls.WriteString("    AhoyArena* a;\n")
+		gen.funcDecls.WriteString("    for (i = 1; i < AHOY_STD_ARENA_MAX; i++) { if (!ahoy_std_arenas[i]) break; }\n")
+		gen.funcDecls.WriteString("    if (i == AHOY_STD_ARENA_MAX) return -1;\n")
+		gen.funcDecls.WriteString("    a = ahoy_arena_new(block_size > 0 ? (size_t)block_size : (size_t)(1 << 20));\n")
+		gen.funcDecls.WriteString("    if (!a) return -1;\n")
+		gen.funcDecls.WriteString("    ahoy_std_arenas[i] = a;\n")
+		gen.funcDecls.WriteString("    return i;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_alloc") {
+		gen.funcDecls.WriteString("void* ahoy_std_arena_alloc(int h, int size) {\n")
+		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
+		gen.funcDecls.WriteString("    if (!a || size < 0) return NULL;\n")
+		gen.funcDecls.WriteString("    return ahoy_arena_alloc(a, (size_t)size);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_calloc") {
+		gen.funcDecls.WriteString("void* ahoy_std_arena_calloc(int h, int n, int size) {\n")
+		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
+		gen.funcDecls.WriteString("    if (!a || n < 0 || size < 0) return NULL;\n")
+		gen.funcDecls.WriteString("    return ahoy_arena_calloc(a, (size_t)n, (size_t)size);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_realloc") {
+		gen.funcDecls.WriteString("void* ahoy_std_arena_realloc(int h, void* p, int old_size, int new_size) {\n")
+		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
+		gen.funcDecls.WriteString("    if (!a || old_size < 0 || new_size < 0) return NULL;\n")
+		gen.funcDecls.WriteString("    return ahoy_arena_realloc(a, p, (size_t)old_size, (size_t)new_size);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_reset") {
+		gen.funcDecls.WriteString("void ahoy_std_arena_reset(int h) { ahoy_arena_reset(ahoy_std_arena_get(h)); }\n\n")
+	}
+	if use("arena_destroy") {
+		gen.funcDecls.WriteString("void ahoy_std_arena_destroy(int h) {\n")
+		gen.funcDecls.WriteString("    if (h <= 0) return; /* slot 0 is the compiler arena */\n")
+		gen.funcDecls.WriteString("    ahoy_arena_destroy(ahoy_std_arena_get(h));\n")
+		gen.funcDecls.WriteString("    ahoy_std_arenas[h] = NULL;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_mark") || use("arena_rewind") {
+		gen.funcDecls.WriteString("int ahoy_std_arena_mark(int h) {\n")
+		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
+		gen.funcDecls.WriteString("    int i;\n")
+		gen.funcDecls.WriteString("    if (!a) return -1;\n")
+		gen.funcDecls.WriteString("    for (i = 0; i < AHOY_STD_ARENA_MARK_MAX; i++) { if (!ahoy_std_arena_marks[i].used) break; }\n")
+		gen.funcDecls.WriteString("    if (i == AHOY_STD_ARENA_MARK_MAX) return -1;\n")
+		gen.funcDecls.WriteString("    ahoy_std_arena_marks[i].m = ahoy_arena_mark(a);\n")
+		gen.funcDecls.WriteString("    ahoy_std_arena_marks[i].used = 1;\n")
+		gen.funcDecls.WriteString("    return i;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_rewind") {
+		gen.funcDecls.WriteString("void ahoy_std_arena_rewind(int h, int mark) {\n")
+		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
+		gen.funcDecls.WriteString("    if (!a || mark < 0 || mark >= AHOY_STD_ARENA_MARK_MAX) return;\n")
+		gen.funcDecls.WriteString("    if (!ahoy_std_arena_marks[mark].used) return;\n")
+		gen.funcDecls.WriteString("    ahoy_arena_rewind(a, ahoy_std_arena_marks[mark].m);\n")
+		gen.funcDecls.WriteString("    ahoy_std_arena_marks[mark].used = 0;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	if use("arena_high_water") {
+		gen.funcDecls.WriteString("int ahoy_std_arena_high_water(int h) { return (int)ahoy_arena_high_water(ahoy_std_arena_get(h)); }\n\n")
+	}
+}
+
+// writeFlagsStdlibHelpers emits the Go-style flag runtime behind the flags.*
+// builtins. State lives in C helper globals, so Ahoy tools can define, parse
+// and read flags without mutable Ahoy globals (which spawned tasks cannot
+// write). Strings returned by the getters are borrowed from the flag table;
+// flags_args returns a fresh array of fresh strings that the caller owns.
+func (gen *CodeGenerator) writeFlagsStdlibHelpers() {
+	names := []string{
+		"flags_str", "flags_int", "flags_bool", "flags_float",
+		"flags_parse", "flags_get_str", "flags_get_int", "flags_get_bool",
+		"flags_get_float", "flags_arg", "flags_narg", "flags_args",
+		"flags_usage",
+	}
+	used := false
+	for _, name := range names {
+		if gen.fsBuiltins[name] {
+			used = true
+			break
+		}
+	}
+	if !used {
+		return
+	}
+	gen.funcDecls.WriteString(flagsRuntimeC)
+}
+
+const flagsRuntimeC = `
+// Go-style command-line flags (flags.*)
+#define AHOY_FLAGS_MAX 64
+#define AHOY_FLAGS_POS_MAX 64
+typedef struct {
+	const char* name;
+	const char* usage;
+	const char* sval;
+	int kind; /* 0 string, 1 int, 2 bool, 3 float */
+	int ival;
+	double fval;
+} AhoyStdFlag;
+static AHOY_TLS AhoyStdFlag ahoy_std_flags[AHOY_FLAGS_MAX];
+static AHOY_TLS int ahoy_std_flag_count = 0;
+static AHOY_TLS const char* ahoy_std_flag_pos[AHOY_FLAGS_POS_MAX];
+static AHOY_TLS int ahoy_std_flag_pos_count = 0;
+static AHOY_TLS int ahoy_std_flag_parsed = 0;
+static AHOY_TLS int ahoy_std_flag_ok = 1;
+
+static int ahoy_std_flags_find(const char* name) {
+	int i;
+	if (!name) return -1;
+	for (i = 0; i < ahoy_std_flag_count; i++) {
+		if (strcmp(ahoy_std_flags[i].name, name) == 0) return i;
+	}
+	return -1;
+}
+
+static int ahoy_std_flags_declare(const char* name, const char* usage, int kind) {
+	int i;
+	if (!name || !name[0]) return -1;
+	i = ahoy_std_flags_find(name);
+	if (i >= 0) return i;
+	if (ahoy_std_flag_count >= AHOY_FLAGS_MAX) return -1;
+	i = ahoy_std_flag_count++;
+	ahoy_std_flags[i].name = strdup(name);
+	ahoy_std_flags[i].usage = strdup(usage ? usage : "");
+	ahoy_std_flags[i].sval = strdup("");
+	ahoy_std_flags[i].kind = kind;
+	ahoy_std_flags[i].ival = 0;
+	ahoy_std_flags[i].fval = 0;
+	return i;
+}
+
+static const char* ahoy_std_flags_prog(void) {
+	return (__ahoy_argc > 0 && __ahoy_argv && __ahoy_argv[0]) ? __ahoy_argv[0] : "program";
+}
+
+static void ahoy_std_flags_print_usage(void) {
+	int i;
+	char valbuf[80];
+	printf("Usage: %s [flags] [arguments]\n", ahoy_std_flags_prog());
+	for (i = 0; i < ahoy_std_flag_count; i++) {
+		AhoyStdFlag* f = &ahoy_std_flags[i];
+		switch (f->kind) {
+		case 1: snprintf(valbuf, sizeof(valbuf), "%d", f->ival); break;
+		case 2: snprintf(valbuf, sizeof(valbuf), "%s", f->ival ? "true" : "false"); break;
+		case 3: snprintf(valbuf, sizeof(valbuf), "%g", f->fval); break;
+		default: snprintf(valbuf, sizeof(valbuf), "%s", f->sval ? f->sval : ""); break;
+		}
+		printf("  -%s (%s) %s\n", f->name, valbuf, f->usage ? f->usage : "");
+	}
+}
+
+static int ahoy_std_flags_bad(const char* msg, const char* name) {
+	fprintf(stderr, "%s: -%s\n", msg, name ? name : "");
+	ahoy_std_flags_print_usage();
+	ahoy_std_flag_ok = 0;
+	return 0;
+}
+
+int ahoy_std_flags_parse(void) {
+	int i;
+	if (ahoy_std_flag_parsed) return ahoy_std_flag_ok;
+	ahoy_std_flag_parsed = 1;
+	ahoy_std_flag_ok = 1;
+	ahoy_std_flag_pos_count = 0;
+	for (i = 1; i < __ahoy_argc; i++) {
+		const char* arg = __ahoy_argv ? __ahoy_argv[i] : NULL;
+		const char* body;
+		const char* eq;
+		const char* value;
+		char namebuf[128];
+		int idx;
+		if (!arg) continue;
+		if (arg[0] != '-' || arg[1] == '\0') {
+			if (ahoy_std_flag_pos_count < AHOY_FLAGS_POS_MAX) {
+				ahoy_std_flag_pos[ahoy_std_flag_pos_count++] = arg;
+			}
+			continue;
+		}
+		if (strcmp(arg, "--") == 0) {
+			i++;
+			while (i < __ahoy_argc && ahoy_std_flag_pos_count < AHOY_FLAGS_POS_MAX) {
+				ahoy_std_flag_pos[ahoy_std_flag_pos_count++] = __ahoy_argv[i++];
+			}
+			break;
+		}
+		body = arg + 1;
+		if (body[0] == '-') body++;
+		eq = strchr(body, '=');
+		if (eq) {
+			size_t n = (size_t)(eq - body);
+			if (n >= sizeof(namebuf)) n = sizeof(namebuf) - 1;
+			memcpy(namebuf, body, n);
+			namebuf[n] = '\0';
+			value = eq + 1;
+		} else {
+			snprintf(namebuf, sizeof(namebuf), "%s", body);
+			value = NULL;
+		}
+		if (strcmp(namebuf, "h") == 0 || strcmp(namebuf, "help") == 0) {
+			ahoy_std_flags_print_usage();
+			ahoy_std_flag_ok = 0;
+			return 0;
+		}
+		idx = ahoy_std_flags_find(namebuf);
+		if (idx < 0) return ahoy_std_flags_bad("flag provided but not defined", namebuf);
+		if (ahoy_std_flags[idx].kind == 2 && !eq) {
+			ahoy_std_flags[idx].ival = 1;
+			continue;
+		}
+		if (!value) {
+			if (i + 1 >= __ahoy_argc) return ahoy_std_flags_bad("flag needs an argument", namebuf);
+			value = __ahoy_argv[++i];
+		}
+		switch (ahoy_std_flags[idx].kind) {
+		case 0:
+			free((void*)ahoy_std_flags[idx].sval);
+			ahoy_std_flags[idx].sval = strdup(value);
+			break;
+		case 1: {
+			char* end = NULL;
+			long v = strtol(value, &end, 10);
+			if (end == value) return ahoy_std_flags_bad("invalid int value for", namebuf);
+			ahoy_std_flags[idx].ival = (int)v;
+			break;
+		}
+		case 2:
+			ahoy_std_flags[idx].ival = (strcmp(value, "1") == 0 || strcmp(value, "t") == 0 ||
+				strcmp(value, "true") == 0 || strcmp(value, "yes") == 0);
+			break;
+		default: {
+			char* end = NULL;
+			double v = strtod(value, &end);
+			if (end == value) return ahoy_std_flags_bad("invalid float value for", namebuf);
+			ahoy_std_flags[idx].fval = v;
+			break;
+		}
+		}
+	}
+	return 1;
+}
+
+void ahoy_std_flags_str(const char* name, const char* def, const char* usage) {
+	int i = ahoy_std_flags_declare(name, usage, 0);
+	if (i < 0) return;
+	free((void*)ahoy_std_flags[i].sval);
+	ahoy_std_flags[i].sval = strdup(def ? def : "");
+}
+
+void ahoy_std_flags_int(const char* name, int def, const char* usage) {
+	int i = ahoy_std_flags_declare(name, usage, 1);
+	if (i >= 0) ahoy_std_flags[i].ival = def;
+}
+
+void ahoy_std_flags_bool(const char* name, int def, const char* usage) {
+	int i = ahoy_std_flags_declare(name, usage, 2);
+	if (i >= 0) ahoy_std_flags[i].ival = def ? 1 : 0;
+}
+
+void ahoy_std_flags_float(const char* name, double def, const char* usage) {
+	int i = ahoy_std_flags_declare(name, usage, 3);
+	if (i >= 0) ahoy_std_flags[i].fval = def;
+}
+
+char* ahoy_std_flags_get_str(const char* name) {
+	int i;
+	ahoy_std_flags_parse();
+	i = ahoy_std_flags_find(name);
+	if (i < 0) return "";
+	return ahoy_std_flags[i].sval ? (char*)ahoy_std_flags[i].sval : "";
+}
+
+int ahoy_std_flags_get_int(const char* name) {
+	int i;
+	ahoy_std_flags_parse();
+	i = ahoy_std_flags_find(name);
+	return i < 0 ? 0 : ahoy_std_flags[i].ival;
+}
+
+int ahoy_std_flags_get_bool(const char* name) {
+	int i;
+	ahoy_std_flags_parse();
+	i = ahoy_std_flags_find(name);
+	return i < 0 ? 0 : ahoy_std_flags[i].ival;
+}
+
+double ahoy_std_flags_get_float(const char* name) {
+	int i;
+	ahoy_std_flags_parse();
+	i = ahoy_std_flags_find(name);
+	return i < 0 ? 0.0 : ahoy_std_flags[i].fval;
+}
+
+char* ahoy_std_flags_arg(int i) {
+	ahoy_std_flags_parse();
+	if (i < 0 || i >= ahoy_std_flag_pos_count) return "";
+	return (char*)ahoy_std_flag_pos[i];
+}
+
+int ahoy_std_flags_narg(void) {
+	ahoy_std_flags_parse();
+	return ahoy_std_flag_pos_count;
+}
+
+AhoyArray* ahoy_std_flags_args(void) {
+	AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));
+	int i;
+	if (!arr) return NULL;
+	ahoy_std_flags_parse();
+	arr->length = 0;
+	arr->capacity = ahoy_std_flag_pos_count > 0 ? ahoy_std_flag_pos_count : 4;
+	arr->data = (intptr_t*)malloc((size_t)arr->capacity * sizeof(intptr_t));
+	arr->types = (AhoyValueType*)malloc((size_t)arr->capacity * sizeof(AhoyValueType));
+	arr->is_typed = 1;
+	arr->element_type = AHOY_TYPE_STRING;
+	for (i = 0; i < ahoy_std_flag_pos_count; i++) {
+		arr->data[i] = (intptr_t)strdup(ahoy_std_flag_pos[i]);
+		arr->types[i] = AHOY_TYPE_STRING;
+		arr->length++;
+	}
+	return arr;
+}
+
+char* ahoy_std_flags_usage(void) {
+	size_t total = 256;
+	size_t used;
+	char* out;
+	int i;
+	for (i = 0; i < ahoy_std_flag_count; i++) {
+		total += strlen(ahoy_std_flags[i].name) + strlen(ahoy_std_flags[i].usage) + 64;
+	}
+	out = (char*)malloc(total);
+	if (!out) return strdup("");
+	used = (size_t)snprintf(out, total, "Usage: %s [flags] [arguments]\n", ahoy_std_flags_prog());
+	for (i = 0; i < ahoy_std_flag_count && used < total; i++) {
+		used += (size_t)snprintf(out + used, total - used, "  -%s: %s\n",
+			ahoy_std_flags[i].name, ahoy_std_flags[i].usage);
+	}
+	return out;
+}
+
+`
 
 // writeSbStdlibHelpers emits the growable text-builder runtime behind the
 // sb_* builtins. A builder is a small integer handle into a fixed pool; the

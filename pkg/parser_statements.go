@@ -2922,7 +2922,32 @@ func (p *Parser) parseCHeadersParallel() {
 			}
 			p.preParsedHeaders[result.Path] = result.Info
 		}
+		p.reserveCHeaderSymbolMaps()
 	}
+}
+
+// reserveCHeaderSymbolMaps sizes the parser tables that imports populate before
+// any user declaration is parsed. Left at zero capacity, the large raylib/SDL
+// symbol sets repeatedly grow and rehash these maps in every file and in both
+// the codegen and lint parses.
+func (p *Parser) reserveCHeaderSymbolMaps() {
+	typeCount := len(p.tokens) / 24
+	structCount := len(p.tokens) / 128
+	zeroArgCount := 0
+	for _, info := range p.preParsedHeaders {
+		if info == nil {
+			continue
+		}
+		typeCount += len(info.Defines)
+		for _, enum := range info.Enums {
+			typeCount += len(enum.Values)
+		}
+		structCount += len(info.Structs) * 2
+		zeroArgCount += len(cHeaderZeroArgNames(info))
+	}
+	p.variableTypes = make(map[string]string, typeCount)
+	p.structs = make(map[string]*StructDefinition, structCount)
+	p.zeroArgFunctions = make(map[string]bool, zeroArgCount)
 }
 
 func (p *Parser) parseImportStatement() *ASTNode {
@@ -3021,31 +3046,17 @@ func (p *Parser) parseImportStatement() *ASTNode {
 				// Store with namespace
 				p.cHeaders[namespace] = headerInfo
 				// Register zero-arg functions from namespaced header
-				for cFuncName, cFunc := range headerInfo.Functions {
-					if len(cFunc.Parameters) == 0 {
-						snakeName := PascalToSnake(cFuncName)
-						p.zeroArgFunctions[namespace+"."+snakeName] = true
-					}
+				for _, snakeName := range cHeaderZeroArgNames(headerInfo) {
+					p.zeroArgFunctions[namespace+"."+snakeName] = true
 				}
 			} else {
-				// Merge into global
-				if p.cHeaderGlobal.FuncPtrTypedefs == nil {
-					p.cHeaderGlobal.FuncPtrTypedefs = make(map[string]*CFuncPtrTypedef)
+				// Share the first header's immutable maps and build a local
+				// union only when another global header is imported.
+				p.cHeaderGlobal = mergeCHeaderGlobal(p.cHeaderGlobal, headerInfo)
+				for _, snakeName := range cHeaderZeroArgNames(headerInfo) {
+					p.zeroArgFunctions[snakeName] = true
 				}
-				for name, td := range headerInfo.FuncPtrTypedefs {
-					p.cHeaderGlobal.FuncPtrTypedefs[name] = td
-				}
-				for name, fn := range headerInfo.Functions {
-					p.cHeaderGlobal.Functions[name] = fn
-					// Register zero-arg functions for O(1) lookup
-					if len(fn.Parameters) == 0 {
-						snakeName := PascalToSnake(name)
-						p.zeroArgFunctions[snakeName] = true
-					}
-				}
-				for name, enum := range headerInfo.Enums {
-					p.cHeaderGlobal.Enums[name] = enum
-
+				for _, enum := range headerInfo.Enums {
 					// Add enum values as constants
 					for valueName := range enum.Values {
 						// Enum values are already in snake_case style (KEY_RIGHT, etc.)
@@ -3054,8 +3065,6 @@ func (p *Parser) parseImportStatement() *ASTNode {
 					}
 				}
 				for name, def := range headerInfo.Defines {
-					p.cHeaderGlobal.Defines[name] = def
-
 					// Add defines as constants (color constants like RAYWHITE)
 					// Determine type based on value
 					defType := "Color" // Most defines in raylib are colors
@@ -3064,17 +3073,10 @@ func (p *Parser) parseImportStatement() *ASTNode {
 					}
 					p.variableTypes[name] = defType
 				}
-				defs := cHeaderStructDefs(headerInfo)
-				for name, str := range headerInfo.Structs {
-					p.cHeaderGlobal.Structs[name] = str
-
-					// Reuse the shared StructDefinition for this header. The
-					// definitions are immutable; every importing file gets the
-					// same pointers instead of rebuilding field slices.
-					if def := defs[name]; def != nil {
-						p.structs[name] = def
-						p.structs[ToLowerFirst(name)] = def
-					}
+				// cHeaderStructDefs already contains both the original and
+				// lower-first spellings, shared immutably across parsers.
+				for name, def := range cHeaderStructDefs(headerInfo) {
+					p.structs[name] = def
 				}
 			}
 		}

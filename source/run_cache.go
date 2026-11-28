@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -19,13 +20,14 @@ import (
 // frontend and C compile: cache the successfully built executable under a
 // fingerprint of every source/header and the codegen flags, then copy it into
 // the normal output path and run it. Debug, release, -sea and -show_leaks
-// single-target builds are supported; cross-target, profiling and hot reload
-// modes fall back to the ordinary pipeline.
+// single-target builds are supported; cross-target, race, profiling and hot
+// reload modes fall back to the ordinary pipeline.
 
 type fastRunFlags struct {
 	SourceFile   string
 	AbsPath      string
 	OutputName   string
+	OutputDir    string
 	Target       string
 	Inc          bool
 	Run          bool
@@ -33,6 +35,8 @@ type fastRunFlags struct {
 	HotReload    bool
 	ColdReload   bool
 	Sea          bool
+	TokenPass    bool
+	Race         bool
 	Release      bool
 	ShowLeaks    bool
 	Fast         bool
@@ -44,7 +48,7 @@ type fastRunFlags struct {
 
 func (f fastRunFlags) eligible() bool {
 	return f.Inc && f.Run && !f.EmitC && !f.HotReload && !f.ColdReload &&
-		f.Target == "" && !f.Profile
+		f.Target == "" && !f.Profile && !f.Race
 }
 
 type fastRunFileStamp struct {
@@ -61,6 +65,8 @@ type fastRunDirStamp struct {
 type fastRunManifest struct {
 	SourceFile string             `json:"source_file"`
 	OutputName string             `json:"output_name"`
+	OutputDir  string             `json:"output_dir"`
+	TokenPass  bool               `json:"token_pass"`
 	Files      []fastRunFileStamp `json:"files"`
 	Dirs       []fastRunDirStamp  `json:"dirs"`
 }
@@ -80,15 +86,58 @@ func fastRunCacheKey(f fastRunFlags) string {
 		b.WriteString(d)
 		b.WriteByte('\x00')
 	}
-	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t",
+	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t",
 		singleTU, arenaRoutingLevel, arenaMarksEnabled, fstringLegacy,
-		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea)
+		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea, f.TokenPass)
+	b.WriteString("\x00outdir:")
+	b.WriteString(f.OutputDir)
+	b.WriteString("\x00sea_sp:")
+	b.WriteString(os.Getenv("AHOY_SEA_SP"))
 	b.WriteString("\x00go:")
 	b.WriteString(runtime.Version())
 	b.WriteString("\x00codegen:")
 	b.WriteString(codegenCacheVersion)
 	appendCompilerIdentity(&b)
+	appendFastRunToolchainIdentity(&b, f.Sea)
 	return computeChecksum(b.String())
+}
+
+// appendFastRunToolchainIdentity prevents a cached executable from surviving a
+// C compiler/backend upgrade or a PATH change. The normal codegen cache keys
+// off the Ahoy compiler, but the fast-run cache bypasses C compilation entirely.
+func appendFastRunToolchainIdentity(b *strings.Builder, sea bool) {
+	for _, name := range []string{"tcc", "gcc", "clang"} {
+		if path, err := exec.LookPath(name); err == nil {
+			appendFastRunFileIdentity(b, name, path)
+		}
+	}
+	if !sea {
+		return
+	}
+	if path := os.Getenv("SEA_BIN"); path != "" {
+		appendFastRunFileIdentity(b, "sea", path)
+		return
+	}
+	if exe, err := os.Executable(); err == nil {
+		path := filepath.Join(filepath.Dir(exe), "ccompiler")
+		if _, err := os.Stat(path); err == nil {
+			appendFastRunFileIdentity(b, "sea", path)
+			return
+		}
+	}
+	if path, err := exec.LookPath("ccompiler"); err == nil {
+		appendFastRunFileIdentity(b, "sea", path)
+		return
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil {
+		appendFastRunFileIdentity(b, "sea", filepath.Join(cacheDir, "ahoy", "sea", "ccompiler"))
+	}
+}
+
+func appendFastRunFileIdentity(b *strings.Builder, label, path string) {
+	if fi, err := os.Stat(path); err == nil {
+		fmt.Fprintf(b, "\x00%s:%s:%d:%d", label, path, fi.Size(), fi.ModTime().UnixNano())
+	}
 }
 
 func fastRunManifestPath(program, key string) string {
@@ -120,7 +169,8 @@ func runFastCachedBuild(f fastRunFlags) (int, bool) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return 0, false
 	}
-	if manifest.SourceFile != f.SourceFile || manifest.OutputName != f.OutputName {
+	if manifest.SourceFile != f.SourceFile || manifest.OutputName != f.OutputName ||
+		manifest.OutputDir != f.OutputDir || manifest.TokenPass != f.TokenPass {
 		return 0, false
 	}
 	if !fastRunStampsMatch(manifest.Files) || !fastRunDirsMatch(manifest.Dirs) {
@@ -131,7 +181,7 @@ func runFastCachedBuild(f fastRunFlags) (int, bool) {
 		return 0, false
 	}
 
-	outputDir, baseName := fastRunOutput(f.SourceFile, f.OutputName)
+	outputDir, baseName := fastRunOutput(f.SourceFile, f.OutputName, f.OutputDir)
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return 0, false
 	}
@@ -194,6 +244,8 @@ func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package,
 	manifest := fastRunManifest{
 		SourceFile: f.SourceFile,
 		OutputName: f.OutputName,
+		OutputDir:  f.OutputDir,
+		TokenPass:  f.TokenPass,
 		Files:      files,
 		Dirs:       dirs,
 	}
@@ -455,16 +507,18 @@ func fastRunDirsMatch(dirs []fastRunDirStamp) bool {
 	return true
 }
 
-func fastRunOutput(sourceFile, outputName string) (string, string) {
+func fastRunOutput(sourceFile, outputName, outputDir string) (string, string) {
 	baseName := filepath.Base(sourceFile)
 	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
 	if outputName != "" {
 		baseName = filepath.Base(outputName)
 	}
-	outputDir := "output"
-	sourceDir := filepath.Dir(sourceFile)
-	if strings.Contains(sourceDir, "test/input") || strings.Contains(sourceDir, "test\\input") {
-		outputDir = filepath.Join(filepath.Dir(filepath.Dir(sourceDir)), "test", "output")
+	if outputDir == "" {
+		outputDir = "output"
+		sourceDir := filepath.Dir(sourceFile)
+		if strings.Contains(sourceDir, "test/input") || strings.Contains(sourceDir, "test\\input") {
+			outputDir = filepath.Join(filepath.Dir(filepath.Dir(sourceDir)), "test", "output")
+		}
 	}
 	return outputDir, baseName
 }
