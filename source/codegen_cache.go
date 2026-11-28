@@ -96,8 +96,8 @@ func codegenCacheKey(packages []*Package, sourceFile, target string, release, sh
 	b.WriteString("\x00target:")
 	b.WriteString(target)
 	b.WriteString("\x00flags:")
-	fmt.Fprintf(&b, "single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;fstring=%t;crash=%t;bounds=%t;arena_debug=%t;release=%t;leaks=%t;fast=%t",
-		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, fstringLegacy,
+	fmt.Fprintf(&b, "single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;crash=%t;bounds=%t;arena_debug=%t;release=%t;leaks=%t;fast=%t",
+		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, inlineArraySlot, fstringLegacy,
 		CrashLineTracking, !noBoundsChecks, ArenaDebug, release, showLeaks, fast)
 	b.WriteString("\x00go:")
 	b.WriteString(runtime.Version())

@@ -91,8 +91,8 @@ func fastRunCacheKey(f fastRunFlags) string {
 		b.WriteString(d)
 		b.WriteByte('\x00')
 	}
-	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t",
-		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, fstringLegacy,
+	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t",
+		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, inlineArraySlot, fstringLegacy,
 		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea, f.TokenPass)
 	b.WriteString("\x00outdir:")
 	b.WriteString(f.OutputDir)

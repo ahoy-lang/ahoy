@@ -410,6 +410,11 @@ var arenaRoutingLevel string
 var arenaMarksEnabled = true
 var fstringLegacy bool
 
+// inlineArraySlot emits an inline unsigned bounds check for simple array
+// accesses, falling back to the full diagnostic helper only on failure.
+// off with -inline-array-slot=false.
+var inlineArraySlot = false
+
 // structAlias enables emitting large struct locals that are initialized from
 // an array element and only read through members as C pointers, avoiding a
 // full struct copy on every iteration. off with -struct-alias=false.
@@ -4623,20 +4628,44 @@ func (gen *CodeGenerator) emitBoundsFail(message, label, name, lineExpr, idxExpr
 // `({ int idx = ...; AhoyArray* arr = ...; check; arr->data[idx]; })`.
 // The runtime helper owns the temporary and the bounds check.
 func (gen *CodeGenerator) emitCheckedArraySlot(objExpr string, needsArrayCast bool, indexNode, node *ahoy.ASTNode, arrayName string) {
-	gen.output.WriteString("ahoy_array_slot(")
+	arrExpr := objExpr
 	if needsArrayCast {
-		gen.output.WriteString("(AhoyArray*)")
+		arrExpr = "(AhoyArray*)" + arrExpr
 	}
-	gen.output.WriteString(objExpr)
-	gen.output.WriteString(", ")
-	gen.generateNode(indexNode)
-	gen.output.WriteString(", \"")
-	gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
-	gen.output.WriteString("\", ")
-	gen.output.WriteString(strconv.Itoa(node.Line))
-	gen.output.WriteString(", \"")
-	gen.output.WriteString(escapeCFilename(arrayName))
-	gen.output.WriteString("\")")
+	emitHelper := func() {
+		gen.output.WriteString("ahoy_array_slot(")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(", ")
+		gen.generateNode(indexNode)
+		gen.output.WriteString(", \"")
+		gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+		gen.output.WriteString("\", ")
+		gen.output.WriteString(strconv.Itoa(node.Line))
+		gen.output.WriteString(", \"")
+		gen.output.WriteString(escapeCFilename(arrayName))
+		gen.output.WriteString("\")")
+	}
+	// Simple index expressions are pure, so repeating them in the cold path
+	// is safe. The inline unsigned check covers both negative and >= length
+	// in one comparison and removes a 5-argument call from every array read.
+	if inlineArraySlot && indexNode != nil &&
+		(indexNode.Type == ahoy.NODE_IDENTIFIER || indexNode.Type == ahoy.NODE_NUMBER) {
+		gen.output.WriteString("((")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(") != 0 && (unsigned)(")
+		gen.generateNode(indexNode)
+		gen.output.WriteString(") < (unsigned)((")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->length) ? (")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->data[")
+		gen.generateNode(indexNode)
+		gen.output.WriteString("]) : ")
+		emitHelper()
+		gen.output.WriteString(")")
+		return
+	}
+	emitHelper()
 }
 
 func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName string, indexNode *ahoy.ASTNode, valueNode *ahoy.ASTNode, elem string) {

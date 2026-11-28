@@ -1697,6 +1697,7 @@ func main() {
 	arenaMarksFlag := flag.Bool("arena-marks", true, "Emit watermark marks/rewinds")
 	frameBumpFlag := flag.Bool("frame-bump", true, "Frame-bump arena: reset once per frame instead of per-function watermarks")
 	structAliasFlag := flag.Bool("struct-alias", true, "Alias large struct locals read from arrays instead of copying")
+	inlineSlotFlag := flag.Bool("inline-array-slot", true, "Inline bounds check for simple array accesses")
 	fstringLegacyFlag := flag.Bool("fstring-legacy", false, "Use legacy static f-string buffers")
 	noSemanticsFlag := flag.Bool("no_semantics", false, "Skip semantic validation (type errors, undeclared names, duplicate definitions)")
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
@@ -1789,6 +1790,7 @@ func main() {
 	arenaMarksEnabled = *arenaMarksFlag
 	frameBumpArena = *frameBumpFlag
 	structAlias = *structAliasFlag
+	inlineArraySlot = *inlineSlotFlag
 	fstringLegacy = *fstringLegacyFlag
 
 	// Check for conflicting flags
