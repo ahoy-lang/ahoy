@@ -33,7 +33,7 @@ func generatedGNUConstructCounts(tb testing.TB) (statementExprs, typeofs, emptyB
 func TestGeneratedEditorGNUConstructBudgets(t *testing.T) {
 	statementExprs, typeofs, emptyBraces := generatedGNUConstructCounts(t)
 	t.Logf("generated editor C: statement_exprs=%d typeof=%d empty_braces=%d", statementExprs, typeofs, emptyBraces)
-	if statementExprs > 8393 {
+	if statementExprs > 3040 {
 		t.Fatalf("statement-expression budget exceeded: %d", statementExprs)
 	}
 	if typeofs > 0 {

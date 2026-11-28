@@ -934,6 +934,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("    int is_typed;\n")
 		gen.header.WriteString("    AhoyValueType element_type;\n")
 		gen.header.WriteString("};\n\n")
+		gen.header.WriteString("intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int line, const char* name);\n")
 		gen.header.WriteString("void ahoy_arena_array_register(AhoyArray* arr, AhoyArena* arena);\n")
 		gen.header.WriteString("void ahoy_arena_array_unregister(AhoyArray* arr);\n")
 		gen.header.WriteString("AhoyArena* ahoy_arena_array_arena(AhoyArray* arr);\n")
@@ -1538,7 +1539,23 @@ func slugForSource(path string) string {
 }
 
 func (gen *CodeGenerator) getArrayImplementation() string {
-	return `
+	src := ""
+	if !noBoundsChecks {
+		// The helper is only needed by bounds-checked reads; -fast must keep
+		// "bounds violation" out of the generated C.
+		src += `
+// Bounds-checked element load. Keeping the temporary and the check here lets
+// array reads stay ordinary C expressions instead of GNU statement expressions.
+intptr_t ahoy_array_slot(struct AhoyArray* arr, int idx, const char* file, int line, const char* name) {
+    if (idx < 0 || arr == NULL || idx >= arr->length) {
+        ahoy_bounds_fail(file, line, "Array bounds violation", "Array", name, idx, arr ? arr->length : 0);
+        return 0;
+    }
+    return arr->data[idx];
+}
+`
+	}
+	src += `
 // Dynamic Array Implementation
 typedef struct {
     void** data;
@@ -1580,6 +1597,7 @@ void freeArray(DynamicArray* arr) {
     free(arr);
 }
 `
+	return src
 }
 
 func (gen *CodeGenerator) getArenaImplementation() string {
@@ -4460,6 +4478,26 @@ func (gen *CodeGenerator) emitBoundsFail(message, label, name, lineExpr, idxExpr
 	gen.output.WriteString(", ")
 	gen.output.WriteString(lenExpr)
 	gen.output.WriteString("); ")
+}
+
+// emitCheckedArraySlot writes the standard-C replacement for an inline
+// `({ int idx = ...; AhoyArray* arr = ...; check; arr->data[idx]; })`.
+// The runtime helper owns the temporary and the bounds check.
+func (gen *CodeGenerator) emitCheckedArraySlot(objExpr string, needsArrayCast bool, indexNode, node *ahoy.ASTNode, arrayName string) {
+	gen.output.WriteString("ahoy_array_slot(")
+	if needsArrayCast {
+		gen.output.WriteString("(AhoyArray*)")
+	}
+	gen.output.WriteString(objExpr)
+	gen.output.WriteString(", ")
+	gen.generateNode(indexNode)
+	gen.output.WriteString(", \"")
+	gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+	gen.output.WriteString("\", ")
+	gen.output.WriteString(strconv.Itoa(node.Line))
+	gen.output.WriteString(", \"")
+	gen.output.WriteString(escapeCFilename(arrayName))
+	gen.output.WriteString("\")")
 }
 
 func (gen *CodeGenerator) generateBufferWrite(node *ahoy.ASTNode, arrayName string, indexNode *ahoy.ASTNode, valueNode *ahoy.ASTNode, elem string) {
@@ -16512,24 +16550,9 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 
 	// If bounds checking is enabled and not skipped (lvalue context handled separately)
 	if gen.enableBoundsChecking && !gen.skipBoundsCheck {
-		// For rvalue contexts, wrap in compound expression with bounds check
-		gen.output.WriteString("({ ")
-		gen.output.WriteString("int __idx = ")
-		gen.generateNode(node.Children[0])
-		gen.output.WriteString("; ")
-
-		if needsArrayCast {
-			gen.output.WriteString("AhoyArray* __arr = (AhoyArray*)")
-			gen.output.WriteString(objExpr)
-			gen.output.WriteString("; ")
-		} else {
-			gen.output.WriteString("AhoyArray* __arr = ")
-			gen.output.WriteString(objExpr)
-			gen.output.WriteString("; ")
-		}
-
-		gen.output.WriteString("if (__idx < 0 || __idx >= __arr->length) ")
-		gen.emitBoundsFail("Array bounds violation", "Array", arrayName, strconv.Itoa(node.Line), "__idx", "__arr->length")
+		// A helper owns the index temporary and the check, so the read stays
+		// a normal C expression with no GNU statement expression.
+		emitSlot := func() { gen.emitCheckedArraySlot(objExpr, needsArrayCast, node.Children[0], node, arrayName) }
 
 		// Check if we know the element type
 		if elemType, exists := gen.checkedArrayElem(arrayName, node); exists {
@@ -16537,7 +16560,9 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 			if cType == "double" || cType == "float" {
 				// A float element is a heap double: the runtime stores a pointer
 				// (see print_array_helper), so reading has to dereference it.
-				gen.output.WriteString("(*(double*)(intptr_t)__arr->data[__idx])")
+				gen.output.WriteString("(*(double*)(intptr_t)")
+				emitSlot()
+				gen.output.WriteString(")")
 			} else if cType != "int" {
 				// Check if this is a C struct OR Ahoy struct type stored as pointer
 				isCStruct := gen.cTypeDefinitions[cType] && !strings.HasSuffix(cType, "*") &&
@@ -16554,22 +16579,29 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 					// Dereference the pointer to get the struct value
 					gen.output.WriteString("(*(")
 					gen.output.WriteString(cType)
-					gen.output.WriteString("*)__arr->data[__idx])")
+					gen.output.WriteString("*)")
+					emitSlot()
+					gen.output.WriteString(")")
 				} else {
 					gen.output.WriteString("((")
 					gen.output.WriteString(cType)
-					gen.output.WriteString(")(intptr_t)__arr->data[__idx])")
+					gen.output.WriteString(")(intptr_t)")
+					emitSlot()
+					gen.output.WriteString(")")
 				}
 			} else {
 				// For int, cast from void* through intptr_t
-				gen.output.WriteString("((int)(intptr_t)__arr->data[__idx])")
+				gen.output.WriteString("((int)(intptr_t)")
+				emitSlot()
+				gen.output.WriteString(")")
 			}
 		} else {
 			// Unknown type, assume int
-			gen.output.WriteString("((int)(intptr_t)__arr->data[__idx])")
+			gen.output.WriteString("((int)(intptr_t)")
+			emitSlot()
+			gen.output.WriteString(")")
 		}
 
-		gen.output.WriteString("; })")
 		return
 	}
 
