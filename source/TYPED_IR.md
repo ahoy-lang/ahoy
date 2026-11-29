@@ -327,20 +327,32 @@ backend grows feature by feature.
 
 ## Incremental lowering measurement
 
-The per-source function-body cache is exercised by unit tests and a one-file
-editor edit reuses **1678 of 2008** function bodies. Measured codegen with the
-cache enabled vs disabled:
+The declaration skeleton is keyed by declaration-level AST facts plus defines.
+A body-only edit hits it and skips **every** whole-program pre-scan:
+interprocedural alias analysis, C header scanning, and the struct/contract/sum/
+enum/global/function declaration passes. `TestPreScanSkeletonCache` asserts that
+a cold build runs one full scan while a warm build and a one-file body edit run
+zero, and that all declaration tables are restored with function bodies still
+lowered.
+
+The function-body cache reuses 1678 of 2008 bodies on a one-file edit. Cached
+functions now carry the program-level artifacts created while lowering their
+bodies (lambdas, statics, switch-expression helpers, tuple temp numbering), so
+cached and uncached builds emit byte-identical C — verified both by unit test
+and by comparing the 14.8 MB generated C for the 28-file editor.
+
+Measured codegen on that editor (cold cache, then one-file comment edits with a
+warmed cache):
 
 ```text
-with pre-scan skeleton cache: 506.2 ms cold, 496.4 ms one-file edit
-without body/skeleton caches: 553.5 ms cold, 511.7 ms one-file edit
+caches enabled:  511 ms cold; 479/493/492 ms across three edits
+caches disabled: 400 ms cold; 418/390/397 ms across three edits
 ```
 
-The body cache reuses 1678 of 2008 functions on a one-file edit. The added
-pre-scan skeleton cache (keyed by declaration-level AST facts) skips
-interprocedural alias analysis when only bodies change; together they reduce
-codegen by roughly 15 ms on the editor edit. The remaining cost is dominated by
-emission and whole-program declaration setup, so the larger incremental wins
+So the caches avoid the pre-scans and most body lowering, but gob I/O for the
+~2000 cached bodies and the 1.1 MB skeleton offsets the saving: there is no net
+editor-level speedup yet. The declaration-scan skip is still kept for
+correctness and for declaration-heavy builds; the dominant incremental wins
 remain the per-function C emission cache and the object-file cache.
 
 ## Performance gates

@@ -1,6 +1,7 @@
 package typedir
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -127,32 +128,174 @@ $
 	}
 }
 
+func assertSkeletonDeclarations(t *testing.T, program *Program) {
+	t.Helper()
+	foundInner := false
+	for _, def := range program.Structs {
+		if def.Name == "Inner" {
+			foundInner = true
+		}
+	}
+	if !foundInner || len(program.Enums) != 1 ||
+		len(program.Sums) != 1 || len(program.Contracts) != 1 {
+		t.Fatalf("declaration tables lost on skeleton hit: structs=%d enums=%d sums=%d contracts=%d",
+			len(program.Structs), len(program.Enums), len(program.Sums), len(program.Contracts))
+	}
+	if len(program.CStructs) == 0 || len(program.Globals) < 2 || len(program.Functions) != 3 {
+		t.Fatalf("header/global/function tables lost on skeleton hit: cstructs=%d globals=%d funcs=%d",
+			len(program.CStructs), len(program.Globals), len(program.Functions))
+	}
+	var main *Function
+	for _, fn := range program.Functions {
+		if fn.Name == "main" {
+			main = fn
+		}
+	}
+	if main == nil || len(main.Body) == 0 {
+		t.Fatal("function bodies were not lowered after skeleton restore")
+	}
+}
+
 func TestPreScanSkeletonCache(t *testing.T) {
 	dir := t.TempDir()
+	headerPath := filepath.Join(dir, "types.h")
+	if err := os.WriteFile(headerPath, []byte("typedef struct { int x; } Point;\nint header_add(int a, int b);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	mainPath := filepath.Join(dir, "main.ahoy")
-	helperPath := filepath.Join(dir, "helper.ahoy")
-	if err := os.WriteFile(mainPath, []byte("program p\n@ main || do\n v: int = helper()\n print(v)\n$\n"), 0o644); err != nil {
+	src := fmt.Sprintf(`program p
+import %q
+
+enum Color:
+ red
+ green
+$
+
+struct Inner:
+ value: int
+$
+
+sum Shape:
+ None
+ Circle|radius:int|
+$
+
+@ (i Inner) read || int do
+ return i.value
+$
+
+contract Reader:
+ read || int
+$
+
+seed: int = 2
+limit: int = 5
+
+@ helper || int do
+ return seed
+$
+
+@ main || do
+ v: int = helper()
+ print(v)
+$
+`, headerPath)
+	if err := os.WriteFile(mainPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(helperPath, []byte("program p\n@ helper || int do\n return 41\n$\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mainAST := parseWithFile(t, "program p\n@ main || do\n v: int = helper()\n print(v)\n$\n", mainPath)
-	helperAST := parseWithFile(t, "program p\n@ helper || int do\n return 41\n$\n", helperPath)
-	combined := &ahoy.ASTNode{Children: append(mainAST.Children, helperAST.Children[1:]...)}
+	ast := parseWithFile(t, src, mainPath)
+
+	scanCount := 0
+	oldHook := declarationScanHook
+	declarationScanHook = func() { scanCount++ }
+	defer func() { declarationScanHook = oldHook }()
 
 	cache := newCountingLowerCache()
-	if _, err := BuildWithCache(combined, mainPath, cache); err != nil {
+	program, err := BuildWithCache(ast, mainPath, cache)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if scanCount != 1 {
+		t.Fatalf("cold build ran %d declaration scans, want 1", scanCount)
 	}
 	if cache.skeletonHits != 0 || len(cache.skeletons) != 1 {
-		t.Fatalf("cold pre-scan cache = %+v", cache)
+		t.Fatalf("cold skeleton cache = %+v", cache)
 	}
-	if _, err := BuildWithCache(combined, mainPath, cache); err != nil {
+	assertSkeletonDeclarations(t, program)
+
+	// Warm build: identical declarations must skip every pre-scan.
+	program, err = BuildWithCache(ast, mainPath, cache)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if scanCount != 1 {
+		t.Fatalf("warm build re-ran declaration scans: %d", scanCount)
+	}
 	if cache.skeletonHits != 1 {
-		t.Fatalf("pre-scan skeleton was not reused: %+v", cache)
+		t.Fatalf("skeleton was not reused: %+v", cache)
+	}
+	assertSkeletonDeclarations(t, program)
+
+	// A one-file body edit must still hit the skeleton and re-lower only that body.
+	edited := fmt.Sprintf(`program p
+import %q
+
+enum Color:
+ red
+ green
+$
+
+struct Inner:
+ value: int
+$
+
+sum Shape:
+ None
+ Circle|radius:int|
+$
+
+@ (i Inner) read || int do
+ return i.value
+$
+
+contract Reader:
+ read || int
+$
+
+seed: int = 2
+limit: int = 5
+
+@ helper || int do
+ return 42
+$
+
+@ main || do
+ v: int = helper()
+ print(v)
+$
+`, headerPath)
+	if err := os.WriteFile(mainPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	editedAST := parseWithFile(t, edited, mainPath)
+	program, err = BuildWithCache(editedAST, mainPath, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scanCount != 1 {
+		t.Fatalf("one-file edit re-ran declaration scans: %d", scanCount)
+	}
+	if cache.skeletonHits != 2 {
+		t.Fatalf("one-file edit missed the skeleton: %+v", cache)
+	}
+	assertSkeletonDeclarations(t, program)
+	for _, fn := range program.Functions {
+		if fn.Name == "helper" {
+			if len(fn.Body) == 0 || fn.Body[len(fn.Body)-1].Expr == nil ||
+				fn.Body[len(fn.Body)-1].Expr.Value != "42" {
+				t.Fatalf("edited helper body was not re-lowered: %+v", fn.Body)
+			}
+		}
 	}
 }
 
@@ -165,5 +308,68 @@ func TestDiskLowerCacheRoundTrip(t *testing.T) {
 	cache = NewDiskLowerCache(dir)
 	if got, ok := cache.Lookup("group|entry"); !ok || got.Name != "f" {
 		t.Fatalf("disk round trip failed: %+v %v", got, ok)
+	}
+}
+
+func TestLowerCachePreservesBodyExtras(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.ahoy")
+	src := `program extras
+@ f || int do
+ static hits: int = 0
+ hits = hits + 1
+ base: int = hits + 1
+ callback: fn|int|->int = (x:int): x + base
+ y: int = switch base:
+   on 2: callback(3)
+   _: 0
+ $
+ return y
+$
+
+@ main || do
+ print(f(), f())
+$
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ast := parseWithFile(t, src, path)
+
+	uncached, err := BuildWithCache(ast, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := EmitC11(uncached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(uncached.Lambdas) == 0 || len(uncached.Statics) == 0 || len(uncached.SwitchExprs) == 0 {
+		t.Fatalf("test source did not generate body extras: lambdas=%d statics=%d switches=%d",
+			len(uncached.Lambdas), len(uncached.Statics), len(uncached.SwitchExprs))
+	}
+
+	cache := newCountingLowerCache()
+	cold, err := BuildWithCache(ast, path, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm, err := BuildWithCache(ast, path, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache.hits == 0 {
+		t.Fatal("function bodies were not reused on the warm build")
+	}
+	first, err := EmitC11(cold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := EmitC11(warm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != plain || second != plain {
+		t.Fatalf("body cache changed emitted C: cold=%d warm=%d uncached=%d", len(first), len(second), len(plain))
 	}
 }

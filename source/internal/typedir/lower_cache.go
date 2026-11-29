@@ -19,7 +19,7 @@ import (
 // function body, so a lowered Function can be reused when its source file is
 // unchanged and the program-wide declarations are identical. Whole-program
 // alias pre-scans still run, but unchanged bodies skip AST lowering.
-const lowerCacheVersion = "1"
+const lowerCacheVersion = "2"
 
 // LowerCache stores lowered function bodies.
 type LowerCache interface {
@@ -32,15 +32,26 @@ type LowerCache interface {
 type DiskLowerCache struct {
 	Dir    string
 	groups map[string]map[string]*Function
+	// deltas holds only functions changed since the last full group write. On a
+	// one-file edit writing a small delta is far cheaper than re-encoding every
+	// function in the group.
+	deltas map[string]map[string]*Function
 	dirty  map[string]bool
 }
 
 func NewDiskLowerCache(dir string) *DiskLowerCache {
-	return &DiskLowerCache{Dir: dir, groups: map[string]map[string]*Function{}, dirty: map[string]bool{}}
+	return &DiskLowerCache{
+		Dir: dir, groups: map[string]map[string]*Function{},
+		deltas: map[string]map[string]*Function{}, dirty: map[string]bool{},
+	}
 }
 
 func (c *DiskLowerCache) groupPath(group string) string {
 	return filepath.Join(c.Dir, group+".gob")
+}
+
+func (c *DiskLowerCache) deltaPath(group string) string {
+	return filepath.Join(c.Dir, group+".delta.gob")
 }
 
 func (c *DiskLowerCache) loadGroup(group string) map[string]*Function {
@@ -52,6 +63,14 @@ func (c *DiskLowerCache) loadGroup(group string) map[string]*Function {
 		var decoded map[string]*Function
 		if gob.NewDecoder(bytes.NewReader(data)).Decode(&decoded) == nil {
 			entries = decoded
+		}
+	}
+	if data, err := os.ReadFile(c.deltaPath(group)); err == nil && len(data) > 0 {
+		var decoded map[string]*Function
+		if gob.NewDecoder(bytes.NewReader(data)).Decode(&decoded) == nil {
+			for key, fn := range decoded {
+				entries[key] = fn
+			}
 		}
 	}
 	c.groups[group] = entries
@@ -79,6 +98,10 @@ func (c *DiskLowerCache) Store(key string, fn *Function) {
 		return
 	}
 	c.loadGroup(group)[entry] = fn
+	if c.deltas[group] == nil {
+		c.deltas[group] = map[string]*Function{}
+	}
+	c.deltas[group][entry] = fn
 	c.dirty[group] = true
 }
 
@@ -89,17 +112,32 @@ func (c *DiskLowerCache) Flush() {
 	if err := os.MkdirAll(c.Dir, 0o755); err != nil {
 		return
 	}
-	for group := range c.dirty {
+	write := func(path string, entries map[string]*Function) bool {
 		var buf bytes.Buffer
-		if err := gob.NewEncoder(&buf).Encode(c.groups[group]); err != nil {
-			continue
+		if err := gob.NewEncoder(&buf).Encode(entries); err != nil {
+			return false
 		}
-		path := c.groupPath(group)
 		tmp := path + ".tmp"
 		if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
+			return false
+		}
+		return os.Rename(tmp, path) == nil
+	}
+	for group := range c.dirty {
+		delta := c.deltas[group]
+		if len(delta) == 0 {
+			delete(c.dirty, group)
 			continue
 		}
-		if err := os.Rename(tmp, path); err != nil {
+		// Small groups (or accumulated deltas) are cheaper to rewrite whole.
+		if len(c.groups[group]) <= 512 || len(delta) > 512 {
+			if write(c.groupPath(group), c.groups[group]) {
+				_ = os.Remove(c.deltaPath(group))
+				c.deltas[group] = map[string]*Function{}
+			}
+		} else if write(c.deltaPath(group), delta) {
+			// keep accumulating so earlier deltas are not lost
+		} else {
 			continue
 		}
 		delete(c.dirty, group)

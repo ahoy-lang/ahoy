@@ -424,6 +424,13 @@ type Function struct {
 	Defers   []Stmt // statements run on every exit path
 	External bool   // declared in an imported C header; no IR body
 	Position Position
+
+	// Program-level artifacts created while lowering this function's body.
+	// The body cache must carry them, otherwise a reused body emits calls to
+	// helpers (lambdas, statics, switch expressions) that are never defined.
+	Lambdas     []*Lambda
+	Statics     []*StaticVar
+	SwitchExprs []*SwitchExprFunc
 }
 
 type Parameter struct {

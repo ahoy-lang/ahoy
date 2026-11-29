@@ -171,84 +171,74 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 	for _, name := range importedFuncNames {
 		b.importedFuncs[name] = true
 	}
+	sk, hasSkeletonCache := cache.(skeletonCache)
+	key := ""
+	if hasSkeletonCache {
+		key = "skel-v" + lowerSkeletonVersion + "|" + astDeclFingerprint(all) + "|" + definesFingerprint()
+	}
 	skeletonOK := false
-	if sk, ok := cache.(skeletonCache); ok {
-		key := astDeclFingerprint(all) + "|" + definesFingerprint()
+	if hasSkeletonCache {
 		if saved, hit := sk.LookupSkeleton(key); hit {
-			if saved.Aliases == nil {
-				saved.Aliases = map[string]string{}
-			}
-			if saved.ReturnPaths == nil {
-				saved.ReturnPaths = map[string]string{}
-			}
-			if saved.CalleeAliases == nil {
-				saved.CalleeAliases = map[string][][2]string{}
-			}
-			if saved.FuncParams == nil {
-				saved.FuncParams = map[string][]string{}
-			}
-			if saved.ImportedFuncs == nil {
-				saved.ImportedFuncs = map[string]bool{}
-			}
-			b.aliases = saved.Aliases
-			b.returnPaths = saved.ReturnPaths
-			b.calleeAliases = saved.CalleeAliases
-			b.funcParams = saved.FuncParams
-			b.importedFuncs = saved.ImportedFuncs
+			saved.restore(b)
 			skeletonOK = true
 		}
 	}
 	if !skeletonOK {
+		if declarationScanHook != nil {
+			declarationScanHook()
+		}
 		b.collectInterproceduralAliases(all)
-		if sk, ok := cache.(skeletonCache); ok {
-			sk.StoreSkeleton(astDeclFingerprint(all)+"|"+definesFingerprint(), &lowerSkeleton{
-				Aliases: b.aliases, ReturnPaths: b.returnPaths,
-				CalleeAliases: b.calleeAliases, FuncParams: b.funcParams,
-				ImportedFuncs: b.importedFuncs,
-			})
-		}
-	}
-	for _, child := range all.Children {
-		if child.Type == ahoy.NODE_CONSTANT_DECLARATION {
-			name := strings.TrimSuffix(strings.TrimSpace(child.Value), "::")
-			typ, err := b.resolveType(child.DataType)
-			if err != nil || !typ.IsValueType() || len(child.Children) != 1 {
-				return nil, b.errorf(child, "unsupported constant %q", child.Value)
+		for _, child := range all.Children {
+			if child.Type == ahoy.NODE_CONSTANT_DECLARATION {
+				name := strings.TrimSuffix(strings.TrimSpace(child.Value), "::")
+				typ, err := b.resolveType(child.DataType)
+				if err != nil || !typ.IsValueType() || len(child.Children) != 1 {
+					return nil, b.errorf(child, "unsupported constant %q", child.Value)
+				}
+				init, err := b.lowerExpr(child.Children[0])
+				if err != nil {
+					return nil, err
+				}
+				b.globals[name] = typ
+				b.program.Globals = append(b.program.Globals, &GlobalVar{
+					Name: name, Type: typ, IsConst: true, Init: init, Position: b.pos(child),
+				})
 			}
-			init, err := b.lowerExpr(child.Children[0])
-			if err != nil {
-				return nil, err
-			}
-			b.globals[name] = typ
-			b.program.Globals = append(b.program.Globals, &GlobalVar{
-				Name: name, Type: typ, IsConst: true, Init: init, Position: b.pos(child),
-			})
 		}
-	}
-	for _, child := range all.Children {
-		if child.Type == ahoy.NODE_IMPORT_STATEMENT {
-			path := child.Value
-			if !filepath.IsAbs(path) && child.File != "" {
-				path = filepath.Join(filepath.Dir(child.File), path)
+		for _, child := range all.Children {
+			if child.Type == ahoy.NODE_IMPORT_STATEMENT {
+				path := child.Value
+				if !filepath.IsAbs(path) && child.File != "" {
+					path = filepath.Join(filepath.Dir(child.File), path)
+				}
+				b.program.Imports = append(b.program.Imports, filepath.Clean(path))
 			}
-			b.program.Imports = append(b.program.Imports, filepath.Clean(path))
 		}
-	}
-	b.collectCHeaderFuncs()
-	if err := b.collectCStructs(); err != nil {
-		return nil, err
-	}
-	if err := b.collectContracts(all); err != nil {
-		return nil, err
-	}
-	if err := b.collectSums(all); err != nil {
-		return nil, err
-	}
-	if err := b.collectEnums(all); err != nil {
-		return nil, err
-	}
-	if err := b.collectStructs(all); err != nil {
-		return nil, err
+		b.collectCHeaderFuncs()
+		if err := b.collectCStructs(); err != nil {
+			return nil, err
+		}
+		if err := b.collectContracts(all); err != nil {
+			return nil, err
+		}
+		if err := b.collectSums(all); err != nil {
+			return nil, err
+		}
+		if err := b.collectEnums(all); err != nil {
+			return nil, err
+		}
+		if err := b.collectStructs(all); err != nil {
+			return nil, err
+		}
+		if err := b.collectGlobals(all); err != nil {
+			return nil, err
+		}
+		if err := b.collectFunctions(all); err != nil {
+			return nil, err
+		}
+		if hasSkeletonCache {
+			sk.StoreSkeleton(key, snapshotSkeleton(b))
+		}
 	}
 	knownStructs = map[string]bool{}
 	for name := range b.structs {
@@ -257,12 +247,6 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 	knownContracts = map[string]bool{}
 	for name := range b.contractDefs {
 		knownContracts[name] = true
-	}
-	if err := b.collectGlobals(all); err != nil {
-		return nil, err
-	}
-	if err := b.collectFunctions(all); err != nil {
-		return nil, err
 	}
 	declFingerprint := ""
 	if cache != nil {
@@ -289,9 +273,17 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			}
 			cacheKey = functionLowerKey(fn, file, declFingerprint)
 		}
+		lStart := len(b.program.Lambdas)
+		sStart := len(b.program.Statics)
+		wStart := len(b.program.SwitchExprs)
 		if cacheKey != "" {
 			if cached, hit := cache.Lookup(cacheKey); hit && !hasUnregisteredCall(cached.Body, b.funcs) {
 				fn.Body = cached.Body
+				fn.Lambdas = cached.Lambdas
+				fn.Statics = cached.Statics
+				fn.SwitchExprs = cached.SwitchExprs
+				b.bumpTupleTempCount(fn.Body)
+				b.appendBodyExtras(fn)
 				b.program.Functions = append(b.program.Functions, fn)
 				continue
 			}
@@ -301,6 +293,10 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			return nil, err
 		}
 		fn.Body = body
+		fn.Lambdas = append([]*Lambda(nil), b.program.Lambdas[lStart:]...)
+		fn.Statics = append([]*StaticVar(nil), b.program.Statics[sStart:]...)
+		fn.SwitchExprs = append([]*SwitchExprFunc(nil), b.program.SwitchExprs[wStart:]...)
+		b.bumpNameCounters()
 		if cacheKey != "" && !hasUnregisteredCall(fn.Body, b.funcs) {
 			cache.Store(cacheKey, fn)
 		}
@@ -320,6 +316,44 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 		return nil, err
 	}
 	return b.program, nil
+}
+
+// appendBodyExtras restores program-level artifacts generated while lowering a
+// cached function body. Without this, generated C references helpers that are
+// never defined.
+func (b *builder) appendBodyExtras(fn *Function) {
+	b.program.Lambdas = append(b.program.Lambdas, fn.Lambdas...)
+	b.program.Statics = append(b.program.Statics, fn.Statics...)
+	b.program.SwitchExprs = append(b.program.SwitchExprs, fn.SwitchExprs...)
+	b.bumpNameCounters()
+}
+
+func (b *builder) bumpNameCounters() {
+	if n := len(b.program.Lambdas); n > b.lambdaCount {
+		b.lambdaCount = n
+	}
+	if n := len(b.program.SwitchExprs); n > b.switchExprCount {
+		b.switchExprCount = n
+	}
+}
+
+// bumpTupleTempCount keeps generated temporary names identical whether bodies
+// are lowered or restored from cache. Tuple temporaries are function-local, so
+// this only affects output stability, never semantics.
+func (b *builder) bumpTupleTempCount(stmts []Stmt) {
+	for i := range stmts {
+		s := &stmts[i]
+		if strings.HasPrefix(s.Name, "__tuple_tmp") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(s.Name, "__tuple_tmp")); err == nil && n > b.tupleTempCount {
+				b.tupleTempCount = n
+			}
+		}
+		b.bumpTupleTempCount(s.Body)
+		b.bumpTupleTempCount(s.Else)
+		for j := range s.Cases {
+			b.bumpTupleTempCount(s.Cases[j].Body)
+		}
+	}
 }
 
 // collectCStructs reads typedef struct declarations from imported headers so
