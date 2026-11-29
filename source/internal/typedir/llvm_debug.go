@@ -46,6 +46,7 @@ func (g *llvmGen) setDebug(pos Position) {
 		g.dbgLoc = 0
 		return
 	}
+	g.emitCrashLocation(pos, g.currentFunc)
 	if id, ok := g.dbgLocations[pos]; ok {
 		g.dbgLoc = id
 		return
