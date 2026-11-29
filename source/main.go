@@ -1815,9 +1815,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *typedIRFlag && (*hotReloadFlag || *coldReloadFlag || *seaFlag) {
-		fmt.Println("Error: -typed-ir cannot be combined with -hotreload, -coldreload, or -sea")
-		fmt.Println("The typed-IR backend currently targets portable C11 compiled by TCC/GCC/Clang.")
+	// The typed C11 backend can feed the sea compiler and both reload modes.
+	// Only the LLVM IR backend has no C translation unit for those paths.
+	if *typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag) && (*hotReloadFlag || *coldReloadFlag || *seaFlag) {
+		fmt.Println("Error: -typed-ir -typed-ir-backend=llvm-ir cannot be combined with -hotreload, -coldreload, or -sea")
+		fmt.Println("Those modes need a C translation unit; use the default c11 backend.")
 		os.Exit(1)
 	}
 	if !*typedIRFlag && *typedIRBackendFlag != "c11" {
@@ -2515,13 +2517,23 @@ func main() {
 
 	// Hot reload mode - generate shared library and host
 	if *hotReloadFlag {
+		hotReloadUseTypedIR = *typedIRFlag
+		hotReloadDefines = defines
+		hotReloadPackageASTs = []*ahoy.ASTNode{}
+		for _, imported := range collectPackages(pkg, imports) {
+			for _, importedFile := range imported.Files {
+				if importedFile.AST != nil {
+					hotReloadPackageASTs = append(hotReloadPackageASTs, importedFile.AST)
+				}
+			}
+		}
 		handleHotReload(sourceFile, ast, absPath, hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)
 		return // Hot reload runs indefinitely
 	}
 
 	// Cold reload mode - watch and auto-recompile
 	if *coldReloadFlag {
-		handleColdReload(sourceFile, absPath)
+		handleColdReload(sourceFile, absPath, *typedIRFlag, defines)
 		return // Cold reload runs indefinitely
 	}
 
@@ -3677,7 +3689,7 @@ func handleHotReload(sourceFile string, ast *ahoy.ASTNode, absPath string, hasRa
 }
 
 // handleColdReload watches files and auto-recompiles (restarts program)
-func handleColdReload(sourceFile string, absPath string) {
+func handleColdReload(sourceFile string, absPath string, typedIR bool, defines []string) {
 	fmt.Println("\n❄️  Cold Reload Mode - Auto-recompile enabled")
 	fmt.Println("📝 Edit and save to auto-recompile and restart")
 	fmt.Println("⚡ Using fast compilation")
@@ -3687,7 +3699,7 @@ func handleColdReload(sourceFile string, absPath string) {
 	sourceDir := filepath.Dir(absPath)
 
 	// Do initial compilation and run
-	compileAndRunCold(sourceFile, true)
+	compileAndRunCold(sourceFile, true, typedIR, defines)
 
 	// Watch for changes
 	watcher, err := fsnotify.NewWatcher()
@@ -3723,7 +3735,7 @@ func handleColdReload(sourceFile string, absPath string) {
 
 				debounceTimer = time.AfterFunc(coldReloadDebounce, func() {
 					fmt.Println("\n📝 Change detected, recompiling...")
-					compileAndRunCold(sourceFile, false)
+					compileAndRunCold(sourceFile, false, typedIR, defines)
 				})
 			}
 
@@ -4000,7 +4012,7 @@ func recompileLibraryHot(sourceFile, libSourceFile, libFile string, hasRaylib bo
 }
 
 // compileAndRunCold compiles and runs for cold reload mode
-func compileAndRunCold(sourceFile string, isInitial bool) {
+func compileAndRunCold(sourceFile string, isInitial bool, typedIR bool, defines []string) {
 	start := time.Now()
 
 	// Get absolute path
@@ -4030,8 +4042,29 @@ func compileAndRunCold(sourceFile string, isInitial bool) {
 	// Merge package with imports
 	ast := MergeWithImports(pkg, imports)
 
-	// Generate C code
-	headerCode, files := generateC(ast, sourceFile)
+	// Generate C code. Cold reload uses the same backend selection as a
+	// normal build; typed IR contributes its C11 translation unit here.
+	var headerCode string
+	var files map[string]string
+	if typedIR {
+		setTypedIRDefines(defines)
+		packageASTs := []*ahoy.ASTNode{}
+		for _, imported := range collectPackages(pkg, imports) {
+			for _, importedFile := range imported.Files {
+				if importedFile.AST != nil {
+					packageASTs = append(packageASTs, importedFile.AST)
+				}
+			}
+		}
+		var genErr error
+		headerCode, files, genErr = generateTypedIRC(ast, sourceFile, packageASTs)
+		if genErr != nil {
+			fmt.Printf("❌ Typed IR code generation failed: %v\n", genErr)
+			return
+		}
+	} else {
+		headerCode, files = generateC(ast, sourceFile)
+	}
 	cCode, ok := files["main.c"]
 	if !ok || cCode == "" {
 		fmt.Println("❌ Code generation failed")
@@ -4045,6 +4078,10 @@ func compileAndRunCold(sourceFile string, isInitial bool) {
 	baseName := filepath.Base(sourceFile)
 	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
 	outputFile := filepath.Join(outputDir, baseName+".c")
+	if typedIR {
+		// Typed IR emits one unity translation unit named main.c.
+		outputFile = filepath.Join(outputDir, "main.c")
+	}
 	executable := filepath.Join(outputDir, baseName)
 
 	// Write every generated TU.

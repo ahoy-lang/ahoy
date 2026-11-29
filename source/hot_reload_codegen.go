@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"ahoy"
@@ -10,11 +11,20 @@ import (
 // GenerateCWithHotReload generates both a shared library and hot reload host
 // Returns: (libraryCode, hostCode)
 func GenerateCWithHotReload(ast *ahoy.ASTNode, filename string, hasRaylib bool, raylibPath string) (string, string) {
-	// Generate the normal C code
-	_, files := generateC(ast, filename)
-	normalCode := ""
-	if c, ok := files["main.c"]; ok {
-		normalCode = c
+	// Generate the normal C code. With -typed-ir the same lowered, optimized
+	// IR that feeds the normal C11 backend is used for the reload library.
+	var normalCode string
+	if hotReloadUseTypedIR {
+		setTypedIRDefines(hotReloadDefines)
+		_, files, err := generateTypedIRC(ast, filename, hotReloadPackageASTs)
+		if err != nil {
+			fmt.Printf("Error generating typed IR for hot reload: %v\n", err)
+			os.Exit(1)
+		}
+		normalCode = files["main.c"]
+	} else {
+		_, files := generateC(ast, filename)
+		normalCode = files["main.c"]
 	}
 
 	// Transform it into a hot-reloadable library
@@ -48,6 +58,9 @@ int ahoy_check_reload(void);
 	// Replace main() with ahoy_game_main(int argc, char** argv)
 	// Handle both `int main()` and `int main(int argc, char** argv)`
 	modifiedCode := cCode
+	// The typed-IR C11 emitter writes `int main(void) {`; the legacy emitter
+	// writes `int main() {`. Both must become the exported reload entry.
+	modifiedCode = strings.ReplaceAll(modifiedCode, "int main(void) {", "int ahoy_game_main(int argc, char** argv) {")
 	if strings.Contains(modifiedCode, "int main() {") {
 		// No parameters version - add them
 		modifiedCode = strings.ReplaceAll(modifiedCode, "int main() {", "int ahoy_game_main(int argc, char** argv) {")

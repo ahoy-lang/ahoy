@@ -26,8 +26,13 @@ ahoy -f program.ahoy -typed-ir -release -r
 ahoy -f program.ahoy -typed-ir -typed-ir-backend=llvm-ir -r
 ```
 
-`-typed-ir` currently cannot be combined with `-sea`, `-hotreload`, or
-`-coldreload`. It fully supports `-cache`: unchanged builds can reuse parsed
+`-typed-ir` can be combined with `-sea`, `-hotreload`, and `-coldreload`: all
+three consume the typed backend's C11 translation unit. The `llvm-ir` backend
+cannot use those modes because it emits no C. Very large C-import-heavy
+programs (such as the full Bell editor) may still exceed what the sea
+compiler's C parser accepts; the default TCC/GCC path remains the reference.
+
+It fully supports `-cache`: unchanged builds can reuse parsed
 ASTs and validation, generated C, and successfully linked executables. Cache
 keys include the backend, every source/header content hash, `-D` defines,
 codegen flags, and compiler identity, so legacy and typed-IR artifacts cannot

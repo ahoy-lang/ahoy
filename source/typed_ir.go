@@ -8,6 +8,13 @@ import (
 
 func setTypedIRDefines(defines []string) { typedir.SetDefines(defines) }
 
+// Reload modes run their own codegen outside the main compile pipeline. These
+// globals carry the backend choice and already-resolved inputs into those
+// paths; they are written once at startup and read only while the mode runs.
+var hotReloadUseTypedIR bool
+var hotReloadDefines []string
+var hotReloadPackageASTs []*ahoy.ASTNode
+
 // buildTypedIRProgram is the lowering + optimization stage shared by the
 // normal compiler path and the lowered-IR cache.
 func buildTypedIRProgram(ast *ahoy.ASTNode, sourceFile string, packageASTs []*ahoy.ASTNode) (*typedir.Program, error) {

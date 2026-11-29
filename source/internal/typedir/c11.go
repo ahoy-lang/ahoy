@@ -75,12 +75,18 @@ func EmitC11(program *Program) (string, error) {
 	g.emitCrashRuntime()
 	g.line("")
 	g.line("#include <stdbool.h>")
+	g.line("#include <errno.h>")
 	g.line("#include <stddef.h>")
 	g.line("#include <stdint.h>")
 	g.line("#include <stdio.h>")
 	g.line("#include <stdlib.h>")
 	g.line("#include <string.h>")
 	g.line("#include <math.h>")
+	g.line("")
+	// The sea compiler's libc model does not expose EEXIST. The value is 17 on
+	// both Linux and macOS, and mkdir-p only needs it to tolerate an existing
+	// directory, so use a backend-owned constant instead of libc errno.
+	g.line("#define AHOY_EEXIST 17")
 	g.line("")
 	for _, def := range program.Enums {
 		for i, member := range def.Members {
@@ -981,7 +987,7 @@ func (g *c11Gen) emitLegacyShims(program *Program, arrays []Type) {
 		"bool fs_exists(const char* p) { struct stat st; return p && stat(p, &st) == 0; }",
 		"bool fs_is_dir(const char* p) { struct stat st; return p && stat(p, &st) == 0 && S_ISDIR(st.st_mode); }",
 		"bool fs_mkdir(const char* p) { return p && mkdir(p, 0755) == 0; }",
-		"bool fs_mkdirp(const char* p) { char b[1024]; size_t i; if (!p || !*p) return false; snprintf(b, sizeof(b), \"%s\", p); for (i = 1; b[i]; i++) if (b[i] == '/') { b[i] = 0; if (b[1] && mkdir(b, 0755) != 0 && errno != EEXIST) return false; b[i] = '/'; } return mkdir(b, 0755) == 0 || errno == EEXIST; }",
+		"bool fs_mkdirp(const char* p) { char b[1024]; size_t i; if (!p || !*p) return false; snprintf(b, sizeof(b), \"%s\", p); for (i = 1; b[i]; i++) if (b[i] == '/') { b[i] = 0; if (b[1] && mkdir(b, 0755) != 0 && errno != AHOY_EEXIST) return false; b[i] = '/'; } return mkdir(b, 0755) == 0 || errno == AHOY_EEXIST; }",
 		"bool fs_remove(const char* p) { return p && remove(p) == 0; }",
 		"double fs_mtime(const char* p) { struct stat st; if (!p || stat(p, &st) != 0) return 0.0; return (double)st.st_mtime; }",
 		"bool fs_copy(const char* src, const char* dst) { FILE* a; FILE* b; char buf[8192]; size_t n; if (!src || !dst) return false; a = fopen(src, \"rb\"); if (!a) return false; b = fopen(dst, \"wb\"); if (!b) { fclose(a); return false; } while ((n = fread(buf, 1, sizeof(buf), a)) > 0) fwrite(buf, 1, n, b); fclose(a); fclose(b); return true; }",
