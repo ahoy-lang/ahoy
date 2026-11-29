@@ -249,6 +249,7 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 		knownContracts[name] = true
 	}
 	declFingerprint := ""
+	fileHashes := map[string]string{}
 	if cache != nil {
 		declFingerprint = programDeclFingerprint(b.program)
 	}
@@ -271,7 +272,7 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			if file == "" {
 				file = sourceFile
 			}
-			cacheKey = functionLowerKey(fn, file, declFingerprint)
+			cacheKey = functionLowerKey(fn, file, declFingerprint, sourceFileHash(file, fileHashes))
 		}
 		lStart := len(b.program.Lambdas)
 		sStart := len(b.program.Statics)

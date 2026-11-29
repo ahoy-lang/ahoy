@@ -213,13 +213,9 @@ func definesFingerprint() string {
 
 // functionLowerKey returns "group|entry". The group is the source file hash,
 // the entry combines the function name with program declarations and defines.
-func functionLowerKey(fn *Function, sourceFile string, declFingerprint string) string {
-	data, err := os.ReadFile(sourceFile)
-	contentHash := ""
-	if err == nil {
-		sum := sha256.Sum256(data)
-		contentHash = hex.EncodeToString(sum[:])
-	}
+// contentHash is the caller's once-per-file hash: hashing the file here would
+// re-read it for every function in it (~2000 times on a large program).
+func functionLowerKey(fn *Function, sourceFile, declFingerprint, contentHash string) string {
 	var b strings.Builder
 	b.WriteString("lower-v" + lowerCacheVersion)
 	b.WriteByte(0)

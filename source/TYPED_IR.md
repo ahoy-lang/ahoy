@@ -357,7 +357,11 @@ Three avoidable costs were removed during measurement:
   is now keyed only by inputs that can change a body's C without changing its
   source file or the shared preamble (`-D` defines and imported C headers);
   source contents are already part of `functionIRKey`. `TestEmitterContextFingerprintSkipsSourceContents`
-  pins this distinction down.
+  pins this distinction down;
+- `functionLowerKey` re-read and SHA-256-hashed a source file for **every**
+  function in it (~2000 reads per edit). The hash is now computed once per file
+  per build with the existing `sourceFileHash` helper and passed to the key
+  function, cutting another ~55 ms.
 
 The emission cache also records how many program-wide `__ahoy_tN` temporaries a
 function consumed and includes the counter's entry value in its key. Replaying
@@ -375,12 +379,14 @@ before this work:                   479 / 493 / 492 ms
 after save-skip:                    413 / 406 / 421 ms
 after optimized-body caching:       388 / 404 / 399 ms
 after emission-cache identity fix:  300 / 312 / 323 ms
+after once-per-file hashing:        256 / 236 / 248 ms
 caches disabled baseline:           418 / 390 / 397 ms
 ```
 
-That is roughly a 40% reduction from the starting point, and the caches are now
-clearly faster than disabling them. The remaining cost is dominated by gob
-decoding of ~2000 cached bodies and by assembling the large `main.c` string.
+That is roughly a 50% reduction from the starting point, and the caches are now
+clearly faster than disabling them. The remaining cost is dominated by parsing
+and linting (~95 ms outside the codegen timer) and by the per-file lower-cache
+group reads.
 
 CI enforces the caching behaviour with `TestIncrementalCodegenBudget`: a
 generated 12-file / 373-function fixture is built cold, edited with a one-line
