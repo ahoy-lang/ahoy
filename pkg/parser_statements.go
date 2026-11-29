@@ -2586,30 +2586,22 @@ func (p *Parser) parsePrintLikeCall(name string) *ASTNode {
 
 	p.inFunctionCall++
 
-	for p.current().Type == TOKEN_NEWLINE {
-		p.advance()
-	}
+	p.skipSignatureWhitespace()
 	for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 		if p.current().Type == TOKEN_RPAREN || p.current().Type == TOKEN_EOF {
 			break
 		}
 		arg := p.parseCallArgument()
 		call.Children = append(call.Children, arg)
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 		if p.current().Type == TOKEN_COMMA {
 			p.advance()
 			continue
 		}
 		break
 	}
-	for p.current().Type == TOKEN_NEWLINE {
-		p.advance()
-	}
+	p.skipSignatureWhitespace()
 	if p.current().Type == TOKEN_RPAREN {
 		p.advance()
 	}

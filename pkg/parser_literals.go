@@ -326,8 +326,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			}
 
 			// Check if this is object instantiation with properties (identifier: or "string":)
-			if (p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_STRING) &&
-				p.peek(1).Type == TOKEN_ASSIGN {
+			if p.looksLikeObjectFields() {
 				// This is object instantiation with named properties
 				obj := p.parseObjectLiteralRaw() // Will consume the closing }
 				if obj.Type == NODE_OBJECT_LITERAL {
@@ -524,24 +523,19 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// Increment depth so bare zero-arg names inside args stay variables
 			p.inFunctionCall++
 
-			// Parse arguments until closing paren (allow newlines for multiline calls)
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			// Parse arguments until closing paren. A trailing comma continues
+			// the list onto the next line, including its indentation tokens.
+			p.skipSignatureWhitespace()
 			if p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
 				for {
-					for p.current().Type == TOKEN_NEWLINE {
-						p.advance()
-					}
+					p.skipSignatureWhitespace()
 					if p.current().Type == TOKEN_RPAREN || p.current().Type == TOKEN_EOF {
 						break
 					}
 					arg := p.parseCallArgument()
 					call.Children = append(call.Children, arg)
 
-					for p.current().Type == TOKEN_NEWLINE {
-						p.advance()
-					}
+					p.skipSignatureWhitespace()
 					if p.current().Type == TOKEN_COMMA {
 						p.advance()
 						continue
@@ -549,9 +543,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 					break
 				}
 			}
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			p.skipSignatureWhitespace()
 
 			// Consume closing paren
 			if p.current().Type == TOKEN_RPAREN {
@@ -678,8 +670,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			}
 
 			// Check if this has named properties (for instantiation)
-			if (p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_STRING) &&
-				p.peek(1).Type == TOKEN_ASSIGN {
+			if p.looksLikeObjectFields() {
 				// Object instantiation with properties: vector2{x: 10, y: 20}
 				obj := p.parseObjectLiteralRaw()
 				if obj.Type == NODE_OBJECT_LITERAL {
@@ -701,8 +692,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			p.advance()
 
 			// Check if this has named properties (for instantiation)
-			if (p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_STRING) &&
-				p.peek(1).Type == TOKEN_ASSIGN {
+			if p.looksLikeObjectFields() {
 				// Old object instantiation: vector2<x: 10, y: 20> - convert to new syntax warning
 				obj := p.parseObjectLiteralRaw()
 				if obj.Type == NODE_OBJECT_LITERAL {
@@ -937,8 +927,30 @@ func (p *Parser) parseObjectLiteralRaw() *ASTNode {
 			}
 		}
 
-		propName := p.current().Value
+		propNameToken := p.current()
+		propName := propNameToken.Value
 		p.advance()
+
+		// Shorthand `Point{x, y}` means `Point{x: x, y: y}`: when the field
+		// name is followed by a comma or `}`, the local of the same name is
+		// the value. Only identifier fields can use this form.
+		if p.current().Type == TOKEN_COMMA || p.current().Type == TOKEN_RBRACE {
+			propValue := p.newNode(ASTNode{
+				Type: NODE_IDENTIFIER, Value: propName,
+				Line: propNameToken.Line, Column: propNameToken.Column,
+			})
+			object.Children = append(object.Children, p.newNode(ASTNode{
+				Type: NODE_OBJECT_PROPERTY, Value: propName,
+				Children: []*ASTNode{propValue}, Line: propNameToken.Line,
+			}))
+			if p.current().Type == TOKEN_COMMA {
+				p.advance()
+				for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
+					p.advance()
+				}
+			}
+			continue
+		}
 
 		// Expect ':' (or 'do', accepted during the function-body syntax
 		// migration so a stray replacement in an object literal stays valid).

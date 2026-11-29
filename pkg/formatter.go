@@ -1,8 +1,10 @@
 package ahoy
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Ahoy source formatter.
@@ -102,9 +104,11 @@ func FormatSourceWithOptions(source string, options FormatOptions) string {
 	lines = groupSignatureLines(lines)
 	lines = groupStructFieldLines(lines, options)
 	lines = groupLocalDeclarationLines(lines, options)
+	lines = shortenObjectFields(lines)
 	lines = stripEmptyBodyMarker(lines)
 	lines = normaliseMultilineLiterals(lines)
 	lines = expandWideLiterals(lines, options)
+	lines = expandWideCalls(lines, options)
 	lines = collapseSwitchArms(lines, options)
 	lines = collapseBlocks(lines, options)
 	return renderLines(lines, options.Indent)
@@ -377,8 +381,9 @@ func normaliseSpacing(line string) string {
 	// Formatting is also the migration path: old function/contract headers
 	// ending in `:` and lambdas ending in `):` are rewritten to `do`.
 	trimmed := strings.TrimSpace(line)
-	if strings.HasPrefix(trimmed, "@") || isContractMethodHeader(trimmed) {
+	if strings.HasPrefix(trimmed, "@") || isContractMethodHeader(trimmed) || isContractSignatureLine(trimmed) {
 		result = canonicaliseSignatureMarker(result)
+		result = stripExplicitVoid(result)
 		result = collapseReturnTypeRepetition(result)
 	} else {
 		result = canonicaliseLambdaMarker(result)
@@ -546,6 +551,40 @@ func insideReturnTypeRepeat(runes []rune, pos int) bool {
 		j--
 	}
 	return j >= 0 && runes[j] >= '0' && runes[j] <= '9'
+}
+
+// isContractSignatureLine reports whether a line is a contract method
+// signature written without a body marker, such as `open |x:int| void`.
+func isContractSignatureLine(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasPrefix(trimmed, "@") || strings.HasPrefix(trimmed, "?") {
+		return false
+	}
+	close := signatureClosePipeIndex(trimmed)
+	if close < 0 {
+		return false
+	}
+	rest := strings.TrimLeft(string([]rune(trimmed)[close+1:]), " ")
+	return strings.HasPrefix(rest, "void")
+}
+
+// stripExplicitVoid removes the redundant `void` from an `@` function header.
+// Implicit void is canonical for definitions; `void` is still written in
+// function *types* (`fn|int| -> void`), which this helper never touches.
+func stripExplicitVoid(text string) string {
+	close := signatureClosePipeIndex(text)
+	if close < 0 {
+		return text
+	}
+	rest := strings.TrimLeft(string([]rune(text)[close+1:]), " ")
+	if !strings.HasPrefix(rest, "void") {
+		return text
+	}
+	after := rest[len("void"):]
+	if after != "" && !unicode.IsSpace([]rune(after)[0]) {
+		return text
+	}
+	return string([]rune(text)[:close+1]) + " " + strings.TrimLeft(after, " ")
 }
 
 // collapseReturnTypeRepetition shortens runs of identical return types in a
@@ -903,6 +942,55 @@ type fFrame struct {
 
 // assignIndent gives every line a nesting level. A line that already carries its
 // own `$` is complete and does not open a block.
+var objectFieldShorthand = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*:[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)$`)
+
+func shortenObjectFieldProp(prop string) string {
+	core := strings.TrimSpace(prop)
+	m := objectFieldShorthand.FindStringSubmatch(core)
+	if m == nil || m[1] != m[2] {
+		return prop
+	}
+	return m[1]
+}
+
+// shortenObjectFields rewrites `Point{x: x, y: y}` to `Point{x, y}` when the
+// field name and the value are the same identifier.
+func shortenObjectFields(lines []*fLine) []*fLine {
+	inLiteral := literalContinuations(lines)
+	for i, line := range lines {
+		if line.blank || line.closer {
+			continue
+		}
+		text := line.text
+		spans := lineLiterals(text)
+		if len(spans) > 0 {
+			for s := len(spans) - 1; s >= 0; s-- {
+				span := spans[s]
+				if span.open != '{' {
+					continue // dict keys are not struct fields
+				}
+				props := splitTopLevel(text[span.start+1:span.end], ',')
+				for j, prop := range props {
+					props[j] = strings.TrimSpace(shortenObjectFieldProp(prop))
+				}
+				text = text[:span.start+1] + strings.Join(props, ", ") + text[span.end:]
+			}
+		} else if inLiteral[i] {
+			// One property of a literal already spanning several lines.
+			trimmed := strings.TrimSpace(text)
+			comma := ""
+			if strings.HasSuffix(trimmed, ",") {
+				trimmed, comma = strings.TrimSuffix(trimmed, ","), ","
+			}
+			if m := objectFieldShorthand.FindStringSubmatch(trimmed); m != nil && m[1] == m[2] {
+				text = strings.Repeat(" ", len(text)-len(strings.TrimLeft(text, " "))) + m[1] + comma
+			}
+		}
+		line.text = text
+	}
+	return lines
+}
+
 // stripEmptyBodyMarker removes `do` from a function header whose body is
 // empty, since the closing `$` already says everything there is to say.
 // Both `@ f || void do $` and a header followed by a lone `$` are covered.
@@ -1838,7 +1926,10 @@ func collapseBlocks(lines []*fLine, options FormatOptions) []*fLine {
 func canCollapse(header string) bool {
 	trimmed := strings.TrimSpace(header)
 	if strings.HasPrefix(trimmed, "@") {
-		return isConcreteReturnType(functionReturnType(trimmed))
+		// One-line function bodies are fine for void and implicit-void
+		// functions too (`@ f || do print(x) $`), so only the width limit
+		// decides whether the body joins the header.
+		return true
 	}
 	if isContractMethodHeader(trimmed) {
 		return false
@@ -1865,7 +1956,7 @@ func isLoopHeader(header string) bool {
 
 // maxWidthFor returns the column limit that applies to a joined block header.
 func (o FormatOptions) maxWidthFor(header string) int {
-	if isLoopHeader(header) {
+	if isLoopHeader(header) || strings.HasPrefix(strings.TrimSpace(header), "@") {
 		return o.LoopMaxWidth
 	}
 	return o.MaxWidth
@@ -1942,9 +2033,11 @@ func splitHeaderBody(text string) (header, body string) {
 const (
 	// literalMaxProps is the property count past which an object/dict
 	// literal is written one property per line.
-	literalMaxProps = 5
+	literalMaxProps = 6
 	// literalMaxWidth is the line width past which a literal is expanded.
-	literalMaxWidth = 100
+	literalMaxWidth = 120
+	// callMaxWidth is the line width past which a call/array is wrapped.
+	callMaxWidth = 100
 )
 
 type literalSpan struct {
@@ -2270,6 +2363,105 @@ func expandLineLiterals(line *fLine, options FormatOptions, depth int, force boo
 	}
 	if len(out) > 0 {
 		out[len(out)-1].selfClosing = line.selfClosing
+	}
+	return out
+}
+
+// firstWideCall finds the first call `(...)` or array literal `[...]` on a
+// long line that should be split at its top-level commas.
+func firstWideCall(text string) (start, end int, open, close byte, parts []string) {
+	if len([]rune(text)) <= callMaxWidth {
+		return -1, -1, 0, 0, nil
+	}
+	inString := byte(0)
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '`' || ch == '\'' {
+			inString = ch
+			continue
+		}
+		var cl byte
+		if ch == '(' || ch == '[' {
+			j := i - 1
+			for j >= 0 && text[j] == ' ' {
+				j--
+			}
+			prevIsCallee := j >= 0 && (isWordByte(text[j]) || text[j] == ')' || text[j] == ']')
+			prevIsValue := j >= 0 && strings.ContainsRune("=,:[?", rune(text[j]))
+			if !prevIsCallee && !(ch == '[' && prevIsValue) {
+				continue
+			}
+			cl = ')'
+			if ch == '[' {
+				cl = ']'
+			}
+			end = matchingDelimiter(text, i, ch, cl)
+			if end < 0 || end == i+1 {
+				continue
+			}
+			parts = splitTopLevel(text[i+1:end], ',')
+			kept := make([]string, 0, len(parts))
+			for _, part := range parts {
+				if strings.TrimSpace(part) != "" {
+					kept = append(kept, strings.TrimSpace(part))
+				}
+			}
+			if len(kept) < 2 {
+				continue
+			}
+			return i, end, ch, cl, kept
+		}
+	}
+	return -1, -1, 0, 0, nil
+}
+
+func isWordByte(ch byte) bool {
+	return ch == '_' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9'
+}
+
+// expandWideCalls writes long call arguments one per line, using the
+// parser's trailing-comma continuation rule.
+func expandWideCalls(lines []*fLine, options FormatOptions) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for _, line := range lines {
+		if line.blank || line.closer {
+			out = append(out, line)
+			continue
+		}
+		code, comment := splitComment(line.text)
+		if strings.Contains(code, " then ") {
+			out = append(out, line)
+			continue
+		}
+		start, end, open, close, parts := firstWideCall(code)
+		if start < 0 {
+			out = append(out, line)
+			continue
+		}
+		prefix := code[:start]
+		suffix := code[end+1:]
+		out = append(out, &fLine{text: prefix + string(open) + parts[0] + ",", indent: line.indent})
+		for _, part := range parts[1:] {
+			out = append(out, &fLine{
+				text: part + ",", indent: line.indent + 1,
+				fixedIndent: line.indent + 1, keepIndent: true,
+			})
+		}
+		last := &fLine{text: string(close) + suffix, indent: line.indent, selfClosing: line.selfClosing}
+		if comment != "" {
+			last.text += " " + comment
+		}
+		out = append(out, last)
 	}
 	return out
 }

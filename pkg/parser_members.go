@@ -103,7 +103,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 					args.Children = append(args.Children, lambda)
 				} else {
 					for {
-						for p.current().Type == TOKEN_NEWLINE {
+						for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
 							p.advance()
 						}
 						if p.current().Type == TOKEN_RPAREN || p.current().Type == TOKEN_EOF {
@@ -112,7 +112,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 						arg := p.parseCallArgument()
 						args.Children = append(args.Children, arg)
 
-						for p.current().Type == TOKEN_NEWLINE {
+						for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
 							p.advance()
 						}
 						if p.current().Type == TOKEN_COMMA {
@@ -232,8 +232,7 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 			}
 
 			// Check if this is object instantiation with properties
-			if (p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_STRING) &&
-				p.peek(1).Type == TOKEN_ASSIGN {
+			if p.looksLikeObjectFields() {
 				obj := p.parseObjectLiteralRaw()
 				if obj.Type == NODE_OBJECT_LITERAL {
 					obj.Value = fullTypeName

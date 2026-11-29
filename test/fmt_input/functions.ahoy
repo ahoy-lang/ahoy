@@ -8,8 +8,6 @@ name: "Alice"
 @ greet |(name, world):string| string do return f"Hello {name}" $
 greeted: greet(world, name)
 
-@ duplicate_params |line:string| void do
-  print("no return")
-$
+@ duplicate_params |line:string| do print("no return") $
 
 ? because it has no return and takes no parameters we can call it like this:

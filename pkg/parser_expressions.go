@@ -931,8 +931,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					Children: []*ASTNode{},
 					Line:     line,
 				})
-			} else if (p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_STRING) &&
-				p.peek(1).Type == TOKEN_ASSIGN {
+			} else if p.looksLikeObjectFields() {
 				// Parse object literal with properties
 				value = p.parseObjectLiteralRaw()
 				if value.Type == NODE_OBJECT_LITERAL {

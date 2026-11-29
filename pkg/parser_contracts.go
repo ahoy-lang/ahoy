@@ -174,17 +174,29 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 		}
 		sig.Children = params.Children
 
+		// A line break right after the closing parameter bar means an
+		// implicit void: the next identifier is the following method name,
+		// not a return type.
+		implicitVoid := p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_DEDENT ||
+			p.current().Type == TOKEN_END
 		p.skipNewlines()
 		if p.current().Type == TOKEN_MINUS && p.peek(1).Type == TOKEN_GREATER {
 			p.advance()
 			p.advance()
 		}
 		var returnTypes []string
-		if p.current().Type == TOKEN_VOID {
+		if implicitVoid {
+			returnTypes = []string{"void"}
+		} else if p.current().Type == TOKEN_VOID {
 			p.advance()
 			returnTypes = []string{"void"}
 		} else if p.isTypeToken(p.current().Type) || p.current().Type == TOKEN_NUMBER {
 			returnTypes = p.parseReturnTypeList()
+		} else if p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_DO ||
+			p.current().Type == TOKEN_END || p.current().Type == TOKEN_ASSIGN ||
+			p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
+			// Implicit void (the canonical spelling for contracts too).
+			returnTypes = []string{"void"}
 		} else {
 			errMsg := fmt.Sprintf("Expected a return type for contract '%s' method '%s' at line %d", name.Value, methodName.Value, p.current().Line)
 			if p.LintMode {

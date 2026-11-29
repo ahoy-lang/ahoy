@@ -2,7 +2,7 @@ struct Point:
   (x, y): float
 $
 
-@ Point.make |(x, y):float| Point do return Point{x: x, y: y} $
+@ Point.make |(x, y):float| Point do return Point{x, y} $
 
 @ (p Point) move |(dx, dy):float| Point do
   p.x = p.x + dx

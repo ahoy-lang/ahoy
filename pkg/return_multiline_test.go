@@ -61,7 +61,7 @@ func TestFormatterExpandsWideObjectLiteral(t *testing.T) {
 }
 
 func TestFormatterExpandsWideDictLiteral(t *testing.T) {
-	src := "@ f || do\n  d: <\"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4, \"e\": 5, \"f\": 6>\n$\n"
+	src := "@ f || do\n  d: <\"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4, \"e\": 5, \"f\": 6, \"g\": 7>\n$\n"
 	got := FormatSource(src)
 	if !strings.Contains(got, "\n    \"b\": 2,") {
 		t.Fatalf("dict literal was not expanded:\n%s", got)

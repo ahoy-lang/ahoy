@@ -1524,6 +1524,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 		c.checkSwitchCases(node)
 		c.checkSwitchDuplicates(node)
 		c.checkSwitchExhaustiveness(node)
+		c.warnDiscardedSwitchArms(node)
 
 	case NODE_RETURN_STATEMENT:
 		for _, child := range node.Children {
@@ -1739,6 +1740,53 @@ func (c *checker) checkSwitchCases(node *ASTNode) {
 		} else {
 			delete(c.sumNarrow, base)
 		}
+	}
+}
+
+// warnDiscardedSwitchArms flags statement switches whose arm is a bare
+// expression that produces a value but isn't a call. That value is computed
+// and thrown away, which usually means a `return` was lost while converting
+// a switch expression into a statement switch. Calls are deliberately exempt:
+// a bare call in an arm is a normal "do this" statement.
+func (c *checker) warnDiscardedSwitchArms(node *ASTNode) {
+	if node == nil {
+		return
+	}
+	for _, caseNode := range node.Children[1:] {
+		if caseNode == nil || caseNode.Type != NODE_SWITCH_CASE || len(caseNode.Children) < 2 {
+			continue
+		}
+		arm := caseNode.Children[1]
+		if arm == nil {
+			continue
+		}
+		// A block arm may hold a single inline expression (`: 10 $`). Unwrap
+		// one-statement blocks so both spellings are checked the same way.
+		if arm.Type == NODE_BLOCK && len(arm.Children) == 1 {
+			arm = arm.Children[0]
+		}
+		if arm.Type != NODE_NUMBER && arm.Type != NODE_STRING && arm.Type != NODE_RAW_STRING &&
+			arm.Type != NODE_CHAR && arm.Type != NODE_BOOLEAN && arm.Type != NODE_IDENTIFIER &&
+			arm.Type != NODE_BINARY_OP && arm.Type != NODE_UNARY_OP && arm.Type != NODE_MEMBER_ACCESS &&
+			arm.Type != NODE_STATIC_MEMBER_ACCESS && arm.Type != NODE_ARRAY_ACCESS &&
+			arm.Type != NODE_DICT_ACCESS && arm.Type != NODE_OBJECT_LITERAL &&
+			arm.Type != NODE_ARRAY_LITERAL && arm.Type != NODE_DICT_LITERAL &&
+			arm.Type != NODE_TERNARY && arm.Type != NODE_LAMBDA {
+			continue
+		}
+		c.warningAt(caseNode, "switch arm value is discarded; write `return %s` to use it, or use a switch expression (`x: type = switch ...`)", describeDiscardedArm(arm))
+	}
+}
+
+func describeDiscardedArm(node *ASTNode) string {
+	if node == nil {
+		return "value"
+	}
+	switch node.Type {
+	case NODE_NUMBER, NODE_STRING, NODE_RAW_STRING, NODE_CHAR, NODE_IDENTIFIER:
+		return node.Value
+	default:
+		return "value"
 	}
 }
 

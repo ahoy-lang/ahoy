@@ -41,9 +41,7 @@ func TestFormatIndentsFunctionBody(t *testing.T) {
 	expectFormat(t, "function body", `@ greet |name:string| do
 ahoy("Hello")
 $
-`, `@ greet |name:string| do
-  ahoy("Hello")
-$
+`, `@ greet |name:string| do ahoy("Hello") $
 `)
 }
 
@@ -112,9 +110,7 @@ $
 @ sum |(a, b, c:int)| int do
 return a + b + c
 $
-`, `@ draw |(p0, p1, p2):float, p3:int| void do
-  print(p0)
-$
+`, `@ draw |(p0, p1, p2):float, p3:int| do print(p0) $
 @ sum |(a, b, c):int| int do return a + b + c $
 `)
 }
@@ -125,7 +121,7 @@ func TestFormatKeepsFunctionTypeHeaderBodyIndented(t *testing.T) {
     print(i)
   $
 $
-`, `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void, physics:fn|array[Node], int, float, Renderer| -> void| void do
+`, `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void, physics:fn|array[Node], int, float, Renderer| -> void| do
   loop i:0 to nodes.length do print(i) $
 $
 `)
@@ -135,9 +131,7 @@ func TestFormatGroupsAdjacentFunctionParams(t *testing.T) {
 	expectFormat(t, "param groups", `@ node_textbox |name:string, text:string, w:float, h:float| void do
   print(name)
 $
-`, `@ node_textbox |(name, text):string, (w, h):float| void do
-  print(name)
-$
+`, `@ node_textbox |(name, text):string, (w, h):float| do print(name) $
 `)
 }
 
@@ -145,9 +139,7 @@ func TestFormatGroupsFunctionParamDefaults(t *testing.T) {
 	expectFormat(t, "param default groups", `@ f |a:int = 0, b:int = 0, c:int = 1, d:int = 2| void do
   return
 $
-`, `@ f |(a, b, c = 1, d = 2):int = 0| void do
-  return
-$
+`, `@ f |(a, b, c = 1, d = 2):int = 0| do return $
 `)
 }
 
@@ -155,9 +147,7 @@ func TestFormatGroupsFunctionParamSameDefault(t *testing.T) {
 	expectFormat(t, "param same default", `@ f |a:int = 0, b:int = 0| void do
   return
 $
-`, `@ f |(a, b):int = 0| void do
-  return
-$
+`, `@ f |(a, b):int = 0| do return $
 `)
 }
 
@@ -173,9 +163,7 @@ $
 `, `struct S:
   (x = 1, y, z = 2): int
 $
-@ f |(a, b = 3, c = 4):int| void do
-  return
-$
+@ f |(a, b = 3, c = 4):int| do return $
 `)
 }
 
@@ -317,9 +305,7 @@ func TestFormatGroupsLocalZeroInitializers(t *testing.T) {
   y: float = 0.0
   z: float = 0.0
 $
-`, `@ f || do
-  (x, y, z): float = 0.0
-$
+`, `@ f || do (x, y, z): float = 0.0 $
 `)
 }
 
@@ -573,14 +559,11 @@ $
 `)
 }
 
-func TestFormatNeverCollapsesVoidFunctionWithBody(t *testing.T) {
-	// The parser rejects `void: print(a) $`, so the `$` stays on its own line.
-	got := FormatSource("@ f |a:int| void do\nprint(a)\n$\n")
-	if strings.Contains(got, "void: print(a) $") {
-		t.Errorf("a void function must not be collapsed with a trailing $:\n%s", got)
-	}
-	if !strings.Contains(got, "  print(a)\n$\n") {
-		t.Errorf("expected the body on its own line, got:\n%s", got)
+func TestFormatCollapsesVoidFunctionWithBody(t *testing.T) {
+	// Void functions can also be written on one line when they fit.
+	got := FormatSource("@ f |a:int| do\nprint(a)\n$\n")
+	if !strings.Contains(got, "@ f |a:int| do print(a) $") {
+		t.Errorf("void function was not collapsed:\n%s", got)
 	}
 }
 
@@ -828,7 +811,7 @@ $
 }
 
 func TestFormatWhenElseInsideIf(t *testing.T) {
-	want := `@ f |a:int| void do
+	want := `@ f |a:int| do
   if a is 1 then
     when RELEASE then
       print(1)
@@ -838,7 +821,7 @@ func TestFormatWhenElseInsideIf(t *testing.T) {
   print(3)
 $
 `
-	input := `@ f |a:int| void do
+	input := `@ f |a:int| do
   if a is 1 then
     when RELEASE then
       print(1)
@@ -1040,15 +1023,16 @@ $
 }
 
 func TestFormatDropsLeadingAndTrailingBlankLines(t *testing.T) {
-	expectFormat(t, "edges", "\n\n@ f || do\n  x: 1\n$\n\n\n", "@ f || do\n  x: 1\n$\n")
+	expectFormat(t, "edges", "\n\n@ f || do\n  x: 1\n$\n\n\n", `@ f || do x: 1 $
+`)
 }
 
 func TestFormatConvertsTabs(t *testing.T) {
-	got := FormatSource("@ f || do\n\tx: 1\n$\n")
+	got := FormatSource("@ f || do\n\tx: 1\n\ty: 2\n$\n")
 	if strings.Contains(got, "\t") {
 		t.Errorf("tabs must be replaced by spaces, got %q", got)
 	}
-	if !strings.Contains(got, "  x: 1") {
+	if !strings.Contains(got, "  x: 1") || !strings.Contains(got, "  y: 2") {
 		t.Errorf("expected two-space indentation, got %q", got)
 	}
 }
@@ -1065,7 +1049,7 @@ func TestFormatIsIdempotent(t *testing.T) {
 		"@ f || do\nif a then\nprint(1)\n$\n$\n",
 		"@ f || do\nswitch x do\non 1:\nprint(1)\n$\n$\n",
 		"? c\n@ f || do\nx:1\nloop i:0 to 2 do\nprint(i)\n$\n$\n",
-		"@ f |a:int| void do\nprint(a)\n$\n",
+		"@ f |a:int| do\nprint(a)\n$\n",
 		"@ f || do\nx += 1\ny do array[int]= [1,2]\n$\n",
 		"@ get_texture || Texture2D do\nif index < 0 or index >= textures.length then\nreturn Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}\n$\n$\n",
 		"@ joint_type_name |t:int| string do\n\tswitch t do\n\t\ton BoneJoint.bone_hinge:\n\t\t\treturn \"hinge\";\n\t\t_: return \"fixed\";\n\t$\n$\n",
@@ -1120,9 +1104,7 @@ contract C:
     return x
   $
 $
-@ main || do
-  c: C
-$
+@ main || do c: C $
 `)
 }
 
@@ -1138,9 +1120,7 @@ $
 struct Counter:
   n: int
 $
-@ (c Counter*) inc || void do
-  c.n = c.n + 1
-$
+@ (c Counter*) inc || do c.n = c.n + 1 $
 `)
 }
 

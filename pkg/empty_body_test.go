@@ -32,13 +32,13 @@ $
 func TestFormatterRemovesDoFromEmptyBody(t *testing.T) {
 	in := "@ f || void do $\n@ g || void do\n$\n@ h || void do\n  print(\"hi\")\n$\n@ stub || int do $\n"
 	got := FormatSource(in)
-	if !strings.Contains(got, "@ f || void $") {
+	if !strings.Contains(got, "@ f || $") {
 		t.Errorf("one-line empty body kept do:\n%s", got)
 	}
-	if !strings.Contains(got, "@ g || void\n$") {
+	if !strings.Contains(got, "@ g ||\n$") {
 		t.Errorf("multi-line empty body kept do:\n%s", got)
 	}
-	if !strings.Contains(got, "@ h || void do") {
+	if !strings.Contains(got, "@ h || do") {
 		t.Errorf("non-empty body lost do:\n%s", got)
 	}
 	if !strings.Contains(got, "@ stub || int do $") {

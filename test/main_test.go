@@ -374,13 +374,9 @@ func compileAndRun(t *testing.T, ahoyFile string, compilerPath string) (string, 
 		compileArgs = append(compileArgs, "-lm")
 	}
 
-	// Compile C code
-	cmd = exec.Command("gcc", compileArgs...)
-	compileErr.Reset()
-	cmd.Stderr = &compileErr
-	err = cmd.Run()
-	if err != nil {
-		return "", fmt.Errorf("C compilation failed: %v\n%s", err, compileErr.String())
+	// Compile C code (cached across runs; see build_cache_test.go).
+	if _, err := compileCached(executable, cFiles, compileArgs); err != nil {
+		return "", fmt.Errorf("C compilation failed: %v", err)
 	}
 
 	// Run executable

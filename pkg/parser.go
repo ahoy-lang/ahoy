@@ -549,6 +549,31 @@ func (p *Parser) peek(offset int) Token {
 	return p.tokens[pos]
 }
 
+// looksLikeObjectFields reports whether the current token starts a named
+// object literal body. Besides `name:` / `"name":`, an identifier followed by
+// a comma or `}` is the shorthand `Point{x, y}`.
+func (p *Parser) looksLikeObjectFields() bool {
+	if p.current().Type == TOKEN_STRING {
+		return p.peek(1).Type == TOKEN_ASSIGN
+	}
+	if p.current().Type != TOKEN_IDENTIFIER {
+		return false
+	}
+	switch p.peek(1).Type {
+	case TOKEN_ASSIGN, TOKEN_COMMA, TOKEN_RBRACE:
+		return true
+	}
+	return false
+}
+
+// skipSignatureWhitespace skips newlines and indentation inside a
+// multi-line signature so trailing commas can continue the parameter list.
+func (p *Parser) skipSignatureWhitespace() {
+	for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
+		p.advance()
+	}
+}
+
 func (p *Parser) skipNewlines() {
 	for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_SEMICOLON {
 		p.advance()

@@ -370,9 +370,7 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 	var group groupedParamGroup
 	startLine := p.current().Line
 	p.advance() // (
-	for p.current().Type == TOKEN_NEWLINE {
-		p.advance()
-	}
+	p.skipSignatureWhitespace()
 
 	legacyInsideType := false
 	var perName []*ASTNode
@@ -394,9 +392,7 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 		}
 		group.names = append(group.names, p.current())
 		p.advance()
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 
 		if p.current().Type == TOKEN_EQUALS {
 			if !allowDefaults {
@@ -410,14 +406,10 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 				panic(msg)
 			}
 			p.advance() // =
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			p.skipSignatureWhitespace()
 			value := p.parseExpression()
 			perName = append(perName, value)
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			p.skipSignatureWhitespace()
 		} else {
 			perName = append(perName, nil)
 		}
@@ -427,13 +419,9 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 			if p.LintMode {
 				p.recordErrorAtLine(msg, startLine)
 				p.advance()
-				for p.current().Type == TOKEN_NEWLINE {
-					p.advance()
-				}
+				p.skipSignatureWhitespace()
 				group.typ = p.parseGroupedParamType(startLine)
-				for p.current().Type == TOKEN_NEWLINE {
-					p.advance()
-				}
+				p.skipSignatureWhitespace()
 				legacyInsideType = true
 				break
 			}
@@ -441,9 +429,7 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 		}
 		if p.current().Type == TOKEN_COMMA {
 			p.advance()
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			p.skipSignatureWhitespace()
 			continue
 		}
 		break
@@ -466,9 +452,7 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 		panic(msg)
 	}
 	p.advance()
-	for p.current().Type == TOKEN_NEWLINE {
-		p.advance()
-	}
+	p.skipSignatureWhitespace()
 	if legacyInsideType {
 		return group, false
 	}
@@ -476,13 +460,9 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 	// Canonical outside form: (a, b): T
 	if p.current().Type == TOKEN_ASSIGN {
 		p.advance()
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 		group.typ = p.parseGroupedParamType(startLine)
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 	}
 	if group.typ == "" {
 		msg := fmt.Sprintf("Grouped parameters need a type: write (a, b): T at line %d", startLine)
@@ -506,9 +486,7 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 			panic(msg)
 		}
 		p.advance()
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 		if p.current().Type == TOKEN_LPAREN {
 			p.groupedTupleDefaultError(startLine, "parameters")
 			return group, false
@@ -755,15 +733,16 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			p.functionScope[paramName.Value] = paramType
 		}
 
-		// Skip any newlines before comma or closing pipe
-		for p.current().Type == TOKEN_NEWLINE {
+		// Skip any newlines/indentation before comma or closing pipe
+		for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
 			p.advance()
 		}
 
 		if p.current().Type == TOKEN_COMMA {
 			p.advance()
-			// Skip any newlines after comma
-			for p.current().Type == TOKEN_NEWLINE {
+			// Skip any newlines/indentation after comma so signatures can
+			// wrap across lines.
+			for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
 				p.advance()
 			}
 		} else if p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
@@ -996,7 +975,13 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 
 	fn.Children = append(fn.Children, params)
 	fn.Children = append(fn.Children, body)
-	fn.DataType = returnType
+	// Implicit void is still void: codegen uses the node type to know that
+	// a call returns nothing (e.g. to discard statement-expression values).
+	if returnType == "" {
+		fn.DataType = "void"
+	} else {
+		fn.DataType = returnType
+	}
 
 	// Clear function scope after parsing function to prevent parameter names
 	// from leaking into global scope
