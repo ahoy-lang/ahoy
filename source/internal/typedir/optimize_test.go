@@ -149,6 +149,56 @@ func TestOptimizeKeepsTrappingOperations(t *testing.T) {
 
 // TestOptimizeDropsPureExpressionStatements checks DCE removes discarded pure
 // arithmetic but keeps calls, which can have observable effects.
+func TestSSAAnalysisAndNewPasses(t *testing.T) {
+	src := `program ssa
+
+@ f |x:int| int do
+    a: int = x + 1
+    b: int = x + 1
+    flag: bool = x > 0
+    c: int = 0
+    if flag then
+        c = 10
+    $
+    else
+        c = 20
+    $
+    print(a, b, c)
+    return c
+$
+
+@ main || do
+    v: int = f(3)
+    print(v)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := analyzeSSA(program.Functions[0])
+	if len(info.blocks) < 4 {
+		t.Fatalf("CFG has only %d blocks", len(info.blocks))
+	}
+	if !info.dominates(0, 0) {
+		t.Fatal("dominator relation is not reflexive")
+	}
+	stats := Optimize(program)
+	if stats.CSEExpressions == 0 {
+		t.Fatalf("CSE did not fire: %+v", stats)
+	}
+	if stats.BranchSelects == 0 {
+		t.Fatalf("if-to-select did not fire: %+v", stats)
+	}
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := compileAndRun(t, c); got != "4 4 10\n10\n" {
+		t.Fatalf("SSA pass output = %q", got)
+	}
+}
+
 func TestOptimizeDropsPureExpressionStatements(t *testing.T) {
 	src := `program dce
 

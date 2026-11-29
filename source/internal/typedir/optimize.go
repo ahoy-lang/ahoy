@@ -1,6 +1,7 @@
 package typedir
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ type OptimizeStats struct {
 	PropagatedVars int
 	RemovedStmts   int
 	FoldedBranches int
+	CSEExpressions int
+	BranchSelects  int
 }
 
 // Optimize applies the typed-IR optimization stage in place. An optimizer run
@@ -158,6 +161,7 @@ func (o *optimizer) function(fn *Function) {
 	}
 	fn.Body = o.stmts(fn.Body, map[string]*Expr{})
 	fn.Defers = o.stmts(fn.Defers, map[string]*Expr{})
+	o.ssaPasses(fn)
 	o.single = nil
 }
 
@@ -259,6 +263,128 @@ func (o *optimizer) singleAssignmentLocals(fn *Function) map[string]bool {
 		}
 	}
 	return out
+}
+
+type cseEntry struct {
+	name  string
+	block int
+}
+
+// ssaPasses uses the CFG/dominator information to run two expression-level
+// optimizations that the earlier single-assignment view could not justify:
+// common-subexpression reuse across dominating blocks and if-to-select
+// conversion for simple same-target assignments.
+func (o *optimizer) ssaPasses(fn *Function) {
+	info := analyzeSSA(fn)
+	blockOf := map[*Stmt]int{}
+	for _, blk := range info.blocks {
+		for _, s := range blk.stmts {
+			blockOf[s] = blk.id
+		}
+	}
+	cse := map[string]cseEntry{}
+	var rewrite func([]Stmt, int)
+	rewrite = func(list []Stmt, fallback int) {
+		for i := range list {
+			s := &list[i]
+			blockID := fallback
+			if id, ok := blockOf[s]; ok {
+				blockID = id
+			}
+			if o.branchToSelect(s) {
+				// The replacement statement is no longer in blockOf; keep the
+				// enclosing block as the fallback for its expressions.
+				blockOf[s] = blockID
+			}
+			// Rewrite first, then register: registering before the rewrite
+			// would let a declaration replace its own initializer.
+			s.Expr = o.cseExpr(s.Expr, blockID, cse, info)
+			if s.Kind == StmtDecl && o.single[s.Name] && isPureScalarExpr(s.Expr) {
+				cse[exprKey(s.Expr)] = cseEntry{name: s.Name, block: blockID}
+			}
+			s.Index = o.cseExpr(s.Index, blockID, cse, info)
+			s.Base = o.cseExpr(s.Base, blockID, cse, info)
+			s.End = o.cseExpr(s.End, blockID, cse, info)
+			for j := range s.Results {
+				s.Results[j] = o.cseExpr(s.Results[j], blockID, cse, info)
+			}
+			for j := range s.Cases {
+				for k := range s.Cases[j].Values {
+					s.Cases[j].Values[k] = o.cseExpr(s.Cases[j].Values[k], blockID, cse, info)
+				}
+			}
+			rewrite(s.Body, blockID)
+			rewrite(s.Else, blockID)
+			for j := range s.Cases {
+				rewrite(s.Cases[j].Body, blockID)
+			}
+		}
+	}
+	rewrite(fn.Body, 0)
+}
+
+func exprKey(e *Expr) string {
+	if e == nil {
+		return "<nil>"
+	}
+	var b strings.Builder
+	var write func(*Expr)
+	write = func(x *Expr) {
+		if x == nil {
+			b.WriteString("n;")
+			return
+		}
+		fmt.Fprintf(&b, "%d:%s:%s;", x.Kind, x.Type, x.Value)
+		for _, arg := range x.Args {
+			write(arg)
+		}
+	}
+	write(e)
+	return b.String()
+}
+
+func (o *optimizer) cseExpr(e *Expr, blockID int, cse map[string]cseEntry, info *ssaInfo) *Expr {
+	if e == nil || !isPureScalarExpr(e) || e.Kind == ExprVar || e.Kind == ExprLiteral {
+		return e
+	}
+	key := exprKey(e)
+	// Restrict reuse to the same basic block: a local declared in a branch is
+	// dominated by that branch but is not lexically visible after it.
+	if found, ok := cse[key]; ok && found.block == blockID && info.dominates(found.block, blockID) && o.single[found.name] {
+		o.stats.CSEExpressions++
+		return &Expr{Kind: ExprVar, Type: e.Type, Value: found.name, Position: e.Position}
+	}
+	for i := range e.Args {
+		e.Args[i] = o.cseExpr(e.Args[i], blockID, cse, info)
+	}
+	return e
+}
+
+func (o *optimizer) branchToSelect(s *Stmt) bool {
+	if s.Kind != StmtIf || s.Expr == nil || s.Expr.Type != TypeBool ||
+		len(s.Body) != 1 || len(s.Else) != 1 {
+		return false
+	}
+	then, otherwise := s.Body[0], s.Else[0]
+	if then.Kind != StmtAssign || otherwise.Kind != StmtAssign || then.Name != otherwise.Name {
+		return false
+	}
+	if then.Name == "" || then.Member != "" || then.Index != nil || then.Lvalue ||
+		otherwise.Member != "" || otherwise.Index != nil || otherwise.Lvalue {
+		return false
+	}
+	if !isPureScalarExpr(then.Expr) || !isPureScalarExpr(otherwise.Expr) {
+		return false
+	}
+	*s = Stmt{
+		Kind:     StmtAssign,
+		Name:     then.Name,
+		Type:     then.Type,
+		Expr:     &Expr{Kind: ExprTernary, Type: then.Type, Args: []*Expr{s.Expr, then.Expr, otherwise.Expr}, Position: s.Position},
+		Position: s.Position,
+	}
+	o.stats.BranchSelects++
+	return true
 }
 
 // optConst is a folded scalar value. Keeping all scalar classes separate
