@@ -221,6 +221,40 @@ $
 
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
+func TestLLVMBackendDicts(t *testing.T) {
+	src := `program llvm_dicts
+
+@ main || do
+    d: dict[string, int] = {"a": 1, "b": 2}
+    print(d["a"])
+    d["a"] = 9
+    print(d["a"])
+    print(d.length)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil {
+		t.Fatalf("LLVM program failed: %v (%q)", err, got)
+	}
+	if got != want {
+		t.Fatalf("LLVM output %q, C11 output %q", got, want)
+	}
+}
+
 func TestLLVMBackendDebugMetadata(t *testing.T) {
 	src := `program llvm_dbg
 
@@ -251,8 +285,9 @@ func TestLLVMBackendRejectsUnsupportedIR(t *testing.T) {
 	src := `program llvm_unsupported
 
 @ main || do
-    d: dict[string, int] = {"a": 1}
-    print(d["a"])
+    xs: array[int] = [1, 2]
+    v: view[int] = xs.view(0, 1)
+    print(v[0])
 $
 `
 	program, err := lowerForTest(t, src)
@@ -261,7 +296,7 @@ $
 	}
 	Optimize(program)
 	if _, err := EmitLLVMIR(program); err == nil {
-		t.Fatal("expected an explicit LLVM backend error for dicts")
+		t.Fatal("expected an explicit LLVM backend error for views")
 	} else if !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("unexpected error: %v", err)
 	}

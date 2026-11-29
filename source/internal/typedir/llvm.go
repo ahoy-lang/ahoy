@@ -29,6 +29,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 		tupleTypes:  map[Type]string{},
 		arrayTypes:  map[Type]string{},
 		structTypes: map[string]string{},
+		dictTypes:   map[Type]string{},
 		vars:        []map[string]llvmVar{{}},
 	}
 	for _, fn := range program.Functions {
@@ -51,6 +52,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 	analysis := analyzeProgram(program)
 	g.registerArrayTypes(analysis.arrays)
 	g.registerStructs(program)
+	g.registerDicts(analysis.dicts)
 	g.collect()
 	g.header()
 	g.emitStructTypes(program)
@@ -59,6 +61,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 		return "", err
 	}
 	g.emitArrayRuntime(analysis.arrays)
+	g.emitDictRuntime(analysis.dicts)
 	for _, fn := range program.Functions {
 		if fn.External {
 			continue
@@ -109,6 +112,7 @@ type llvmGen struct {
 	tupleTypes    map[Type]string
 	arrayTypes    map[Type]string
 	structTypes   map[string]string
+	dictTypes     map[Type]string
 	sret          string
 	sretType      Type
 	deferStmt     *Stmt
@@ -394,6 +398,9 @@ func llvmType(t Type) (string, error) {
 		if t.IsStruct() {
 			return "%" + structLLVMName(t.StructName()), nil
 		}
+		if t.IsDict() {
+			return "ptr", nil
+		}
 		return "", fmt.Errorf("LLVM IR backend does not support type %s", t)
 	}
 }
@@ -654,7 +661,25 @@ func (g *llvmGen) stmt(s *Stmt) error {
 		if s.Index != nil {
 			base, ok := g.lookup(s.Name)
 			if !ok {
-				return &Error{Pos: s.Position, Msg: fmt.Sprintf("LLVM backend: unknown array %q", s.Name)}
+				return &Error{Pos: s.Position, Msg: fmt.Sprintf("LLVM backend: unknown container %q", s.Name)}
+			}
+			if base.typ.IsDict() {
+				name := g.dictTypes[base.typ]
+				dictValue, err := g.expr(&Expr{Kind: ExprVar, Type: base.typ, Value: s.Name, Position: s.Position})
+				if err != nil {
+					return err
+				}
+				key, err := g.expr(s.Index)
+				if err != nil {
+					return err
+				}
+				value, err := g.expr(s.Expr)
+				if err != nil {
+					return err
+				}
+				lt, _ := llvmType(s.Expr.Type)
+				g.emit("call void @%s_set(ptr %s, ptr %s, %s %s)", name, dictValue, key, lt, value)
+				return nil
 			}
 			name := g.arrayTypes[base.typ]
 			if name == "" {
@@ -1061,6 +1086,59 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		return g.binary(e)
 	case ExprTernary:
 		return g.ternary(e)
+	case ExprDictLit:
+		name := g.dictTypes[e.Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "dict type "+string(e.Type))
+		}
+		_, value := e.Type.DictParts()
+		lt, err := llvmType(value)
+		if err != nil {
+			return "", err
+		}
+		out := g.temp("dict")
+		g.emit("%s = call ptr @%s_new()", out, name)
+		for i := 0; i+1 < len(e.Args); i += 2 {
+			key, err := g.expr(e.Args[i])
+			if err != nil {
+				return "", err
+			}
+			val, err := g.expr(e.Args[i+1])
+			if err != nil {
+				return "", err
+			}
+			g.emit("call void @%s_set(ptr %s, ptr %s, %s %s)", name, out, key, lt, val)
+		}
+		return out, nil
+	case ExprDictIndex:
+		name := g.dictTypes[e.Args[0].Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "dict index")
+		}
+		base, err := g.expr(e.Args[0])
+		if err != nil {
+			return "", err
+		}
+		key, err := g.expr(e.Args[1])
+		if err != nil {
+			return "", err
+		}
+		lt, _ := llvmType(e.Type)
+		out := g.temp("dictval")
+		g.emit("%s = call %s @%s_get(ptr %s, ptr %s)", out, lt, name, base, key)
+		return out, nil
+	case ExprDictLen:
+		name := g.dictTypes[e.Args[0].Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "dict length")
+		}
+		base, err := g.expr(e.Args[0])
+		if err != nil {
+			return "", err
+		}
+		out := g.temp("dictlen")
+		g.emit("%s = call i32 @%s_len(ptr %s)", out, name, base)
+		return out, nil
 	case ExprObjectLit:
 		return g.objectLiteral(e)
 	case ExprMember:
