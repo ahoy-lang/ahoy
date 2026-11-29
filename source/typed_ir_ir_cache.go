@@ -24,7 +24,7 @@ import (
 //
 // This complements (and never replaces) the generated-C cache: a full hit is
 // still cheaper because it skips emission too.
-const typedIRCacheVersion = "1"
+const typedIRCacheVersion = "3"
 
 func typedIRCacheProgramName(programName, sourceFile, target string) string {
 	return codegenCacheProgramName(programName, sourceFile, target)

@@ -19,7 +19,7 @@ import (
 // function body, so a lowered Function can be reused when its source file is
 // unchanged and the program-wide declarations are identical. Whole-program
 // alias pre-scans still run, but unchanged bodies skip AST lowering.
-const lowerCacheVersion = "2"
+const lowerCacheVersion = "3"
 
 // LowerCache stores lowered function bodies.
 type LowerCache interface {

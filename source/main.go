@@ -2363,8 +2363,14 @@ func main() {
 					program, err = buildTypedIRProgramWithCache(ast, sourceFile,
 						typedIRLowerCache(genProgram, strings.Join(buildDefines, ","), true), packageASTs)
 					if err == nil {
-						if saveErr := saveTypedIRProgram(genProgram, irKey, program); saveErr != nil {
-							fmt.Fprintf(os.Stderr, "warning: could not cache lowered typed IR: %v\n", saveErr)
+						// On a one-file edit the whole-program IR cache key includes the
+						// validation fingerprint, so the next edit can never load this
+						// snapshot. Skip the large gob write; per-function and emitted-C
+						// caches already cover the incremental case.
+						if program.CachedBodies == 0 {
+							if saveErr := saveTypedIRProgram(genProgram, irKey, program); saveErr != nil {
+								fmt.Fprintf(os.Stderr, "warning: could not cache lowered typed IR: %v\n", saveErr)
+							}
 						}
 					}
 				}

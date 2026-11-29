@@ -278,10 +278,12 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 		wStart := len(b.program.SwitchExprs)
 		if cacheKey != "" {
 			if cached, hit := cache.Lookup(cacheKey); hit && !hasUnregisteredCall(cached.Body, b.funcs) {
+				b.program.CachedBodies++
 				fn.Body = cached.Body
 				fn.Lambdas = cached.Lambdas
 				fn.Statics = cached.Statics
 				fn.SwitchExprs = cached.SwitchExprs
+				fn.Optimized = cached.Optimized
 				b.bumpTupleTempCount(fn.Body)
 				b.appendBodyExtras(fn)
 				b.program.Functions = append(b.program.Functions, fn)
@@ -301,9 +303,6 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			cache.Store(cacheKey, fn)
 		}
 		b.program.Functions = append(b.program.Functions, fn)
-	}
-	if flusher, ok := cache.(interface{ Flush() }); ok {
-		flusher.Flush()
 	}
 	b.program.Main = b.funcs["main"]
 	if b.program.Main == nil {

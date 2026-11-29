@@ -396,6 +396,13 @@ type Program struct {
 	Statics     []*StaticVar
 	SwitchExprs []*SwitchExprFunc
 	Main        *Function
+	// CachedBodies counts function bodies restored from the lowering cache.
+	// A nonzero value means this build was an incremental edit, for which a
+	// whole-program IR snapshot would be keyed to a source state that never
+	// repeats and is not worth writing.
+	CachedBodies int
+	// Optimized is set once the whole program has been through the optimizer.
+	Optimized bool
 }
 
 type GlobalVar struct {
@@ -431,6 +438,8 @@ type Function struct {
 	Lambdas     []*Lambda
 	Statics     []*StaticVar
 	SwitchExprs []*SwitchExprFunc
+	// Optimized is set by Optimize so cached bodies are not optimized twice.
+	Optimized bool
 }
 
 type Parameter struct {

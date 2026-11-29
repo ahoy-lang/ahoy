@@ -99,8 +99,12 @@ $
 		t.Fatalf("cold lowering = %+v", cache)
 	}
 	cache.stores, cache.hits = 0, 0
-	if _, err := BuildWithCache(combined, mainPath, cache); err != nil {
+	warm, err := BuildWithCache(combined, mainPath, cache)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if warm.CachedBodies != 2 {
+		t.Fatalf("warm build reported %d cached bodies, want 2", warm.CachedBodies)
 	}
 	if cache.hits != 2 || cache.stores != 0 {
 		t.Fatalf("warm lowering = %+v", cache)
@@ -118,6 +122,9 @@ $
 	}
 	if cache.stores != 1 || cache.hits != 1 {
 		t.Fatalf("one-file edit = %+v", cache)
+	}
+	if program.CachedBodies != 1 {
+		t.Fatalf("one-file edit reported %d cached bodies, want 1", program.CachedBodies)
 	}
 	for _, fn := range program.Functions {
 		if fn.Name == "helper" && len(fn.Body) > 0 {
@@ -371,5 +378,49 @@ $
 	}
 	if first != plain || second != plain {
 		t.Fatalf("body cache changed emitted C: cold=%d warm=%d uncached=%d", len(first), len(second), len(plain))
+	}
+}
+
+func TestCachedBodiesAreOptimized(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.ahoy")
+	src := `program cachedopt
+@ helper || int do
+ return 41
+$
+
+@ main || do
+ v: int = helper()
+ print(v)
+$
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ast := parseWithFile(t, src, path)
+	cache := newCountingLowerCache()
+	cold, err := BuildWithCache(ast, path, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(cold)
+	for _, fn := range cold.Functions {
+		if !fn.Optimized {
+			t.Fatalf("cold function %s was not marked optimized", fn.Name)
+		}
+	}
+
+	warm, err := BuildWithCache(ast, path, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range warm.Functions {
+		if fn.Name == "helper" && !fn.Optimized {
+			t.Fatal("cached body lost its optimized marker")
+		}
+	}
+	// Re-optimizing a cached, already-optimized function must be a no-op.
+	if stats := Optimize(warm); stats != (OptimizeStats{}) {
+		t.Fatalf("optimizer redid work on cached bodies: %+v", stats)
 	}
 }

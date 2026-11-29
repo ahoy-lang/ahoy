@@ -44,16 +44,18 @@ type OptimizeStats struct {
 // is safe to repeat: a second run normally finds nothing left to fold.
 func Optimize(program *Program) OptimizeStats {
 	var stats OptimizeStats
-	if program == nil {
+	if program == nil || program.Optimized {
 		return stats
 	}
 	o := &optimizer{stats: &stats}
 	for _, fn := range program.Functions {
-		if fn == nil || fn.External {
+		if fn == nil || fn.External || fn.Optimized {
 			continue
 		}
 		o.function(fn)
+		fn.Optimized = true
 	}
+	program.Optimized = true
 	for _, lambda := range program.Lambdas {
 		if lambda == nil || lambda.Body == nil {
 			continue

@@ -336,24 +336,35 @@ zero, and that all declaration tables are restored with function bodies still
 lowered.
 
 The function-body cache reuses 1678 of 2008 bodies on a one-file edit. Cached
-functions now carry the program-level artifacts created while lowering their
-bodies (lambdas, statics, switch-expression helpers, tuple temp numbering), so
-cached and uncached builds emit byte-identical C — verified both by unit test
-and by comparing the 14.8 MB generated C for the 28-file editor.
+functions carry the program-level artifacts created while lowering their bodies
+(lambdas, statics, switch-expression helpers, tuple temp numbering) and the
+optimizer's `Optimized` marker, so warm builds skip both lowering and
+optimization for unchanged functions. Cold, warm and uncached builds emit
+byte-identical C — verified by unit tests and by comparing the 14.8 MB generated
+C for the 28-file editor.
 
-Measured codegen on that editor (cold cache, then one-file comment edits with a
-warmed cache):
+Two avoidable costs were removed during measurement:
+
+- the whole-program IR snapshot was rewritten on every edit with a key that the
+  next edit could never load; it is now written only on cold builds;
+- the lowering cache is flushed after optimization, so cached bodies are already
+  optimized and `Optimize` skips them on subsequent builds.
+
+Measured codegen on the 28-file editor (one-file comment edits with a warmed
+cache), before and after these changes:
 
 ```text
-caches enabled:  511 ms cold; 479/493/492 ms across three edits
-caches disabled: 400 ms cold; 418/390/397 ms across three edits
+before:                       479 / 493 / 492 ms
+after save-skip:              413 / 406 / 421 ms
+after optimized-body caching: 388 / 404 / 399 ms
+caches disabled baseline:     418 / 390 / 397 ms
 ```
 
-So the caches avoid the pre-scans and most body lowering, but gob I/O for the
-~2000 cached bodies and the 1.1 MB skeleton offsets the saving: there is no net
-editor-level speedup yet. The declaration-scan skip is still kept for
-correctness and for declaration-heavy builds; the dominant incremental wins
-remain the per-function C emission cache and the object-file cache.
+That is roughly a 90 ms (18%) reduction, and the caches no longer impose a net
+penalty relative to disabling them. The remaining cost is dominated by gob
+decoding of ~2000 cached bodies and by regenerating the large `main.c` unit;
+the per-function C emission and object-file caches remain the primary
+incremental wins.
 
 ## Performance gates
 

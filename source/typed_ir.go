@@ -45,6 +45,13 @@ func buildTypedIRProgramWithCache(ast *ahoy.ASTNode, sourceFile string, cache ty
 	// The SSA-style optimization stage runs on the verified IR before any
 	// backend emits code. Every backend consumes the same folded program.
 	typedir.Optimize(program)
+	// Flush after optimization so the cache stores optimized bodies and the
+	// next incremental build can skip the optimizer for unchanged functions.
+	if cache != nil {
+		if flusher, ok := cache.(interface{ Flush() }); ok {
+			flusher.Flush()
+		}
+	}
 	return program, nil
 }
 
