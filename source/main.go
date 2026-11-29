@@ -1817,8 +1817,9 @@ func main() {
 
 	// The typed C11 backend can feed the sea compiler and both reload modes.
 	// Only the LLVM IR backend has no C translation unit for those paths.
-	if *typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag) && (*hotReloadFlag || *coldReloadFlag || *seaFlag) {
-		fmt.Println("Error: -typed-ir -typed-ir-backend=llvm-ir cannot be combined with -hotreload, -coldreload, or -sea")
+	if *typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag)) &&
+		(*hotReloadFlag || *coldReloadFlag || *seaFlag) {
+		fmt.Println("Error: -typed-ir with an LLVM IR or WASM backend cannot be combined with -hotreload, -coldreload, or -sea")
 		fmt.Println("Those modes need a C translation unit; use the default c11 backend.")
 		os.Exit(1)
 	}
@@ -2113,7 +2114,7 @@ func main() {
 	}
 	// The LLVM backend writes LLVM IR rather than the C files tracked by the
 	// executable cache, so it must not consume a cached legacy/typed C build.
-	if !(*typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag)) {
+	if !(*typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag))) {
 		if code, handled := runFastCachedBuild(fastFlags); handled {
 			os.Exit(code)
 		}
@@ -2308,8 +2309,7 @@ func main() {
 	if *typedIRFlag {
 		genBackend = "typed-ir"
 	}
-	if *typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag) {
-		genPackages := collectPackages(pkg, imports)
+	if *typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag)) {
 		packageASTs := []*ahoy.ASTNode{}
 		for _, imported := range genPackages {
 			for _, importedFile := range imported.Files {
@@ -2318,8 +2318,14 @@ func main() {
 				}
 			}
 		}
-		if err := runTypedIRLLVMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag); err != nil {
-			fmt.Fprintf(os.Stderr, "Typed IR LLVM backend error: %v\n", err)
+		var alternateErr error
+		if isLLVMIRBackendName(*typedIRBackendFlag) {
+			alternateErr = runTypedIRLLVMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
+		} else {
+			alternateErr = runTypedIRWASMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
+		}
+		if alternateErr != nil {
+			fmt.Fprintf(os.Stderr, "Typed IR backend error: %v\n", alternateErr)
 			os.Exit(1)
 		}
 		return
@@ -3512,7 +3518,7 @@ func showHelp() {
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
-	fmt.Println("  -typed-ir-backend <name>  Typed IR emitter: c11 (default) or llvm-ir (scalar subset)")
+	fmt.Println("  -typed-ir-backend <name>  Typed IR emitter: c11 (default), llvm-ir, or wasm")
 	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")
 	fmt.Println("  -emit-c-out <path>  -emit-c output path (default - = stdout)")
 	fmt.Println("  -emit-manifest <path>  Write the -emit-c build manifest JSON")

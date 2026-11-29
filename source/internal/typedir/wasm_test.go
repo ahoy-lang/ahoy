@@ -1,0 +1,116 @@
+package typedir
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const wasmRunner = `
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+const out = [];
+const imports = { env: {
+  print_i32: (v) => out.push(String(v)),
+  print_f64: (v) => out.push(String(v)),
+  print_bool: (v) => out.push(v ? "true" : "false")
+}};
+const mod = new WebAssembly.Module(bytes);
+const inst = new WebAssembly.Instance(mod, imports);
+inst.exports.main();
+process.stdout.write(out.join("\n") + "\n");
+`
+
+func runWASM(t *testing.T, wasm []byte) (string, error) {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	dir := t.TempDir()
+	wasmPath := filepath.Join(dir, "program.wasm")
+	jsPath := filepath.Join(dir, "run.js")
+	if err := os.WriteFile(wasmPath, wasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jsPath, []byte(wasmRunner), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(node, jsPath, wasmPath).CombinedOutput()
+	return string(out), err
+}
+
+func TestWASMBackendRunsScalarProgram(t *testing.T) {
+	src := `program wasm_probe
+
+@ add |a:int, b:int| int do
+    return a + b
+$
+
+@ main || do
+    x: int = 6 * 7
+    print(x)
+    y: int = add(x, 1)
+    print(y)
+    loop i: 0 to 3 do
+        print(i)
+    $
+    if x > 10 then
+        print(1)
+    $
+    else
+        print(0)
+    $
+    print(true)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	wasm, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wasm) < 8 || string(wasm[:4]) != "\x00asm" {
+		t.Fatal("emitted module is not a WASM binary")
+	}
+	got, err := runWASM(t, wasm)
+	if err != nil {
+		t.Fatalf("node failed: %v (%q)", err, got)
+	}
+	want := "42\n43\n0\n1\n2\n1\ntrue\n"
+	if got != want {
+		t.Fatalf("WASM output %q, want %q", got, want)
+	}
+}
+
+func TestWASMBackendRejectsUnsupportedIR(t *testing.T) {
+	src := `program wasm_unsupported
+
+@ main || do
+    xs: array[int] = [1, 2, 3]
+    print(xs.length())
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	if _, err := EmitWASM(program); err == nil {
+		t.Fatal("expected an explicit WASM backend error for arrays")
+	} else if !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestWASMBackendRegistry(t *testing.T) {
+	backend, err := BackendByName("wasm")
+	if err != nil || backend.Name() != "wasm" {
+		t.Fatalf("BackendByName(wasm): %v %v", backend, err)
+	}
+}

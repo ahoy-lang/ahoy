@@ -30,6 +30,13 @@ func (LLVMIRBackend) Emit(program *Program) ([]byte, error) {
 	return []byte(ir), err
 }
 
+// WASMBackend emits an executable WebAssembly binary for the scalar subset.
+type WASMBackend struct{}
+
+func (WASMBackend) Name() string { return "wasm" }
+
+func (WASMBackend) Emit(program *Program) ([]byte, error) { return EmitWASM(program) }
+
 // BackendByName resolves a backend from its CLI name.
 func BackendByName(name string) (Backend, error) {
 	switch name {
@@ -37,6 +44,8 @@ func BackendByName(name string) (Backend, error) {
 		return C11Backend{}, nil
 	case "llvm-ir", "llvm":
 		return LLVMIRBackend{}, nil
+	case "wasm", "wasm-ir":
+		return WASMBackend{}, nil
 	default:
 		return nil, fmt.Errorf("unknown typed-IR backend %q (available: c11, llvm-ir)", name)
 	}

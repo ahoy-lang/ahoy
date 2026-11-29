@@ -16,6 +16,17 @@ func isLLVMIRBackendName(name string) bool {
 	return name == "llvm" || name == "llvm-ir"
 }
 
+func typedIROutputDir(sourceFile, override string) string {
+	if override != "" {
+		return override
+	}
+	sourceDir := filepath.Dir(sourceFile)
+	if strings.Contains(sourceDir, "test/input") || strings.Contains(sourceDir, "test\\input") {
+		return filepath.Join(filepath.Dir(filepath.Dir(sourceDir)), "test", "output")
+	}
+	return "output"
+}
+
 // runTypedIRLLVMBackend emits LLVM IR from the same lowered, optimized and
 // verified typed IR used by the C11 backend. It is an isolated opt-in path:
 // no generated C, no unity build and no C compiler are involved.
@@ -34,14 +45,7 @@ func runTypedIRLLVMBackend(ast *ahoy.ASTNode, sourceFile string, packageASTs []*
 	if err != nil {
 		return err
 	}
-	sourceDir := filepath.Dir(sourceFile)
-	outputDir := "output"
-	if strings.Contains(sourceDir, "test/input") || strings.Contains(sourceDir, "test\\input") {
-		outputDir = filepath.Join(filepath.Dir(filepath.Dir(sourceDir)), "test", "output")
-	}
-	if outputOverride != "" {
-		outputDir = outputOverride
-	}
+	outputDir := typedIROutputDir(sourceFile, outputOverride)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return err
 	}

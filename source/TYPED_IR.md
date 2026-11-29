@@ -83,9 +83,14 @@ lowered, optimized and verified `Program`:
 
 - `c11` — the default portable C11 emitter.
 - `llvm-ir` — textual LLVM IR for the scalar subset (integers, floats, bools,
-  strings, locals, calls, branches, loops, switch, and short-circuit logic).
-  Unsupported IR constructs fail with a source-positioned error. With `-r` the
-  compiler emits `<program>.ll`, builds it with `clang -O0`, and runs it.
+  strings, locals, calls, branches, loops, switch, defer, tuple returns and
+  short-circuit logic). Unsupported IR constructs fail with a source-positioned
+  error. With `-r` the compiler emits `<program>.ll`, builds it with
+  `clang -O0`, and runs it.
+- `wasm` — a WebAssembly binary for the scalar subset (integers, floats, bools,
+  locals, calls, branches, loops, defer and print). The compiler writes
+  `<program>.wasm` plus a small Node runner providing the print imports; `-r`
+  executes it with `node`.
 
 Adding another backend requires no lowering changes: implement `Backend` and
 register its name in `internal/typedir/backend.go`.

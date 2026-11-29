@@ -93,6 +93,36 @@ $
 	}
 }
 
+func TestTypedIRWASMBackendRuns(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "wasm_mode.ahoy")
+	if err := os.WriteFile(source, []byte(`program wasm_mode
+
+@ main || do
+    x: int = 6 * 7
+    print(x)
+$
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := filepath.Abs(testCompilerPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(compiler, "-f", source, "-typed-ir", "-typed-ir-backend=wasm", "-r", "-quiet")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("-typed-ir-backend=wasm failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "42") {
+		t.Fatalf("WASM output = %q", out)
+	}
+}
+
 func TestTypedIRLLVMBackendRejectsSea(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "llvm_sea.ahoy")
