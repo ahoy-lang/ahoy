@@ -51,7 +51,7 @@ func (g *wasmGen) emitArrayHelpers() error {
 			body := append([]byte(nil), locals...)
 			g.bodies = append(g.bodies, append(body, g.code...))
 		}
-		emit([]byte{0x00}, func() { g.emitArrayNew(arr) })
+		emit([]byte{0x01, 0x01, 0x7f}, func() { g.emitArrayNew(arr) })
 		emit([]byte{0x00}, func() { g.emitArrayLen() })
 		emit([]byte{0x00}, func() { g.emitArrayGet(arr) })
 		emit([]byte{0x00}, func() { g.emitArraySet(arr) })
@@ -77,14 +77,15 @@ func (g *wasmGen) i32Store(offset uint32) {
 func (g *wasmGen) callOp(index uint32) { g.op(0x10); g.u32(index) }
 
 func (g *wasmGen) emitArrayNew(arr Type) {
-	_ = arr
-	// Array pointer is the current heap value.
+	// Keep the original heap value as the array pointer in local 1; the
+	// bump allocator advances global 0 after the header is written.
 	g.op(0x23)
 	g.u32(0)
+	g.localSet(1)
+	g.localGet(1)
 	g.localGet(0)
 	g.i32Store(0) // len = n
-	g.op(0x23)
-	g.u32(0)
+	g.localGet(1)
 	g.op(0x41)
 	g.i32(256)
 	g.i32Store(4) // cap = 256
@@ -95,8 +96,7 @@ func (g *wasmGen) emitArrayNew(arr Type) {
 	g.op(0x6a)
 	g.op(0x24)
 	g.u32(0) // heap += sizeof array
-	g.op(0x23)
-	g.u32(0) // return the array pointer
+	g.localGet(1)
 	g.op(0x0b)
 }
 
