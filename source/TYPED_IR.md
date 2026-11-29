@@ -46,6 +46,15 @@ hits: the compiler skips parse/lint/lower/optimize and only re-emits C. On the
 28-file Bell editor this measured **305.7 ms** cold, **192.6 ms** with a reused
 IR and re-emitted C, and **20.3 ms** on a full generated-C cache hit.
 
+A third layer caches generated C **per translation unit** under
+`genc-tu/<program>/<backend>/...`. Each `main_<slug>.c` is keyed by the content
+fingerprint of its own source file, the generated header and shared codegen
+inputs, so a one-file edit reuses every other file's generated body. The shared
+`main.c` / `main.h` are keyed by all sources because they hold program-wide
+runtime and declarations. Backend identity, cache versions and compiler
+identity are part of every key, so typed and legacy units can never be mixed.
+Set `AHOY_CODEGEN_TRACE=1` to see `tu cache: reused=... regenerated=...`.
+
 ## Optimization stage and pluggable backends
 
 Between lowering and emission the pipeline runs `typedir.Optimize`: a

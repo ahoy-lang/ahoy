@@ -2302,6 +2302,12 @@ func main() {
 	var files map[string]string
 	codegenCached := false
 	SpawnUsed = false // reset per compile; cache hits are scanned below
+	genPackages := collectPackages(pkg, imports)
+	genProgram := codegenCacheProgramName(pkg.Name, absPath, *targetFlag)
+	genBackend := "legacy"
+	if *typedIRFlag {
+		genBackend = "typed-ir"
+	}
 	if *typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag) {
 		genPackages := collectPackages(pkg, imports)
 		packageASTs := []*ahoy.ASTNode{}
@@ -2323,7 +2329,6 @@ func main() {
 		// fingerprint covers every source/header and -D define; typed IR is
 		// included explicitly so legacy C can never satisfy this lookup.
 		setTypedIRDefines(defines)
-		genPackages := collectPackages(pkg, imports)
 		packageASTs := []*ahoy.ASTNode{}
 		for _, imported := range genPackages {
 			for _, importedFile := range imported.Files {
@@ -2333,7 +2338,6 @@ func main() {
 			}
 		}
 		if *incFlag {
-			genProgram := codegenCacheProgramName(pkg.Name, absPath, *targetFlag)
 			genKey := typedIRCodegenCacheKey(genPackages, sourceFile, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
 			if cachedHeader, cachedFiles, ok := loadCodegenCache(genProgram, genKey); ok {
 				headerCode, files = cachedHeader, cachedFiles
@@ -2368,8 +2372,6 @@ func main() {
 			os.Exit(1)
 		}
 	} else if *incFlag && !*hotReloadFlag && !*coldReloadFlag {
-		genPackages := collectPackages(pkg, imports)
-		genProgram := codegenCacheProgramName(pkg.Name, absPath, *targetFlag)
 		genKey := codegenCacheKey(genPackages, sourceFile, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
 		if cachedHeader, cachedFiles, ok := loadCodegenCache(genProgram, genKey); ok {
 			headerCode, files = cachedHeader, cachedFiles
@@ -2385,6 +2387,16 @@ func main() {
 	}
 	if codegenCached && !quietWarnings {
 		fmt.Println("✓ Reused cached C (no changes)")
+	}
+	// Per-TU reuse: a changed source invalidates only its own generated unit.
+	// Whole-program cache hits already carry every file, so only a fresh
+	// generation needs this per-file lookup.
+	if *incFlag && !codegenCached && !*hotReloadFlag && !*coldReloadFlag {
+		tuReport := reuseTUCachedFiles(genProgram, genBackend, files, genPackages, buildDefines,
+			headerCode, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
+		if os.Getenv("AHOY_CODEGEN_TRACE") != "" {
+			fmt.Fprintf(os.Stderr, "tu cache: reused=%v regenerated=%v\n", tuReport.Reused, tuReport.Regenerated)
+		}
 	}
 	cCode, ok := files["main.c"]
 	if !ok || cCode == "" {
