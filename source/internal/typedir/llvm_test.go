@@ -95,6 +95,50 @@ $
 	}
 }
 
+// TestLLVMBackendDeferAndTuples checks the newly supported defer and
+// multiple-return paths against the C11 backend's observable behaviour.
+func TestLLVMBackendDeferAndTuples(t *testing.T) {
+	src := `program llvm_more
+
+@ divmod |a:int, b:int| int, int do
+    defer print("cleanup")
+    q: int = a / b
+    r: int = a % b
+    return q, r
+$
+
+@ main || do
+    q: int = 0
+    r: int = 0
+    q, r = divmod(17, 5)
+    print(q, r)
+    divmod(9, 4)
+    print(q, r)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil {
+		t.Fatalf("LLVM program failed: %v (%q)", err, got)
+	}
+	if got != want {
+		t.Fatalf("LLVM output %q, C11 output %q", got, want)
+	}
+}
+
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
 func TestLLVMBackendRejectsUnsupportedIR(t *testing.T) {

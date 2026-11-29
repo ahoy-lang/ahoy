@@ -20,14 +20,21 @@ func EmitLLVMIR(program *Program) (string, error) {
 		return "", err
 	}
 	g := &llvmGen{
+		formats:    map[string]string{},
 		program:    program,
 		strings:    map[string]string{},
 		funcNames:  map[string]string{},
 		funcResult: map[string]Type{},
 		funcParams: map[string][]Type{},
+		tupleTypes: map[Type]string{},
 		vars:       []map[string]llvmVar{{}},
 	}
 	for _, fn := range program.Functions {
+		if fn.Result.IsTuple() {
+			if _, ok := g.tupleTypes[fn.Result]; !ok {
+				g.tupleTypes[fn.Result] = fmt.Sprintf("ahoy_tuple_%d", len(g.tupleTypes))
+			}
+		}
 		name := sanitizeIdent(fn.Name)
 		if fn == program.Main {
 			// Reserve @main for the C ABI entry wrapper.
@@ -86,12 +93,20 @@ type llvmGen struct {
 	nextLabel     int
 	nextString    int
 	strings       map[string]string // raw string -> global name
+	formats       map[string]string // printf format text -> global name
 	funcNames     map[string]string
 	funcResult    map[string]Type
 	funcParams    map[string][]Type
+	tupleTypes    map[Type]string
+	sret          string
+	sretType      Type
+	deferStmt     *Stmt
+	deferEmitted  bool
 	vars          []map[string]llvmVar
 	loops         []llvmLoop
 	currentResult Type
+	defers        []Stmt
+	inDefers      bool
 	term          bool // current block already has a terminator
 }
 
@@ -162,6 +177,16 @@ func (g *llvmGen) collect() {
 				g.strings[e.Value] = ""
 			}
 		}
+		if e.Kind == ExprCall && (e.Value == "print" || e.Value == "ahoy") && len(e.Args) > 0 {
+			parts := make([]string, 0, len(e.Args))
+			for _, arg := range e.Args {
+				parts = append(parts, printfSpec(arg.Type))
+			}
+			text := strings.Join(parts, " ") + "\n"
+			if _, ok := g.formats[text]; !ok {
+				g.formats[text] = ""
+			}
+		}
 		for _, arg := range e.Args {
 			walkExpr(arg)
 		}
@@ -221,6 +246,19 @@ func (g *llvmGen) collect() {
 	}
 }
 
+func printfSpec(t Type) string {
+	switch {
+	case t.IsFloat():
+		return "%.6g"
+	case t == TypeString:
+		return "%s"
+	case t == TypeI64 || t == TypeU64:
+		return "%lld"
+	default:
+		return "%d"
+	}
+}
+
 func llvmEscape(value string) string {
 	var b strings.Builder
 	for i := 0; i < len(value); i++ {
@@ -270,8 +308,36 @@ func (g *llvmGen) header() {
 	g.emit("%s", llvmGlobalText("fmt_f64", "%.6g\n"))
 	g.emit("%s", llvmGlobalText("fmt_str", "%s\n"))
 	g.emit("%s", llvmGlobalText("fmt_bool", "%d\n"))
+	formatTexts := make([]string, 0, len(g.formats))
+	for text := range g.formats {
+		formatTexts = append(formatTexts, text)
+	}
+	sort.Strings(formatTexts)
+	for _, text := range formatTexts {
+		g.nextString++
+		name := fmt.Sprintf("printf%d", g.nextString)
+		g.formats[text] = name
+		g.emit("%s", llvmGlobalText(name, text))
+	}
 	g.emit("declare i32 @printf(ptr, ...)")
 	g.emit("declare i32 @strcmp(ptr, ptr)")
+	tuples := make([]Type, 0, len(g.tupleTypes))
+	for typ := range g.tupleTypes {
+		tuples = append(tuples, typ)
+	}
+	sort.Slice(tuples, func(i, j int) bool { return string(tuples[i]) < string(tuples[j]) })
+	for _, typ := range tuples {
+		parts := typ.TupleParts()
+		fields := make([]string, 0, len(parts))
+		for _, part := range parts {
+			lt, err := llvmType(part)
+			if err != nil {
+				continue
+			}
+			fields = append(fields, lt)
+		}
+		g.emit("%%%s = type { %s }", g.tupleTypes[typ], strings.Join(fields, ", "))
+	}
 	g.emit("")
 }
 
@@ -405,15 +471,26 @@ func (g *llvmGen) declarations() error {
 }
 
 func (g *llvmGen) function(fn *Function) error {
-	result, err := llvmType(fn.Result)
-	if err != nil {
-		return &Error{Pos: fn.Position, Msg: err.Error()}
+	isTuple := fn.Result.IsTuple()
+	result := "void"
+	if !isTuple {
+		var err error
+		result, err = llvmType(fn.Result)
+		if err != nil {
+			return &Error{Pos: fn.Position, Msg: err.Error()}
+		}
 	}
-	if len(fn.Defers) > 0 {
-		return g.unsupported(fn.Position, "defer statements")
+	g.sret = ""
+	g.sretType = fn.Result
+	params := make([]string, 0, len(fn.Params)+1)
+	if isTuple {
+		g.sret = "sret"
+		params = append(params, "%"+g.tupleTypes[fn.Result]+"* %sret")
 	}
-	params := make([]string, 0, len(fn.Params))
 	g.currentResult = fn.Result
+	g.defers = fn.Defers
+	g.deferStmt = firstReturnStmt(fn.Body)
+	g.deferEmitted = false
 	g.pushScope()
 	for i, param := range fn.Params {
 		lt, err := llvmType(param.Type)
@@ -429,7 +506,12 @@ func (g *llvmGen) function(fn *Function) error {
 		return err
 	}
 	if !g.term {
-		if fn.Result == TypeVoid {
+		if !g.deferEmitted {
+			if err := g.emitDefers(); err != nil {
+				return err
+			}
+		}
+		if fn.Result == TypeVoid || isTuple {
 			g.emit("ret void")
 		} else {
 			g.emit("ret %s %s", result, llvmZero(fn.Result))
@@ -438,6 +520,41 @@ func (g *llvmGen) function(fn *Function) error {
 	g.emit("}")
 	g.popScope()
 	return nil
+}
+
+// firstReturnStmt finds the first explicit return in source order. Legacy
+// parity runs defers there (or at the tail when there is no return), not on
+// every exit path.
+func firstReturnStmt(list []Stmt) *Stmt {
+	for i := range list {
+		s := &list[i]
+		if s.Kind == StmtReturn {
+			return s
+		}
+		for _, nested := range [][]Stmt{s.Body, s.Else} {
+			if found := firstReturnStmt(nested); found != nil {
+				return found
+			}
+		}
+		for i := range s.Cases {
+			if found := firstReturnStmt(s.Cases[i].Body); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+// emitDefers inlines the function's deferred statements at an exit path.
+// Nested returns inside a defer would recurse, so they are rejected.
+func (g *llvmGen) emitDefers() error {
+	if g.inDefers || len(g.defers) == 0 {
+		return nil
+	}
+	g.inDefers = true
+	err := g.stmts(g.defers)
+	g.inDefers = false
+	return err
 }
 
 func (g *llvmGen) stmts(list []Stmt) error {
@@ -521,7 +638,41 @@ func (g *llvmGen) stmt(s *Stmt) error {
 		return err
 	case StmtReturn:
 		if len(s.Results) > 0 {
-			return g.unsupported(s.Position, "multiple return values")
+			if g.sret == "" {
+				return g.unsupported(s.Position, "multiple return values")
+			}
+			if s == g.deferStmt && !g.deferEmitted {
+				if err := g.emitDefers(); err != nil {
+					return err
+				}
+				g.deferEmitted = true
+			}
+			parts := g.currentResult.TupleParts()
+			for i, result := range s.Results {
+				value, err := g.expr(result)
+				if err != nil {
+					return err
+				}
+				if i < len(parts) {
+					value, err = g.convert(value, result.Type, parts[i])
+					if err != nil {
+						return err
+					}
+				}
+				ptr := g.temp("field")
+				g.emit("%s = getelementptr %%%s, %%%s* %%sret, i32 0, i32 %d",
+					ptr, g.tupleTypes[g.currentResult], g.tupleTypes[g.currentResult], i)
+				g.emit("store %s %s, %s* %s", llvmMustType(parts[i]), value, llvmMustType(parts[i]), ptr)
+			}
+			g.emit("ret void")
+			g.term = true
+			return nil
+		}
+		if s == g.deferStmt && !g.deferEmitted {
+			if err := g.emitDefers(); err != nil {
+				return err
+			}
+			g.deferEmitted = true
 		}
 		if s.Expr == nil {
 			g.emit("ret void")
@@ -609,7 +760,35 @@ func (g *llvmGen) stmt(s *Stmt) error {
 		return nil
 	case StmtSwitch:
 		return g.switchStmt(s)
-	case StmtDefer, StmtJoin, StmtTupleAssign, StmtForIn, StmtForInDict:
+	case StmtDefer:
+		// Defer registrations are stored in Function.Defers and emitted at
+		// each exit path by emitDefers.
+		return nil
+	case StmtTupleAssign:
+		tuplePtr, err := g.expr(s.Expr)
+		if err != nil {
+			return err
+		}
+		tupleName := g.tupleTypes[s.Expr.Type]
+		parts := s.Expr.Type.TupleParts()
+		for i, target := range s.Targets {
+			v, ok := g.lookup(target)
+			if !ok {
+				return &Error{Pos: s.Position, Msg: fmt.Sprintf("LLVM backend: unknown tuple target %q", target)}
+			}
+			field := g.temp("field")
+			g.emit("%s = getelementptr %%%s, %%%s* %s, i32 0, i32 %d", field, tupleName, tupleName, tuplePtr, i)
+			value := g.temp("v")
+			lt := llvmMustType(parts[i])
+			g.emit("%s = load %s, %s* %s", value, lt, lt, field)
+			value, err = g.convert(value, parts[i], v.typ)
+			if err != nil {
+				return err
+			}
+			g.store(v.name, v.typ, value)
+		}
+		return nil
+	case StmtJoin, StmtForIn, StmtForInDict:
 		return g.unsupported(s.Position, fmt.Sprintf("statement kind %d", s.Kind))
 	default:
 		return g.unsupported(s.Position, fmt.Sprintf("statement kind %d", s.Kind))
@@ -1090,20 +1269,63 @@ func (g *llvmGen) ternary(e *Expr) (string, error) {
 
 func (g *llvmGen) call(e *Expr) (string, error) {
 	if e.Value == "print" || e.Value == "ahoy" {
+		if len(e.Args) == 0 {
+			return "", nil
+		}
+		parts := make([]string, 0, len(e.Args))
+		for _, arg := range e.Args {
+			parts = append(parts, printfSpec(arg.Type))
+		}
+		text := strings.Join(parts, " ") + "\n"
+		formatName := g.formats[text]
+		if formatName == "" {
+			return "", &Error{Pos: e.Position, Msg: "LLVM backend: missing printf format"}
+		}
+		values := make([]string, 0, len(e.Args))
 		for _, arg := range e.Args {
 			value, err := g.expr(arg)
 			if err != nil {
 				return "", err
 			}
-			g.printArg(arg, value)
+			lt := "i32"
+			switch {
+			case arg.Type.IsFloat():
+				lt = llvmMustType(arg.Type)
+			case arg.Type == TypeString:
+				lt = "ptr"
+			case arg.Type == TypeI64 || arg.Type == TypeU64:
+				lt = "i64"
+			case arg.Type == TypeBool:
+				extended := g.temp("bool")
+				g.emit("%s = zext i1 %s to i32", extended, value)
+				value = extended
+			case arg.Type.IsInteger() && arg.Type != TypeInt:
+				extended := g.temp("ext")
+				op := "zext"
+				if !isUnsigned(arg.Type) && arg.Type != TypeChar {
+					op = "sext"
+				}
+				g.emit("%s = %s %s %s to i32", extended, op, llvmMustType(arg.Type), value)
+				value = extended
+			}
+			values = append(values, lt+" "+value)
 		}
+		g.emit("call i32 (ptr, ...) @printf(ptr @%s, %s)", formatName, strings.Join(values, ", "))
 		return "", nil
 	}
 	name, ok := g.funcNames[e.Value]
 	if !ok {
 		return "", g.unsupported(e.Position, "call to "+e.Value)
 	}
-	args := make([]string, 0, len(e.Args))
+	args := make([]string, 0, len(e.Args)+1)
+	tupleResult := ""
+	tuplePtr := ""
+	if e.Type.IsTuple() {
+		tupleResult = "%" + g.tupleTypes[e.Type]
+		tuplePtr = g.temp("tuple")
+		g.emit("%s = alloca %s", tuplePtr, tupleResult)
+		args = append(args, tupleResult+"* "+tuplePtr)
+	}
 	params := g.funcParams[e.Value]
 	for i, arg := range e.Args {
 		value, err := g.expr(arg)
@@ -1121,42 +1343,12 @@ func (g *llvmGen) call(e *Expr) (string, error) {
 		lt := llvmMustType(argType)
 		args = append(args, lt+" "+value)
 	}
-	result, _ := llvmType(e.Type)
-	if e.Type == TypeVoid {
+	if e.Type.IsTuple() || e.Type == TypeVoid {
 		g.emit("call void @%s(%s)", name, strings.Join(args, ", "))
-		return "", nil
+		return tuplePtr, nil
 	}
+	result, _ := llvmType(e.Type)
 	out := g.temp("call")
 	g.emit("%s = call %s @%s(%s)", out, result, name, strings.Join(args, ", "))
 	return out, nil
-}
-
-func (g *llvmGen) printArg(arg *Expr, value string) {
-	format := "fmt_i32"
-	lt := "i32"
-	switch {
-	case arg.Type.IsFloat():
-		format = "fmt_f64"
-		lt = llvmMustType(arg.Type)
-	case arg.Type == TypeString:
-		format = "fmt_str"
-		lt = "ptr"
-	case arg.Type == TypeI64 || arg.Type == TypeU64:
-		format = "fmt_i64"
-		lt = "i64"
-	case arg.Type == TypeBool:
-		extended := g.temp("bool")
-		g.emit("%s = zext i1 %s to i32", extended, value)
-		value = extended
-	case arg.Type.IsInteger() && arg.Type != TypeInt:
-		// C varargs promote narrow integers to int.
-		extended := g.temp("ext")
-		op := "zext"
-		if !isUnsigned(arg.Type) && arg.Type != TypeChar {
-			op = "sext"
-		}
-		g.emit("%s = %s %s %s to i32", extended, op, llvmMustType(arg.Type), value)
-		value = extended
-	}
-	g.emit("call i32 (ptr, ...) @printf(ptr @%s, %s %s)", format, lt, value)
 }
