@@ -39,6 +39,7 @@ func EmitWASM(program *Program) ([]byte, error) {
 	analysis := analyzeProgram(program)
 	g.registerArrays(analysis.arrays)
 	g.registerDicts(analysis.dicts)
+	g.registerViews(analysis.views)
 	// Function indices include the three imported print helpers.
 	for i, fn := range program.Functions {
 		if fn.External {
@@ -67,6 +68,9 @@ func EmitWASM(program *Program) ([]byte, error) {
 		return nil, err
 	}
 	if err := g.emitDictHelpers(); err != nil {
+		return nil, err
+	}
+	if err := g.emitViewHelpers(); err != nil {
 		return nil, err
 	}
 	return g.assemble(bodies), nil
@@ -125,6 +129,8 @@ type wasmGen struct {
 	dictOps       map[Type]map[string]uint32
 	dictKeys      map[Type][]string
 	dictTypes     []Type
+	viewOps       map[Type]map[string]uint32
+	viewTypes     []Type
 	moduleTypes   []wasmFuncType
 	funcTypes     []uint32
 	loops         []wasmLoop
@@ -639,40 +645,20 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 	case ExprMember:
 		return g.memberExpr(e)
 	case ExprViewNew:
-		arrType := ArrayType(e.Type.Element())
-		newOp, err := g.arrayOp(arrType, "new")
+		newOp, err := g.viewOp(e.Type, "new")
 		if err != nil || len(e.Args) != 3 {
 			return 0, g.unsupported(e.Position, "view lowering")
 		}
-		getOp, err := g.arrayOp(arrType, "get")
-		if err != nil {
-			return 0, &Error{Pos: e.Position, Msg: err.Error()}
-		}
-		pushOp, err := g.arrayOp(arrType, "push")
-		if err != nil {
-			return 0, &Error{Pos: e.Position, Msg: err.Error()}
-		}
-		base := g.tempLocal()
 		if _, err := g.expr(e.Args[0]); err != nil {
 			return 0, err
 		}
-		g.localSet(base)
-		g.op(0x41)
-		g.i32(0)
-		g.callOp(newOp)
-		out := g.tempLocal()
-		g.localSet(out)
-		start, _ := strconv.Atoi(e.Args[1].Value)
-		end, _ := strconv.Atoi(e.Args[2].Value)
-		for i := start; i < end && i < start+256; i++ {
-			g.localGet(out)
-			g.localGet(base)
-			g.op(0x41)
-			g.i32(int32(i))
-			g.callOp(getOp)
-			g.callOp(pushOp)
+		if _, err := g.expr(e.Args[1]); err != nil {
+			return 0, err
 		}
-		g.localGet(out)
+		if _, err := g.expr(e.Args[2]); err != nil {
+			return 0, err
+		}
+		g.callOp(newOp)
 		return wasmI32, nil
 	case ExprBufferNew:
 		arrType := ArrayType(e.Type.Element())
@@ -740,7 +726,13 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		g.localGet(idx)
 		return wasmI32, nil
 	case ExprIndex:
-		op, err := g.arrayOp(e.Args[0].Type, "get")
+		var op uint32
+		var err error
+		if e.Args[0].Type.IsView() {
+			op, err = g.viewOp(e.Args[0].Type, "get")
+		} else {
+			op, err = g.arrayOp(e.Args[0].Type, "get")
+		}
 		if err != nil {
 			return 0, &Error{Pos: e.Position, Msg: err.Error()}
 		}
@@ -775,7 +767,13 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		g.callOp(op)
 		return wasmType(e.Type)
 	case ExprLen:
-		op, err := g.arrayOp(e.Args[0].Type, "len")
+		var op uint32
+		var err error
+		if e.Args[0].Type.IsView() {
+			op, err = g.viewOp(e.Args[0].Type, "len")
+		} else {
+			op, err = g.arrayOp(e.Args[0].Type, "len")
+		}
 		if err != nil {
 			return 0, &Error{Pos: e.Position, Msg: err.Error()}
 		}
@@ -1138,6 +1136,25 @@ func (g *wasmGen) stmts(list []Stmt) error {
 				break
 			}
 			if s.Index != nil {
+				if g.lookupType(s.Name).IsView() {
+					op, err := g.viewOp(g.lookupType(s.Name), "set")
+					if err != nil {
+						return err
+					}
+					idx, err := g.lookup(s.Name)
+					if err != nil {
+						return err
+					}
+					g.localGet(idx)
+					if _, err := g.expr(s.Index); err != nil {
+						return err
+					}
+					if _, err := g.expr(s.Expr); err != nil {
+						return err
+					}
+					g.callOp(op)
+					break
+				}
 				if g.lookupType(s.Name).IsDict() {
 					key, err := g.dictLiteralKey(s.Index)
 					if err != nil {

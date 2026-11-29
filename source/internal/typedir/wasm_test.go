@@ -141,6 +141,30 @@ $
 	}
 }
 
+func TestWASMBackendLiveViewWrites(t *testing.T) {
+	src := `program wasm_liveview
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ v: view[int] = xs.view(0, 3)
+ v[0] = 9
+ print(xs[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	if err != nil || got != "9\n" {
+		t.Fatalf("WASM live view = %q (%v)", got, err)
+	}
+}
+
 func TestWASMBackendViews(t *testing.T) {
 	src := `program wasm_view
 @ main || do

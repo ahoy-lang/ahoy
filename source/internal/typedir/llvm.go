@@ -30,6 +30,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 		arrayTypes:   map[Type]string{},
 		structTypes:  map[string]string{},
 		dictTypes:    map[Type]string{},
+		viewTypes:    map[Type]string{},
 		crashStrings: map[string]string{},
 		vars:         []map[string]llvmVar{{}},
 	}
@@ -54,6 +55,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 	g.registerArrayTypes(analysis.arrays)
 	g.registerStructs(program)
 	g.registerDicts(analysis.dicts)
+	g.registerViews(analysis.views)
 	g.collect()
 	g.emitCrashRuntime(program)
 	for _, fn := range program.Functions {
@@ -67,6 +69,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 	}
 	g.emitArrayRuntime(analysis.arrays)
 	g.emitDictRuntime(analysis.dicts)
+	g.emitViewSupport(analysis.views)
 	for _, fn := range program.Functions {
 		if fn.External {
 			continue
@@ -119,6 +122,7 @@ type llvmGen struct {
 	arrayTypes      map[Type]string
 	structTypes     map[string]string
 	dictTypes       map[Type]string
+	viewTypes       map[Type]string
 	sret            string
 	sretType        Type
 	deferStmt       *Stmt
@@ -694,7 +698,12 @@ func (g *llvmGen) stmt(s *Stmt) error {
 				g.emit("call void @%s_set(ptr %s, ptr %s, %s %s)", name, dictValue, key, lt, value)
 				return nil
 			}
-			name := g.arrayTypes[g.arrayRuntimeType(base.typ)]
+			name := ""
+			if base.typ.IsView() {
+				name = g.viewTypes[base.typ]
+			} else {
+				name = g.arrayTypes[g.arrayRuntimeType(base.typ)]
+			}
 			if name == "" {
 				return g.unsupported(s.Position, "array element assignment")
 			}
@@ -1355,8 +1364,7 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 	case ExprMember:
 		return g.memberExpr(e)
 	case ExprViewNew:
-		arrType := ArrayType(e.Type.Element())
-		name := g.arrayTypes[arrType]
+		name := g.viewTypes[e.Type]
 		if name == "" || len(e.Args) != 3 {
 			return "", g.unsupported(e.Position, "view lowering")
 		}
@@ -1364,19 +1372,16 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		startC, startOK := constOf(e.Args[1])
-		endC, endOK := constOf(e.Args[2])
-		if !startOK || !endOK || startC.kind != constInt || endC.kind != constInt {
-			return "", g.unsupported(e.Position, "dynamic view bounds")
+		start, err := g.expr(e.Args[1])
+		if err != nil {
+			return "", err
+		}
+		end, err := g.expr(e.Args[2])
+		if err != nil {
+			return "", err
 		}
 		out := g.temp("view")
-		g.emit("%s = call ptr @%s_new(i64 0)", out, name)
-		lt, _ := llvmType(e.Type.Element())
-		for i := int(startC.i); i < int(endC.i); i++ {
-			value := g.temp("elem")
-			g.emit("%s = call %s @%s_get(ptr %s, i32 %d)", value, lt, name, base, i)
-			g.emit("call void @%s_push(ptr %s, %s %s)", name, out, lt, value)
-		}
+		g.emit("%s = call ptr @%s_new(ptr %s, i32 %s, i32 %s)", out, name, base, start, end)
 		return out, nil
 	case ExprBufferNew:
 		arrType := ArrayType(e.Type.Element())
@@ -1430,7 +1435,12 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		name := g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
+		name := ""
+		if e.Args[0].Type.IsView() {
+			name = g.viewTypes[e.Args[0].Type]
+		} else {
+			name = g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
+		}
 		if name == "" {
 			return "", g.unsupported(e.Position, "array indexing on "+string(e.Args[0].Type))
 		}
@@ -1443,7 +1453,12 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		name := g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
+		name := ""
+		if e.Args[0].Type.IsView() {
+			name = g.viewTypes[e.Args[0].Type]
+		} else {
+			name = g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
+		}
 		if name == "" {
 			return "", g.unsupported(e.Position, "array length")
 		}

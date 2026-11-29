@@ -281,6 +281,35 @@ $
 	}
 }
 
+func TestLLVMBackendLiveViewWrites(t *testing.T) {
+	src := `program llvm_liveview
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ v: view[int] = xs.view(0, 3)
+ v[0] = 9
+ print(xs[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	c11, err := EmitC11(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c11)
+	ir, err := EmitLLVMIR(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil || got != want {
+		t.Fatalf("LLVM live view %q (%v), C11 %q", got, err, want)
+	}
+}
+
 func TestLLVMBackendViews(t *testing.T) {
 	src := `program llvm_view
 @ main || do
