@@ -102,7 +102,15 @@ func (b *ssaBuilder) buildStmt(s *Stmt) {
 			b.current = merge
 		}
 	case StmtBlock:
+		// An explicit block is a lexical scope in the emitted C, so give it
+		// separate CFG blocks. This prevents same-block analyses from reusing
+		// or destroying a declaration that is not visible after the block.
+		inner, merge := b.newBlock(), b.newBlock()
+		b.link(b.current, inner)
+		b.current = inner
 		b.buildList(s.Body)
+		b.link(b.current, merge)
+		b.current = merge
 	default:
 		b.current.stmts = append(b.current.stmts, s)
 	}
