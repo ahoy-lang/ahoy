@@ -3185,15 +3185,12 @@ func (g *c11Gen) emitZeroHelpers(program *Program) {
 	if g.zeroHelpers == nil {
 		g.zeroHelpers = map[string]bool{}
 	}
+	// Only Ahoy struct declarations have a complete C definition at this
+	// point. Imported C structs and raw knownStructs names may not, and their
+	// zero values keep the legacy compound-literal form.
 	types := []Type{}
 	for _, def := range program.Structs {
 		types = append(types, StructType(def.Name))
-	}
-	for _, def := range program.CStructs {
-		types = append(types, CStructType(def.Name, def.CType))
-	}
-	for name := range knownStructs {
-		types = append(types, Type(name))
 	}
 	sort.Slice(types, func(i, j int) bool { return string(types[i]) < string(types[j]) })
 	for _, typ := range types {
@@ -3224,13 +3221,15 @@ func (g *c11Gen) zeroValue(typ Type) string {
 	switch {
 	case typ.IsPtr(), typ.IsArray(), typ.IsDict():
 		return "NULL"
-	case typ.IsStruct(), typ.IsCStruct():
+	case typ.IsStruct():
 		return g.zeroHelperName(typ) + "()"
+	case typ.IsCStruct():
+		return "(" + g.cType(typ) + "){ 0 }"
 	case typ.IsFunc():
 		return "NULL"
 	default:
 		if knownStructs[string(typ)] {
-			return g.zeroHelperName(typ) + "()"
+			return "(" + g.structCName(string(typ)) + "){ 0 }"
 		}
 	}
 	switch typ {
