@@ -42,6 +42,38 @@ $
 	}
 }
 
+// TestTypedIRBellHotReloadLibrary checks the real 28-file Bell editor: the
+// typed library must contain a reload hook inside its frame loop, not rely on
+// the legacy `while (!WindowShouldClose())` text.
+func TestTypedIRBellHotReloadLibrary(t *testing.T) {
+	oldUse, oldDefines, oldPackages := hotReloadUseTypedIR, hotReloadDefines, hotReloadPackageASTs
+	defer func() {
+		hotReloadUseTypedIR, hotReloadDefines, hotReloadPackageASTs = oldUse, oldDefines, oldPackages
+	}()
+	ast, abs, packageASTs := loadEditorCodegenInputs(t)
+	hotReloadUseTypedIR = true
+	hotReloadDefines = []string{"DEMO_SHOT"}
+	hotReloadPackageASTs = packageASTs
+	library, _ := GenerateCWithHotReload(ast, abs, false, "")
+	if !strings.Contains(library, "int ahoy_game_main(int argc, char** argv)") {
+		t.Fatal("Bell hot reload library has no exported entry")
+	}
+	hook := "if (ahoy_check_reload()) break;"
+	if !strings.Contains(library, hook) {
+		t.Fatal("Bell hot reload library has no typed loop hook")
+	}
+	// The hook must be inside ahoy_user_main's frame loop, not just in the
+	// declaration injected by transformToLibrary.
+	mainStart := strings.Index(library, "void ahoy_user_main(void) {")
+	if mainStart < 0 {
+		t.Fatal("no ahoy_user_main in Bell library")
+	}
+	mainBody := library[mainStart:]
+	if strings.Index(mainBody, hook) < 0 {
+		t.Fatal("reload hook is not inside ahoy_user_main")
+	}
+}
+
 func TestTypedIRColdReloadGeneratesTypedC(t *testing.T) {
 	t.Chdir(t.TempDir())
 	path := filepath.Join(t.TempDir(), "cold.ahoy")

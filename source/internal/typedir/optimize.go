@@ -36,6 +36,7 @@ type OptimizeStats struct {
 	FoldedBranches int
 	CSEExpressions int
 	BranchSelects  int
+	DeadStores     int
 }
 
 // Optimize applies the typed-IR optimization stage in place. An optimizer run
@@ -321,6 +322,72 @@ func (o *optimizer) ssaPasses(fn *Function) {
 		}
 	}
 	rewrite(fn.Body, 0)
+	o.eliminateDeadStores(fn, info)
+}
+
+// eliminateDeadStores drops a plain local write when the same block writes the
+// variable again before any read. The CFG's block membership keeps the
+// analysis local and lexically safe; cross-block sinking needs phi nodes and
+// is intentionally not attempted on the structured IR.
+func (o *optimizer) eliminateDeadStores(fn *Function, info *ssaInfo) {
+	dead := map[*Stmt]bool{}
+	var collectReads func(*Expr, map[string]bool)
+	collectReads = func(e *Expr, reads map[string]bool) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprVar {
+			reads[e.Value] = true
+		}
+		for _, arg := range e.Args {
+			collectReads(arg, reads)
+		}
+	}
+	for _, blk := range info.blocks {
+		pending := map[string]*Stmt{}
+		for _, s := range blk.stmts {
+			reads := map[string]bool{}
+			collectReads(s.Expr, reads)
+			collectReads(s.Index, reads)
+			collectReads(s.Base, reads)
+			collectReads(s.End, reads)
+			for _, result := range s.Results {
+				collectReads(result, reads)
+			}
+			for name := range reads {
+				delete(pending, name)
+			}
+			if (s.Kind == StmtAssign || s.Kind == StmtDecl) && s.Member == "" && s.Index == nil && !s.Lvalue && s.Name != "" {
+				if prev := pending[s.Name]; prev != nil {
+					dead[prev] = true
+				}
+				pending[s.Name] = s
+			}
+		}
+	}
+	if len(dead) == 0 {
+		return
+	}
+	var compact func([]Stmt) []Stmt
+	compact = func(list []Stmt) []Stmt {
+		live := list[:0]
+		for i := range list {
+			s := &list[i]
+			if dead[s] {
+				o.stats.DeadStores++
+				continue
+			}
+			s.Body = compact(s.Body)
+			s.Else = compact(s.Else)
+			for i := range s.Cases {
+				s.Cases[i].Body = compact(s.Cases[i].Body)
+			}
+			live = append(live, *s)
+		}
+		return live
+	}
+	fn.Body = compact(fn.Body)
+	fn.Defers = compact(fn.Defers)
 }
 
 func exprKey(e *Expr) string {

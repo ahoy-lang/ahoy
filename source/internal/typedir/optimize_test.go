@@ -199,6 +199,37 @@ $
 	}
 }
 
+func TestDeadStoreElimination(t *testing.T) {
+	src := `program deadstore
+
+@ f |x:int| int do
+    y: int = x + 1
+    y = x + 2
+    return y
+$
+
+@ main || do
+    v: int = f(3)
+    print(v)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := Optimize(program)
+	if stats.DeadStores == 0 {
+		t.Fatalf("no dead store removed: %+v", stats)
+	}
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := compileAndRun(t, c); got != "5\n" {
+		t.Fatalf("output = %q", got)
+	}
+}
+
 func TestOptimizeDropsPureExpressionStatements(t *testing.T) {
 	src := `program dce
 
