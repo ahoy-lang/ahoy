@@ -635,6 +635,42 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		return g.objectLiteral(e)
 	case ExprMember:
 		return g.memberExpr(e)
+	case ExprViewNew:
+		arrType := ArrayType(e.Type.Element())
+		newOp, err := g.arrayOp(arrType, "new")
+		if err != nil || len(e.Args) != 3 {
+			return 0, g.unsupported(e.Position, "view lowering")
+		}
+		getOp, err := g.arrayOp(arrType, "get")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		pushOp, err := g.arrayOp(arrType, "push")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		base := g.tempLocal()
+		if _, err := g.expr(e.Args[0]); err != nil {
+			return 0, err
+		}
+		g.localSet(base)
+		g.op(0x41)
+		g.i32(0)
+		g.callOp(newOp)
+		out := g.tempLocal()
+		g.localSet(out)
+		start, _ := strconv.Atoi(e.Args[1].Value)
+		end, _ := strconv.Atoi(e.Args[2].Value)
+		for i := start; i < end && i < start+256; i++ {
+			g.localGet(out)
+			g.localGet(base)
+			g.op(0x41)
+			g.i32(int32(i))
+			g.callOp(getOp)
+			g.callOp(pushOp)
+		}
+		g.localGet(out)
+		return wasmI32, nil
 	case ExprBufferNew:
 		arrType := ArrayType(e.Type.Element())
 		newOp, err := g.arrayOp(arrType, "new")
@@ -670,6 +706,11 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		}
 		g.localGet(ptr)
 		return wasmI32, nil
+	case ExprPredicate:
+		return g.predicate(e)
+	case ExprAny:
+		return g.predicate(&Expr{Kind: ExprPredicate, Type: e.Type, Value: "any",
+			Param: e.Value, Args: []*Expr{e.Args[0], e.Args[1]}, Position: e.Position})
 	case ExprArrayLit:
 		newOp, err := g.arrayOp(e.Type, "new")
 		if err != nil {
@@ -935,6 +976,87 @@ func wasmExprHasValue(e *Expr, funcs map[string]*Function) bool {
 		return false
 	}
 	return true
+}
+
+func (g *wasmGen) predicate(e *Expr) (wasmValType, error) {
+	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" {
+		return 0, g.unsupported(e.Position, "predicate "+e.Value)
+	}
+	arr := e.Args[0]
+	arrType := ArrayType(arr.Type.Element())
+	lenOp, err := g.arrayOp(arrType, "len")
+	if err != nil {
+		return 0, err
+	}
+	getOp, err := g.arrayOp(arrType, "get")
+	if err != nil {
+		return 0, err
+	}
+	base := g.tempLocal()
+	length := g.tempLocal()
+	idx := g.tempLocal()
+	acc := g.tempLocal()
+	if _, err := g.expr(arr); err != nil {
+		return 0, err
+	}
+	g.localSet(base)
+	g.localGet(base)
+	g.callOp(lenOp)
+	g.localSet(length)
+	g.op(0x41)
+	if e.Value == "all" {
+		g.i32(1)
+	} else {
+		g.i32(0)
+	}
+	g.localSet(acc)
+	g.op(0x41)
+	g.i32(0)
+	g.localSet(idx)
+	g.op(0x02, 0x40)
+	g.op(0x03, 0x40)
+	g.localGet(idx)
+	g.localGet(length)
+	g.op(0x48)
+	g.op(0x45)
+	g.op(0x0d)
+	g.u32(1)
+	g.localGet(base)
+	g.localGet(idx)
+	g.callOp(getOp)
+	elem := g.tempLocal()
+	g.localSet(elem)
+	g.pushBindings()
+	g.bindings[len(g.bindings)-1][e.Param] = elem
+	test, err := g.expr(e.Args[1])
+	if err != nil {
+		return 0, err
+	}
+	if test != wasmI32 {
+		return 0, g.unsupported(e.Position, "non-scalar predicate")
+	}
+	g.localGet(acc)
+	switch e.Value {
+	case "all":
+		g.op(0x71)
+	case "any":
+		g.op(0x72)
+	case "count_if":
+		g.op(0x6a)
+	}
+	g.localSet(acc)
+	g.popBindings()
+	g.localGet(idx)
+	g.op(0x41)
+	g.i32(1)
+	g.op(0x6a)
+	g.localSet(idx)
+	g.op(0x0c)
+	g.u32(0)
+	g.op(0x0b)
+	g.op(0x0b)
+	g.localGet(acc)
+	return wasmI32, nil
 }
 
 func (g *wasmGen) stmts(list []Stmt) error {

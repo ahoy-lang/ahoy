@@ -221,6 +221,65 @@ $
 
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
+func TestLLVMBackendPredicates(t *testing.T) {
+	src := `program llvm_pred
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ a: bool = xs.all(x do x > 0)
+ b: bool = xs.any(x do x > 2)
+ c: int = xs.count_if(x do x > 1)
+ print(a, b, c)
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	c11, err := EmitC11(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c11)
+	ir, err := EmitLLVMIR(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil || got != want {
+		t.Fatalf("LLVM predicates %q (%v), C11 %q", got, err, want)
+	}
+}
+
+func TestLLVMBackendViews(t *testing.T) {
+	src := `program llvm_view
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ v: view[int] = xs.view(1, 3)
+ print(v.length())
+ print(v[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	c, err := EmitC11(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil || got != want {
+		t.Fatalf("LLVM view %q (%v), C11 %q", got, err, want)
+	}
+}
+
 func TestLLVMBackendBuffers(t *testing.T) {
 	src := `program llvm_buffer
 

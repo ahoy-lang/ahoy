@@ -92,6 +92,54 @@ $
 	}
 }
 
+func TestWASMBackendPredicates(t *testing.T) {
+	src := `program wasm_pred
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ print(xs.all(x do x > 0))
+ print(xs.any(x do x > 2))
+ print(xs.count_if(x do x > 1))
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	if err != nil || got != "true\ntrue\n2\n" {
+		t.Fatalf("WASM predicates = %q (%v)", got, err)
+	}
+}
+
+func TestWASMBackendViews(t *testing.T) {
+	src := `program wasm_view
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ v: view[int] = xs.view(1, 3)
+ print(v.length())
+ print(v[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	if err != nil || got != "2\n2\n" {
+		t.Fatalf("WASM view = %q (%v)", got, err)
+	}
+}
+
 func TestWASMBackendBuffers(t *testing.T) {
 	src := `program wasm_buffer
 @ main || do

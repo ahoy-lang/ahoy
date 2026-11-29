@@ -920,6 +920,77 @@ func (g *llvmGen) stmt(s *Stmt) error {
 	}
 }
 
+func (g *llvmGen) predicate(e *Expr) (string, error) {
+	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" {
+		return "", g.unsupported(e.Position, "predicate "+e.Value)
+	}
+	arr := e.Args[0]
+	name := g.arrayTypes[g.arrayRuntimeType(arr.Type)]
+	if name == "" || len(e.Args) != 2 {
+		return "", g.unsupported(e.Position, "predicate array")
+	}
+	base, err := g.expr(arr)
+	if err != nil {
+		return "", err
+	}
+	length := g.temp("plen")
+	g.emit("%s = call i32 @%s_len(ptr %s)", length, name, base)
+	idx := g.temp("pidx")
+	g.emit("%s = alloca i32, align 4", idx)
+	g.emit("store i32 0, ptr %s, align 4", idx)
+	accType := "i1"
+	initial := "true"
+	if e.Value == "any" {
+		initial = "false"
+	}
+	if e.Value == "count_if" {
+		accType, initial = "i32", "0"
+	}
+	acc := g.temp("pacc")
+	g.emit("%s = alloca %s, align 4", acc, accType)
+	g.emit("store %s %s, ptr %s, align 4", accType, initial, acc)
+
+	condLabel, bodyLabel, endLabel := g.label("predcond"), g.label("predbody"), g.label("predend")
+	g.br(condLabel)
+	g.markLabel(condLabel)
+	cur := g.temp("pcur")
+	g.emit("%s = load i32, ptr %s, align 4", cur, idx)
+	cmp := g.temp("pcmp")
+	g.emit("%s = icmp slt i32 %s, %s", cmp, cur, length)
+	g.brCond(cmp, bodyLabel, endLabel)
+	g.markLabel(bodyLabel)
+	elemType, _ := llvmType(arr.Type.Element())
+	elem := g.temp("pelem")
+	g.emit("%s = call %s @%s_get(ptr %s, i32 %s)", elem, elemType, name, base, cur)
+	g.bind(e.Param, llvmVar{name: strings.TrimPrefix(elem, "%"), typ: arr.Type.Element(), direct: true})
+	test, err := g.expr(e.Args[1])
+	if err != nil {
+		return "", err
+	}
+	old := g.temp("pold")
+	g.emit("%s = load %s, ptr %s, align 4", old, accType, acc)
+	next := g.temp("pnext")
+	switch e.Value {
+	case "all":
+		g.emit("%s = and i1 %s, %s", next, old, test)
+	case "any":
+		g.emit("%s = or i1 %s, %s", next, old, test)
+	case "count_if":
+		ext := g.temp("pext")
+		g.emit("%s = zext i1 %s to i32", ext, test)
+		g.emit("%s = add i32 %s, %s", next, old, ext)
+	}
+	g.emit("store %s %s, ptr %s, align 4", accType, next, acc)
+	step := g.temp("pstep")
+	g.emit("%s = add i32 %s, 1", step, cur)
+	g.emit("store i32 %s, ptr %s, align 4", step, idx)
+	g.br(condLabel)
+	g.markLabel(endLabel)
+	out := g.temp("presult")
+	g.emit("%s = load %s, ptr %s, align 4", out, accType, acc)
+	return out, nil
+}
+
 func (g *llvmGen) forIn(s *Stmt) error {
 	if !s.Expr.Type.IsArray() {
 		return g.unsupported(s.Position, "iteration over "+string(s.Expr.Type))
@@ -1229,6 +1300,30 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		return g.objectLiteral(e)
 	case ExprMember:
 		return g.memberExpr(e)
+	case ExprViewNew:
+		arrType := ArrayType(e.Type.Element())
+		name := g.arrayTypes[arrType]
+		if name == "" || len(e.Args) != 3 {
+			return "", g.unsupported(e.Position, "view lowering")
+		}
+		base, err := g.expr(e.Args[0])
+		if err != nil {
+			return "", err
+		}
+		startC, startOK := constOf(e.Args[1])
+		endC, endOK := constOf(e.Args[2])
+		if !startOK || !endOK || startC.kind != constInt || endC.kind != constInt {
+			return "", g.unsupported(e.Position, "dynamic view bounds")
+		}
+		out := g.temp("view")
+		g.emit("%s = call ptr @%s_new(i64 0)", out, name)
+		lt, _ := llvmType(e.Type.Element())
+		for i := int(startC.i); i < int(endC.i); i++ {
+			value := g.temp("elem")
+			g.emit("%s = call %s @%s_get(ptr %s, i32 %d)", value, lt, name, base, i)
+			g.emit("call void @%s_push(ptr %s, %s %s)", name, out, lt, value)
+		}
+		return out, nil
 	case ExprBufferNew:
 		arrType := ArrayType(e.Type.Element())
 		name := g.arrayTypes[arrType]
@@ -1249,6 +1344,11 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 			g.emit("call void @%s_push(ptr %s, %s zeroinitializer)", name, out, lt)
 		}
 		return out, nil
+	case ExprPredicate:
+		return g.predicate(e)
+	case ExprAny:
+		return g.predicate(&Expr{Kind: ExprPredicate, Type: e.Type, Value: "any",
+			Param: e.Value, Args: []*Expr{e.Args[0], e.Args[1]}, Position: e.Position})
 	case ExprArrayLit:
 		name := g.arrayTypes[e.Type]
 		if name == "" {
