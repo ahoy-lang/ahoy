@@ -221,6 +221,36 @@ $
 
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
+func TestLLVMBackendFilterFind(t *testing.T) {
+	src := `program llvm_filter
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ ys: array[int] = xs.filter(x do x > 1)
+ print(ys)
+ z: int = xs.find(x do x > 1)
+ print(z)
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	c11, err := EmitC11(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c11)
+	ir, err := EmitLLVMIR(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil || got != want {
+		t.Fatalf("LLVM filter/find %q (%v), C11 %q", got, err, want)
+	}
+}
+
 func TestLLVMBackendPredicates(t *testing.T) {
 	src := `program llvm_pred
 @ main || do
@@ -438,7 +468,7 @@ func TestLLVMBackendRejectsUnsupportedIR(t *testing.T) {
 
 @ main || do
     xs: array[int] = [1, 2]
-    ys: array[int] = xs.filter(x do x > 1)
+    ys: array[int] = xs.map(x do x + 1)
     print(ys[0])
 $
 `
@@ -448,7 +478,7 @@ $
 	}
 	Optimize(program)
 	if _, err := EmitLLVMIR(program); err == nil {
-		t.Fatal("expected an explicit LLVM backend error for filter")
+		t.Fatal("expected an explicit LLVM backend error for map")
 	} else if !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("unexpected error: %v", err)
 	}

@@ -339,6 +339,9 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 		if e.Kind == ExprArrayLit || e.Kind == ExprObjectLit || e.Kind == ExprDictLit {
 			arrayTemps++
 		}
+		if e.Kind == ExprPredicate || e.Kind == ExprAny {
+			arrayTemps += 7 // base, length, index, acc, found, elem, test
+		}
 		for _, arg := range e.Args {
 			countArrays(arg)
 		}
@@ -979,7 +982,8 @@ func wasmExprHasValue(e *Expr, funcs map[string]*Function) bool {
 }
 
 func (g *wasmGen) predicate(e *Expr) (wasmValType, error) {
-	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" {
+	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" &&
+		e.Value != "filter" && e.Value != "find" {
 		return 0, g.unsupported(e.Position, "predicate "+e.Value)
 	}
 	arr := e.Args[0]
@@ -992,6 +996,13 @@ func (g *wasmGen) predicate(e *Expr) (wasmValType, error) {
 	if err != nil {
 		return 0, err
 	}
+	newOp := uint32(0)
+	if e.Value == "filter" {
+		newOp, err = g.arrayOp(arrType, "new")
+		if err != nil {
+			return 0, err
+		}
+	}
 	base := g.tempLocal()
 	length := g.tempLocal()
 	idx := g.tempLocal()
@@ -1003,13 +1014,24 @@ func (g *wasmGen) predicate(e *Expr) (wasmValType, error) {
 	g.localGet(base)
 	g.callOp(lenOp)
 	g.localSet(length)
-	g.op(0x41)
-	if e.Value == "all" {
-		g.i32(1)
-	} else {
+	if e.Value == "filter" {
+		g.op(0x41)
 		g.i32(0)
+		g.callOp(newOp)
+		g.localSet(acc)
+	} else {
+		g.op(0x41)
+		if e.Value == "all" {
+			g.i32(1)
+		} else {
+			g.i32(0)
+		}
+		g.localSet(acc)
 	}
-	g.localSet(acc)
+	found := g.tempLocal()
+	g.op(0x41)
+	g.i32(0)
+	g.localSet(found)
 	g.op(0x41)
 	g.i32(0)
 	g.localSet(idx)
@@ -1035,16 +1057,43 @@ func (g *wasmGen) predicate(e *Expr) (wasmValType, error) {
 	if test != wasmI32 {
 		return 0, g.unsupported(e.Position, "non-scalar predicate")
 	}
-	g.localGet(acc)
+	testLocal := g.tempLocal()
+	g.localSet(testLocal)
+	g.localGet(testLocal)
+	g.op(0x04, 0x40) // predicate true branch
 	switch e.Value {
-	case "all":
-		g.op(0x71)
-	case "any":
-		g.op(0x72)
-	case "count_if":
-		g.op(0x6a)
+	case "filter":
+		pushOp, err := g.arrayOp(arrType, "push")
+		if err != nil {
+			return 0, err
+		}
+		g.localGet(acc)
+		g.localGet(elem)
+		g.callOp(pushOp)
+	case "find":
+		g.localGet(found)
+		g.op(0x45) // i32.eqz: store only when not found yet
+		g.op(0x04, 0x40)
+		g.localGet(elem)
+		g.localSet(acc)
+		g.op(0x41)
+		g.i32(1)
+		g.localSet(found)
+		g.op(0x0b)
+	default:
+		g.localGet(acc)
+		g.localGet(testLocal)
+		switch e.Value {
+		case "all":
+			g.op(0x71)
+		case "any":
+			g.op(0x72)
+		case "count_if":
+			g.op(0x6a)
+		}
+		g.localSet(acc)
 	}
-	g.localSet(acc)
+	g.op(0x0b)
 	g.popBindings()
 	g.localGet(idx)
 	g.op(0x41)

@@ -920,8 +920,14 @@ func (g *llvmGen) stmt(s *Stmt) error {
 	}
 }
 
+func (g *llvmGen) elemLLVMType(t Type) string {
+	lt, _ := llvmType(t.Element())
+	return lt
+}
+
 func (g *llvmGen) predicate(e *Expr) (string, error) {
-	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" {
+	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" &&
+		e.Value != "filter" && e.Value != "find" {
 		return "", g.unsupported(e.Position, "predicate "+e.Value)
 	}
 	arr := e.Args[0]
@@ -938,6 +944,10 @@ func (g *llvmGen) predicate(e *Expr) (string, error) {
 	idx := g.temp("pidx")
 	g.emit("%s = alloca i32, align 4", idx)
 	g.emit("store i32 0, ptr %s, align 4", idx)
+	arrayStruct := ""
+	if e.Value == "filter" {
+		arrayStruct = g.arrayTypes[g.arrayRuntimeType(arr.Type)]
+	}
 	accType := "i1"
 	initial := "true"
 	if e.Value == "any" {
@@ -946,9 +956,25 @@ func (g *llvmGen) predicate(e *Expr) (string, error) {
 	if e.Value == "count_if" {
 		accType, initial = "i32", "0"
 	}
+	if e.Value == "filter" {
+		accType, initial = "ptr", "null"
+	}
+	found := ""
+	if e.Value == "find" {
+		accType, initial = g.elemLLVMType(arr.Type), "zeroinitializer"
+		found = g.temp("pfound")
+		g.emit("%s = alloca i1, align 1", found)
+		g.emit("store i1 false, ptr %s, align 1", found)
+	}
 	acc := g.temp("pacc")
-	g.emit("%s = alloca %s, align 4", acc, accType)
-	g.emit("store %s %s, ptr %s, align 4", accType, initial, acc)
+	g.emit("%s = alloca %s, align 8", acc, accType)
+	if e.Value == "filter" {
+		initVal := g.temp("pfiltered")
+		g.emit("%s = call ptr @%s_new(i64 0)", initVal, arrayStruct)
+		g.emit("store ptr %s, ptr %s, align 8", initVal, acc)
+	} else {
+		g.emit("store %s %s, ptr %s, align 4", accType, initial, acc)
+	}
 
 	condLabel, bodyLabel, endLabel := g.label("predcond"), g.label("predbody"), g.label("predend")
 	g.br(condLabel)
@@ -967,27 +993,55 @@ func (g *llvmGen) predicate(e *Expr) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	old := g.temp("pold")
-	g.emit("%s = load %s, ptr %s, align 4", old, accType, acc)
-	next := g.temp("pnext")
 	switch e.Value {
-	case "all":
-		g.emit("%s = and i1 %s, %s", next, old, test)
-	case "any":
-		g.emit("%s = or i1 %s, %s", next, old, test)
-	case "count_if":
-		ext := g.temp("pext")
-		g.emit("%s = zext i1 %s to i32", ext, test)
-		g.emit("%s = add i32 %s, %s", next, old, ext)
+	case "filter", "find":
+		take := g.label("ptake")
+		skip := g.label("pskip")
+		g.brCond(test, take, skip)
+		g.markLabel(take)
+		if e.Value == "filter" {
+			filtered := g.temp("pfiltered")
+			g.emit("%s = load ptr, ptr %s, align 8", filtered, acc)
+			g.emit("call void @%s_push(ptr %s, %s %s)", arrayStruct, filtered, elemType, elem)
+		} else {
+			// find returns the first match; keep the stored value once found.
+			already := g.temp("palready")
+			g.emit("%s = load i1, ptr %s, align 1", already, found)
+			store := g.label("pstore")
+			g.brCond(already, skip, store)
+			g.markLabel(store)
+			g.emit("store %s %s, ptr %s, align 4", accType, elem, acc)
+			g.emit("store i1 true, ptr %s, align 1", found)
+		}
+		g.br(skip)
+		g.markLabel(skip)
+	default:
+		old := g.temp("pold")
+		g.emit("%s = load %s, ptr %s, align 4", old, accType, acc)
+		next := g.temp("pnext")
+		switch e.Value {
+		case "all":
+			g.emit("%s = and i1 %s, %s", next, old, test)
+		case "any":
+			g.emit("%s = or i1 %s, %s", next, old, test)
+		case "count_if":
+			ext := g.temp("pext")
+			g.emit("%s = zext i1 %s to i32", ext, test)
+			g.emit("%s = add i32 %s, %s", next, old, ext)
+		}
+		g.emit("store %s %s, ptr %s, align 4", accType, next, acc)
 	}
-	g.emit("store %s %s, ptr %s, align 4", accType, next, acc)
 	step := g.temp("pstep")
 	g.emit("%s = add i32 %s, 1", step, cur)
 	g.emit("store i32 %s, ptr %s, align 4", step, idx)
 	g.br(condLabel)
 	g.markLabel(endLabel)
 	out := g.temp("presult")
-	g.emit("%s = load %s, ptr %s, align 4", out, accType, acc)
+	align := 4
+	if accType == "ptr" {
+		align = 8
+	}
+	g.emit("%s = load %s, ptr %s, align %d", out, accType, acc, align)
 	return out, nil
 }
 
