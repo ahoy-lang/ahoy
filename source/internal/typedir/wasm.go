@@ -29,7 +29,13 @@ func EmitWASM(program *Program) ([]byte, error) {
 		localIndex: map[*Stmt]uint32{},
 		stringData: map[string]uint32{},
 	}
+	// Reserve punctuation strings used by array printing.
+	g.stringData["["] = 0
+	g.stringData[", "] = 1
+	g.stringData["]\n"] = 3
 	g.collectStrings(program)
+	analysis := analyzeProgram(program)
+	g.registerArrays(analysis.arrays)
 	// Function indices include the three imported print helpers.
 	for i, fn := range program.Functions {
 		if fn.External {
@@ -50,6 +56,9 @@ func EmitWASM(program *Program) ([]byte, error) {
 			return nil, err
 		}
 		bodies = append(bodies, body)
+	}
+	if err := g.emitArrayHelpers(); err != nil {
+		return nil, err
 	}
 	return g.assemble(bodies), nil
 }
@@ -74,6 +83,9 @@ func wasmType(t Type) (wasmValType, error) {
 	case TypeF32:
 		return wasmF32, nil
 	default:
+		if t.IsArray() {
+			return wasmI32, nil
+		}
 		return 0, fmt.Errorf("WASM backend does not support type %s", t)
 	}
 }
@@ -89,25 +101,30 @@ type wasmLoop struct {
 }
 
 type wasmGen struct {
-	program     *Program
-	funcIndex   map[string]uint32
-	funcByName  map[string]*Function
-	localIndex  map[*Stmt]uint32
-	stringData  map[string]uint32 // string literal -> memory offset
-	moduleTypes []wasmFuncType
-	funcTypes   []uint32
-	loops       []wasmLoop
-	locals      []wasmValType
-	bindings    []map[string]uint32
-	code        []byte
-	current     *Function
-	returns     bool
-	deferStmt   *Stmt
-	deferDone   bool
+	program       *Program
+	funcIndex     map[string]uint32
+	funcByName    map[string]*Function
+	localIndex    map[*Stmt]uint32
+	stringData    map[string]uint32 // string literal -> memory offset
+	arrayOps      map[Type]map[string]uint32
+	arrayTypes    []Type
+	bodies        [][]byte
+	nextTempLocal uint32
+	localTypes    map[string]Type
+	moduleTypes   []wasmFuncType
+	funcTypes     []uint32
+	loops         []wasmLoop
+	locals        []wasmValType
+	bindings      []map[string]uint32
+	code          []byte
+	current       *Function
+	returns       bool
+	deferStmt     *Stmt
+	deferDone     bool
 }
 
 func (g *wasmGen) collectStrings(program *Program) {
-	offset := uint32(0)
+	offset := uint32(5) // after "[", ", " and "]\n"
 	add := func(e *Expr) {
 		if e != nil && e.Kind == ExprLiteral && e.Type == TypeString {
 			if _, ok := g.stringData[e.Value]; !ok {
@@ -249,6 +266,7 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 	g.code = nil
 	g.locals = nil
 	g.localIndex = map[*Stmt]uint32{}
+	g.localTypes = map[string]Type{}
 	g.bindings = []map[string]uint32{{}}
 	for i, p := range fn.Params {
 		g.bindings[0][p.Name] = uint32(i)
@@ -285,6 +303,7 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 				if lt, err := wasmType(s.Type); err == nil {
 					g.localIndex[s] = uint32(len(fn.Params) + len(g.locals))
 					g.locals = append(g.locals, lt)
+					g.localTypes[s.Name] = s.Type
 				}
 			}
 			assign(s.Body)
@@ -296,6 +315,47 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 	}
 	assign(fn.Body)
 	assign(fn.Defers)
+	// Reserve one i32 temp local per array literal in this function.
+	arrayTemps := 0
+	var countArrays func(*Expr)
+	countArrays = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprArrayLit {
+			arrayTemps++
+		}
+		for _, arg := range e.Args {
+			countArrays(arg)
+		}
+	}
+	var countStmts func([]Stmt)
+	countStmts = func(list []Stmt) {
+		for i := range list {
+			s := &list[i]
+			countArrays(s.Expr)
+			countArrays(s.Index)
+			countArrays(s.Base)
+			countArrays(s.End)
+			for _, r := range s.Results {
+				countArrays(r)
+			}
+			countStmts(s.Body)
+			countStmts(s.Else)
+			for i := range s.Cases {
+				for _, v := range s.Cases[i].Values {
+					countArrays(v)
+				}
+				countStmts(s.Cases[i].Body)
+			}
+		}
+	}
+	countStmts(fn.Body)
+	countStmts(fn.Defers)
+	g.nextTempLocal = uint32(len(fn.Params) + len(g.locals))
+	for i := 0; i < arrayTemps; i++ {
+		g.locals = append(g.locals, wasmI32)
+	}
 	ftIndex := len(g.moduleTypes)
 	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: params, results: nil})
 	if fn.Result != TypeVoid {
@@ -367,6 +427,18 @@ func (g *wasmGen) emitDefers() error {
 	return g.stmts(g.current.Defers)
 }
 
+func (g *wasmGen) lookupType(name string) Type {
+	for _, p := range g.current.Params {
+		if p.Name == name {
+			return p.Type
+		}
+	}
+	if typ, ok := g.localTypes[name]; ok {
+		return typ
+	}
+	return TypeVoid
+}
+
 func (g *wasmGen) lookup(name string) (uint32, error) {
 	for i := len(g.bindings) - 1; i >= 0; i-- {
 		if idx, ok := g.bindings[i][name]; ok {
@@ -374,6 +446,12 @@ func (g *wasmGen) lookup(name string) (uint32, error) {
 		}
 	}
 	return 0, g.unsupported(g.current.Position, "unknown local "+name)
+}
+
+func (g *wasmGen) tempLocal() uint32 {
+	idx := g.nextTempLocal
+	g.nextTempLocal++
+	return idx
 }
 
 func (g *wasmGen) pushBindings() { g.bindings = append(g.bindings, map[string]uint32{}) }
@@ -471,6 +549,52 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		}
 		g.op(0x0b)
 		return t, nil
+	case ExprArrayLit:
+		newOp, err := g.arrayOp(e.Type, "new")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		pushOp, err := g.arrayOp(e.Type, "push")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		g.op(0x41)
+		g.i32(int32(len(e.Args)))
+		g.callOp(newOp)
+		idx := g.tempLocal()
+		g.localSet(idx)
+		for _, arg := range e.Args {
+			g.localGet(idx)
+			if _, err := g.expr(arg); err != nil {
+				return 0, err
+			}
+			g.callOp(pushOp)
+		}
+		g.localGet(idx)
+		return wasmI32, nil
+	case ExprIndex:
+		op, err := g.arrayOp(e.Args[0].Type, "get")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		if _, err := g.expr(e.Args[0]); err != nil {
+			return 0, err
+		}
+		if _, err := g.expr(e.Args[1]); err != nil {
+			return 0, err
+		}
+		g.callOp(op)
+		return wasmI32, nil
+	case ExprLen:
+		op, err := g.arrayOp(e.Args[0].Type, "len")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		if _, err := g.expr(e.Args[0]); err != nil {
+			return 0, err
+		}
+		g.callOp(op)
+		return wasmI32, nil
 	case ExprCall:
 		return g.call(e)
 	default:
@@ -565,8 +689,33 @@ func (g *wasmGen) binary(e *Expr) (wasmValType, error) {
 }
 
 func (g *wasmGen) call(e *Expr) (wasmValType, error) {
+	if e.Value == "push" && len(e.Args) == 2 && e.Args[0].Type.IsArray() {
+		op, err := g.arrayOp(e.Args[0].Type, "push")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		if _, err := g.expr(e.Args[0]); err != nil {
+			return 0, err
+		}
+		if _, err := g.expr(e.Args[1]); err != nil {
+			return 0, err
+		}
+		g.callOp(op)
+		return wasmValType(0x40), nil
+	}
 	if e.Value == "print" || e.Value == "ahoy" {
 		for _, arg := range e.Args {
+			if arg.Type.IsArray() {
+				op, err := g.arrayOp(arg.Type, "print")
+				if err != nil {
+					return 0, &Error{Pos: e.Position, Msg: err.Error()}
+				}
+				if _, err := g.expr(arg); err != nil {
+					return 0, err
+				}
+				g.callOp(op)
+				continue
+			}
 			if arg.Kind == ExprLiteral && arg.Type == TypeString {
 				offset, ok := g.stringData[arg.Value]
 				if !ok {
@@ -624,7 +773,7 @@ func wasmExprHasValue(e *Expr, funcs map[string]*Function) bool {
 	if e.Kind != ExprCall {
 		return true
 	}
-	if e.Value == "print" || e.Value == "ahoy" {
+	if e.Value == "print" || e.Value == "ahoy" || e.Value == "push" {
 		return false
 	}
 	if fn := funcs[e.Value]; fn != nil && fn.Result == TypeVoid {
@@ -656,15 +805,34 @@ func (g *wasmGen) stmts(list []Stmt) error {
 				g.bindings[len(g.bindings)-1][s.Name] = idx
 			}
 		case StmtAssign:
-			idx, err := g.lookup(s.Name)
-			if err != nil {
-				return err
+			if s.Index != nil {
+				op, err := g.arrayOp(g.lookupType(s.Name), "set")
+				if err != nil {
+					return &Error{Pos: s.Position, Msg: err.Error()}
+				}
+				idx, err := g.lookup(s.Name)
+				if err != nil {
+					return err
+				}
+				g.localGet(idx)
+				if _, err := g.expr(s.Index); err != nil {
+					return err
+				}
+				if _, err := g.expr(s.Expr); err != nil {
+					return err
+				}
+				g.callOp(op)
+			} else {
+				idx, err := g.lookup(s.Name)
+				if err != nil {
+					return err
+				}
+				if _, err := g.expr(s.Expr); err != nil {
+					return err
+				}
+				g.op(0x21)
+				g.u32(idx)
 			}
-			if _, err := g.expr(s.Expr); err != nil {
-				return err
-			}
-			g.op(0x21)
-			g.u32(idx)
 		case StmtExpr:
 			if _, err := g.expr(s.Expr); err != nil {
 				return err
@@ -844,9 +1012,23 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 	}
 	out = append(out, wasmSection(3, funcs)...)
 
-	// Memory section: one page for future string data.
+	// Memory section: one page for string data and array storage.
 	mem := []byte{0x01, 0x00, 0x01}
 	out = append(out, wasmSection(5, mem)...)
+
+	// Global section: mutable bump allocator for array backing storage.
+	heapStart := uint32(0)
+	for value, offset := range g.stringData {
+		if end := offset + uint32(len(value)); end > heapStart {
+			heapStart = end
+		}
+	}
+	heapStart = (heapStart + 15) &^ 15
+	var globals []byte
+	globals = append(globals, 0x01, 0x7f, 0x01, 0x41)
+	globals = append(globals, encodeI32(int32(heapStart))...)
+	globals = append(globals, 0x0b)
+	out = append(out, wasmSection(6, globals)...)
 
 	// Export section: export every Ahoy function plus main.
 	var exports []byte
@@ -865,10 +1047,11 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 	}
 	out = append(out, wasmSection(7, exports)...)
 
-	// Code section.
+	// Code section: user functions followed by array helpers.
+	allBodies := append(append([][]byte{}, bodies...), g.bodies...)
 	var code []byte
-	code = append(code, encodeU32(uint32(len(bodies)))...)
-	for _, body := range bodies {
+	code = append(code, encodeU32(uint32(len(allBodies)))...)
+	for _, body := range allBodies {
 		code = append(code, encodeU32(uint32(len(body)))...)
 		code = append(code, body...)
 	}
