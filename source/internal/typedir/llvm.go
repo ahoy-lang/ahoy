@@ -20,17 +20,18 @@ func EmitLLVMIR(program *Program) (string, error) {
 		return "", err
 	}
 	g := &llvmGen{
-		formats:     map[string]string{},
-		program:     program,
-		strings:     map[string]string{},
-		funcNames:   map[string]string{},
-		funcResult:  map[string]Type{},
-		funcParams:  map[string][]Type{},
-		tupleTypes:  map[Type]string{},
-		arrayTypes:  map[Type]string{},
-		structTypes: map[string]string{},
-		dictTypes:   map[Type]string{},
-		vars:        []map[string]llvmVar{{}},
+		formats:      map[string]string{},
+		program:      program,
+		strings:      map[string]string{},
+		funcNames:    map[string]string{},
+		funcResult:   map[string]Type{},
+		funcParams:   map[string][]Type{},
+		tupleTypes:   map[Type]string{},
+		arrayTypes:   map[Type]string{},
+		structTypes:  map[string]string{},
+		dictTypes:    map[Type]string{},
+		crashStrings: map[string]string{},
+		vars:         []map[string]llvmVar{{}},
 	}
 	for _, fn := range program.Functions {
 		if fn.Result.IsTuple() {
@@ -54,6 +55,10 @@ func EmitLLVMIR(program *Program) (string, error) {
 	g.registerStructs(program)
 	g.registerDicts(analysis.dicts)
 	g.collect()
+	g.emitCrashRuntime(program)
+	for _, fn := range program.Functions {
+		g.crashString(fn.Name) // module scope, before any function body
+	}
 	g.header()
 	g.emitStructTypes(program)
 	g.emitDebugPrologue(program)
@@ -72,6 +77,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 	}
 	g.emit("define i32 @main() {")
 	g.markLabel("entry")
+	g.emit("call void @ahoy_setup_signal_handlers()")
 	mainResult := "void"
 	if program.Main.Result != TypeVoid {
 		mainResult = llvmMustType(program.Main.Result)
@@ -99,36 +105,40 @@ type llvmLoop struct {
 }
 
 type llvmGen struct {
-	out           strings.Builder
-	program       *Program
-	nextTemp      int
-	nextLabel     int
-	nextString    int
-	strings       map[string]string // raw string -> global name
-	formats       map[string]string // printf format text -> global name
-	funcNames     map[string]string
-	funcResult    map[string]Type
-	funcParams    map[string][]Type
-	tupleTypes    map[Type]string
-	arrayTypes    map[Type]string
-	structTypes   map[string]string
-	dictTypes     map[Type]string
-	sret          string
-	sretType      Type
-	deferStmt     *Stmt
-	deferEmitted  bool
-	vars          []map[string]llvmVar
-	loops         []llvmLoop
-	currentResult Type
-	defers        []Stmt
-	inDefers      bool
-	term          bool // current block already has a terminator
-	nextMeta      int
-	dbgScope      int
-	dbgLoc        int
-	dbgLocations  map[Position]int
-	debugMeta     []string
-	branchLabels  []struct{ then, otherwise string }
+	out             strings.Builder
+	program         *Program
+	nextTemp        int
+	nextLabel       int
+	nextString      int
+	strings         map[string]string // raw string -> global name
+	formats         map[string]string // printf format text -> global name
+	funcNames       map[string]string
+	funcResult      map[string]Type
+	funcParams      map[string][]Type
+	tupleTypes      map[Type]string
+	arrayTypes      map[Type]string
+	structTypes     map[string]string
+	dictTypes       map[Type]string
+	sret            string
+	sretType        Type
+	deferStmt       *Stmt
+	deferEmitted    bool
+	vars            []map[string]llvmVar
+	loops           []llvmLoop
+	currentResult   Type
+	defers          []Stmt
+	inDefers        bool
+	term            bool // current block already has a terminator
+	nextMeta        int
+	dbgScope        int
+	dbgLoc          int
+	dbgLocations    map[Position]int
+	debugMeta       []string
+	branchLabels    []struct{ then, otherwise string }
+	crashStrings    map[string]string
+	crashFileGlobal string
+	crashFuncGlobal string
+	currentFunc     string
 }
 
 func (g *llvmGen) emit(format string, args ...any) {
@@ -528,6 +538,7 @@ func (g *llvmGen) function(fn *Function) error {
 		params = append(params, "%"+g.tupleTypes[fn.Result]+"* %sret")
 	}
 	g.currentResult = fn.Result
+	g.currentFunc = fn.Name
 	g.defers = fn.Defers
 	g.dbgLoc = 0
 	g.branchLabels = nil

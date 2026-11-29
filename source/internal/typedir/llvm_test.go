@@ -271,7 +271,10 @@ $
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, needle := range []string{"!llvm.dbg.cu", "!DISubprogram", "!DILocation", ", !dbg !"} {
+	for _, needle := range []string{
+		"!llvm.dbg.cu", "!DISubprogram", "!DILocation", ", !dbg !",
+		"@__ahoy_file", "@__ahoy_line", "@__ahoy_func", "ahoy_setup_signal_handlers",
+	} {
 		if !strings.Contains(ir, needle) {
 			t.Fatalf("LLVM IR is missing %s", needle)
 		}
