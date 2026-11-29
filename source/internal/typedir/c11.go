@@ -12,7 +12,16 @@ import (
 // translation unit. The emitter deliberately uses only ISO C11 constructs:
 // no GNU statement expressions, __typeof__, empty initializers, or implicit
 // function declarations.
-func EmitC11(program *Program) (string, error) {
+// EmitC11 emits a translation unit without the optional function cache.
+func EmitC11(program *Program) (string, error) { return emitC11(program, nil) }
+
+// EmitC11WithCache reuses previously emitted C for functions whose IR (and
+// program-wide preamble) is unchanged.
+func EmitC11WithCache(program *Program, cache EmitterCache) (string, error) {
+	return emitC11(program, cache)
+}
+
+func emitC11(program *Program, cache EmitterCache) (string, error) {
 	if err := program.Verify(); err != nil {
 		return "", err
 	}
@@ -284,14 +293,48 @@ func EmitC11(program *Program) (string, error) {
 		g.emitSpawnWorker(i, call)
 	}
 	g.line("")
+	// Everything emitted so far is program-wide context for every function.
+	preambleHash := ""
+	fileHashes := map[string]string{}
+	if cache != nil {
+		preambleHash = preambleChecksum(g.out.String())
+	}
 	for _, fn := range program.Functions {
 		if fn.External {
 			continue
+		}
+		if cache != nil {
+			key := functionIRKey(fn, preambleHash, sourceFileHash(fn.Position.File, fileHashes), fn.Position.File)
+			if key != "" {
+				if text, ok := cache.Lookup(key); ok {
+					g.out.WriteString(text)
+					g.out.WriteByte('\n')
+					continue
+				}
+				// Emit into a fresh builder so caching never copies the
+				// whole accumulated translation unit (O(n^2) on large files).
+				saved := g.out
+				g.out = strings.Builder{}
+				g.out.Grow(64 << 10)
+				emitErr := g.emitFunction(fn)
+				text := g.out.String()
+				g.out = saved
+				if emitErr != nil {
+					return "", emitErr
+				}
+				cache.Store(key, text)
+				g.out.WriteString(text)
+				g.out.WriteByte('\n')
+				continue
+			}
 		}
 		if err := g.emitFunction(fn); err != nil {
 			return "", err
 		}
 		g.line("")
+	}
+	if cache != nil {
+		cache.Flush()
 	}
 	g.line("int main(void) {")
 	g.indent++

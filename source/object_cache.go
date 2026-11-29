@@ -1,0 +1,115 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// Object-file cache.
+//
+// When a C compiler that supports -c is selected (-release / -debug-info),
+// each generated translation unit is compiled to an object stored under a key
+// covering its content, compile flags, -D defines, compiler identity and
+// backend. An incremental rebuild recompiles only changed units and links the
+// cached objects. TCC's debug path keeps its existing single-pass unity build.
+const objectCacheVersion = "1"
+
+type objectCacheReport struct {
+	Reused   []string
+	Compiled []string
+}
+
+func objectCacheDir(program, backend, key string) string {
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "ahoy", "build", "objects", program, backend, key)
+}
+
+func objectCacheKey(program, backend, compiler string, flags, defines []string, content string) string {
+	var b strings.Builder
+	b.WriteString("obj-v" + objectCacheVersion)
+	b.WriteString("\x00program:" + program)
+	b.WriteString("\x00backend:" + backend)
+	b.WriteString("\x00compiler:" + filepath.Base(compiler))
+	b.WriteString("\x00content:" + computeChecksum(content))
+	b.WriteString("\x00flags:" + strings.Join(flags, " "))
+	defs := append([]string(nil), defines...)
+	sortStrings(defs)
+	b.WriteString("\x00defines:" + strings.Join(defs, ","))
+	appendCompilerIdentity(&b)
+	return computeChecksum(b.String())
+}
+
+func sortStrings(values []string) {
+	for i := 1; i < len(values); i++ {
+		for j := i; j > 0 && values[j] < values[j-1]; j-- {
+			values[j], values[j-1] = values[j-1], values[j]
+		}
+	}
+}
+
+// compileObjectsIncrementally compiles cSources to cached objects and links
+// them into executable. It returns false when this path is not applicable and
+// the caller should keep the original single compile-and-link command.
+func compileObjectsIncrementally(compiler string, baseArgs, extraArgs []string, cSources []string, executable, program, backend string, defines []string, enabled bool) (bool, objectCacheReport, error) {
+	var report objectCacheReport
+	if !enabled || len(cSources) == 0 {
+		return false, report, nil
+	}
+	name := strings.ToLower(filepath.Base(compiler))
+	if !strings.Contains(name, "gcc") && !strings.Contains(name, "clang") {
+		return false, report, nil
+	}
+
+	// Include flags are needed to compile each TU; the remaining extra args
+	// (libraries, link paths) are needed only when linking objects.
+	compileFlags := append([]string(nil), baseArgs...)
+	var linkExtras []string
+	for _, arg := range extraArgs {
+		if strings.HasPrefix(arg, "-I") {
+			compileFlags = append(compileFlags, arg)
+		} else {
+			linkExtras = append(linkExtras, arg)
+		}
+	}
+	compileFlags = withDefines(compileFlags)
+	objects := make([]string, 0, len(cSources))
+	for _, source := range cSources {
+		content, err := os.ReadFile(source)
+		if err != nil {
+			return false, report, err
+		}
+		key := objectCacheKey(program, backend, compiler, compileFlags, defines, string(content))
+		dir := objectCacheDir(program, backend, key)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return false, report, err
+		}
+		obj := filepath.Join(dir, "unit.o")
+		if _, err := os.Stat(obj); err == nil {
+			objects = append(objects, obj)
+			report.Reused = append(report.Reused, filepath.Base(source))
+			continue
+		}
+		args := append(append([]string(nil), compileFlags...), "-c", source, "-o", obj)
+		cmd := exec.Command(compiler, args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return true, report, fmt.Errorf("compiling %s: %w\n%s", source, err, out)
+		}
+		objects = append(objects, obj)
+		report.Compiled = append(report.Compiled, filepath.Base(source))
+	}
+	linkArgs := append([]string(nil), baseArgs...)
+	linkArgs = append(linkArgs, "-o", executable)
+	linkArgs = append(linkArgs, objects...)
+	linkArgs = append(linkArgs, linkExtras...)
+	cmd := exec.Command(compiler, linkArgs...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return true, report, fmt.Errorf("linking: %w\n%s", err, out)
+	}
+	return true, report, nil
+}

@@ -95,6 +95,46 @@ func BenchmarkGenerateTypedIRCEditor(b *testing.B) {
 	}
 }
 
+func BenchmarkEmitTypedIRCEditor(b *testing.B) {
+	ast, abs, packageASTs := loadEditorCodegenInputs(b)
+	typedir.SetDefines([]string{"DEMO_SHOT"})
+	program, err := typedir.Build(ast, abs, packageASTs...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	typedir.Optimize(program)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := typedir.EmitC11(program); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkEmitTypedIRCEditorCached measures the function-level emission cache
+// on the full 28-file editor program.
+func BenchmarkEmitTypedIRCEditorCached(b *testing.B) {
+	ast, abs, packageASTs := loadEditorCodegenInputs(b)
+	typedir.SetDefines([]string{"DEMO_SHOT"})
+	program, err := typedir.Build(ast, abs, packageASTs...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	typedir.Optimize(program)
+	cache := typedir.NewDiskEmitterCache(filepath.Join(b.TempDir(), "fncache"))
+	if _, err := typedir.EmitC11WithCache(program, cache); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := typedir.EmitC11WithCache(program, cache); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkTypedIROptimizeEditor isolates the steady-state cost of the
 // optimization traversal on a fully lowered 28-file program.
 func BenchmarkTypedIROptimizeEditor(b *testing.B) {

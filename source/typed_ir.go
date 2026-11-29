@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+
 	ahoy "ahoy"
 
 	"ahoy/source/internal/typedir"
@@ -28,10 +31,32 @@ func buildTypedIRProgram(ast *ahoy.ASTNode, sourceFile string, packageASTs []*ah
 	return program, nil
 }
 
+// typedIRFunctionCache returns the per-function C emission cache used by
+// incremental builds. It is keyed by program identity and disabled without
+// -cache.
+func typedIRFunctionCache(program, context string, enabled bool) typedir.EmitterCache {
+	if !enabled {
+		return nil
+	}
+	// Defines and imported header contents affect lowering even when the
+	// emitted preamble happens to stay identical; fold them into the cache
+	// identity so a -D change can never serve stale function bodies.
+	program = program + "-" + computeChecksum(context)
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return typedir.NewDiskEmitterCache(filepath.Join(base, "ahoy", "build", "typedir-fn", program))
+}
+
 // emitTypedIRC emits the C11 translation unit from an already lowered and
 // optimized typed-IR program.
 func emitTypedIRC(program *typedir.Program) (string, map[string]string, error) {
-	c, err := typedir.EmitC11(program)
+	return emitTypedIRCWithCache(program, nil)
+}
+
+func emitTypedIRCWithCache(program *typedir.Program, cache typedir.EmitterCache) (string, map[string]string, error) {
+	c, err := typedir.EmitC11WithCache(program, cache)
 	if err != nil {
 		return "", nil, err
 	}

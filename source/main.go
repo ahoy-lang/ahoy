@@ -2358,7 +2358,10 @@ func main() {
 					}
 				}
 				if err == nil {
-					headerCode, files, err = emitTypedIRC(program)
+					// Incremental emission: reuse C for functions whose IR and
+					// program-wide preamble are unchanged.
+					headerCode, files, err = emitTypedIRCWithCache(program,
+						typedIRFunctionCache(genProgram, validationFingerprint(genPackages, buildDefines), true))
 					if err == nil {
 						saveCodegenCache(genProgram, genKey, headerCode, files)
 					}
@@ -2883,11 +2886,28 @@ func main() {
 		}
 
 		compileArgs = withDefines(compileArgs)
-		cmd := exec.Command(compiler, compileArgs...)
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			fmt.Printf("Error compiling C code:\n%s\n", output)
-			os.Exit(1)
+		objectsHandled := false
+		if *incFlag {
+			// baseArgs + "-o", executable + cSources precede the link flags.
+			extraArgs := compileArgs[len(baseArgs)+2+len(cSources):]
+			var objReport objectCacheReport
+			objectsHandled, objReport, err = compileObjectsIncrementally(compiler, baseArgs,
+				extraArgs, cSources, executable, genProgram, genBackend, buildDefines, true)
+			if err != nil {
+				fmt.Printf("Error compiling C code:\n%v\n", err)
+				os.Exit(1)
+			}
+			if objectsHandled && os.Getenv("AHOY_CODEGEN_TRACE") != "" {
+				fmt.Fprintf(os.Stderr, "object cache: reused=%v compiled=%v\n", objReport.Reused, objReport.Compiled)
+			}
+		}
+		if !objectsHandled {
+			cmd := exec.Command(compiler, compileArgs...)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				fmt.Printf("Error compiling C code:\n%s\n", output)
+				os.Exit(1)
+			}
 		}
 		if fastFlags.eligible() {
 			linkArgs := ahoyLinkArgs(hasRaylib, raylibPath, hasSDL, sdlRoot, hasBox2D, box2dRoot, hasBox3D, box3dRoot)

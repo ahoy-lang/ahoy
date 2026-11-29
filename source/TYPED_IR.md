@@ -55,6 +55,20 @@ runtime and declarations. Backend identity, cache versions and compiler
 identity are part of every key, so typed and legacy units can never be mixed.
 Set `AHOY_CODEGEN_TRACE=1` to see `tu cache: reused=... regenerated=...`.
 
+For `-typed-ir -cache`, C emission is cached a fourth time **per function**:
+`internal/typedir/emit_cache.go` keys each function's emitted body by its
+source file content plus a hash of the program-wide preamble, and groups
+entries by source file so a 3000-function program needs only a few dozen
+cache-file reads. On the full editor this cut emission from **89.5 ms to 32.1 ms**
+and allocations from 1.03 M to 118 k per build.
+
+A fifth layer caches compiled **object files** (`object_cache.go`) when a C
+compiler supporting `-c` is used (`-release` / `-debug-info`). Each translation
+unit is keyed by its C content, compile flags, defines, compiler identity and
+backend; an incremental rebuild recompiles only changed units and links the
+cached objects. In a two-file probe, a one-line edit dropped C compilation from
+**112 ms to 38 ms** (`object cache: reused=[main.c main_main.c] compiled=[main_helper.c]`).
+
 ## Optimization stage and pluggable backends
 
 Between lowering and emission the pipeline runs `typedir.Optimize`: a
