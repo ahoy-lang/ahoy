@@ -21,7 +21,9 @@ func TestTypedIRHotReloadLibraryUsesC11Entry(t *testing.T) {
 	src := `program reload
 
 @ main || do
-    print(6 * 7)
+    loop i: 0 to 2 do
+        print(i)
+    $
 $
 `
 	ast := ahoy.Parse(ahoy.Tokenize(src))
@@ -34,6 +36,9 @@ $
 	}
 	if strings.Contains(library, "int main(void) {") {
 		t.Fatal("typed-IR main() survived the library transform")
+	}
+	if !strings.Contains(library, "if (ahoy_check_reload()) break;") {
+		t.Fatal("hot reload library has no typed-IR loop hook")
 	}
 }
 

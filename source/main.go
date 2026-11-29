@@ -3656,6 +3656,9 @@ func handleHotReload(sourceFile string, ast *ahoy.ASTNode, absPath string, hasRa
 		}
 	}
 
+	// Typed IR emits loop-body reload hooks under this macro; legacy output
+	// ignores it. The library transform defines ahoy_check_reload().
+	libArgs = append(libArgs, "-DAHOY_HOT_RELOAD")
 	libArgs = withDefines(libArgs)
 	if hasSDL {
 		libArgs = append(libArgs, sdlLinkArgs(sdlRoot)...)
@@ -4027,6 +4030,9 @@ func recompileLibraryHot(sourceFile, libSourceFile, libFile string, hasRaylib bo
 		}
 	}
 
+	// Typed IR emits loop-body reload hooks under this macro; legacy output
+	// ignores it. The library transform defines ahoy_check_reload().
+	libArgs = append(libArgs, "-DAHOY_HOT_RELOAD")
 	libArgs = withDefines(libArgs)
 	if hasSDL {
 		libArgs = append(libArgs, sdlLinkArgs(sdlRoot)...)

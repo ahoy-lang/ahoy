@@ -1837,6 +1837,32 @@ $
 	}
 }
 
+func TestHotReloadLoopHook(t *testing.T) {
+	src := `program hook
+@ main || do
+    loop i: 0 to 2 do
+        print(i)
+    $
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c, "#ifdef AHOY_HOT_RELOAD") ||
+		!strings.Contains(c, "if (ahoy_check_reload()) break;") {
+		t.Fatal("typed C did not emit a hot-reload loop hook")
+	}
+	// The hook must be inert in ordinary builds.
+	if got := compileAndRun(t, c); got != "0\n1\n" {
+		t.Fatalf("output with reload hooks compiled out = %q", got)
+	}
+}
+
 func TestDoFunctionBodies(t *testing.T) {
 	src := `program dobody
 @ add |a:int, b:int| int do

@@ -97,6 +97,9 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 	// both Linux and macOS, and mkdir-p only needs it to tolerate an existing
 	// directory, so use a backend-owned constant instead of libc errno.
 	g.line("#define AHOY_EEXIST 17")
+	g.line("#ifdef AHOY_HOT_RELOAD")
+	g.line("int ahoy_check_reload(void);")
+	g.line("#endif")
 	g.line("")
 	for _, def := range program.Enums {
 		for i, member := range def.Members {
@@ -1816,6 +1819,7 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 		g.line("while (1) {")
 		g.indent++
 		g.pushScope()
+		g.emitHotReloadCheck()
 		cond, err := g.expr(stmt.Expr)
 		if err != nil {
 			return err
@@ -1842,6 +1846,7 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 		g.line("for (%s %s = %s; %s < %s; %s += 1) {", g.cType(stmt.Type), name, start, name, end, name)
 		g.indent++
 		g.pushScope()
+		g.emitHotReloadCheck()
 		if err := g.emitStmts(stmt.Body); err != nil {
 			return err
 		}
@@ -3167,6 +3172,15 @@ func (g *c11Gen) structNameOf(typ Type) string {
 // emitZeroHelpers emits file-scope zero-initializers for aggregate types.
 // A compound literal such as `(T){ 0 }` is valid C11 but the sea compiler's
 // parser rejects it inside function bodies, so use these helpers instead.
+// emitHotReloadCheck adds a loop-body hook used by the hot reload library
+// transform. It compiles away in normal builds, so non-reload codegen and
+// parity are unaffected.
+func (g *c11Gen) emitHotReloadCheck() {
+	g.line("#ifdef AHOY_HOT_RELOAD")
+	g.line("if (ahoy_check_reload()) break;")
+	g.line("#endif")
+}
+
 func (g *c11Gen) emitZeroHelpers(program *Program) {
 	if g.zeroHelpers == nil {
 		g.zeroHelpers = map[string]bool{}
