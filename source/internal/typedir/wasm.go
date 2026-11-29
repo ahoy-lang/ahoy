@@ -83,7 +83,7 @@ func wasmType(t Type) (wasmValType, error) {
 	case TypeF32:
 		return wasmF32, nil
 	default:
-		if t.IsArray() {
+		if t.IsArray() || t.IsStruct() {
 			return wasmI32, nil
 		}
 		return 0, fmt.Errorf("WASM backend does not support type %s", t)
@@ -322,7 +322,7 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 		if e == nil {
 			return
 		}
-		if e.Kind == ExprArrayLit {
+		if e.Kind == ExprArrayLit || e.Kind == ExprObjectLit {
 			arrayTemps++
 		}
 		for _, arg := range e.Args {
@@ -549,6 +549,10 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		}
 		g.op(0x0b)
 		return t, nil
+	case ExprObjectLit:
+		return g.objectLiteral(e)
+	case ExprMember:
+		return g.memberExpr(e)
 	case ExprArrayLit:
 		newOp, err := g.arrayOp(e.Type, "new")
 		if err != nil {
@@ -805,6 +809,12 @@ func (g *wasmGen) stmts(list []Stmt) error {
 				g.bindings[len(g.bindings)-1][s.Name] = idx
 			}
 		case StmtAssign:
+			if s.Member != "" {
+				if err := g.memberAssign(s); err != nil {
+					return err
+				}
+				break
+			}
 			if s.Index != nil {
 				op, err := g.arrayOp(g.lookupType(s.Name), "set")
 				if err != nil {

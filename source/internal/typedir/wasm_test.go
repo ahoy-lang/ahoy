@@ -91,6 +91,40 @@ $
 	}
 }
 
+func TestWASMBackendStructs(t *testing.T) {
+	src := `program wasm_structs
+
+struct P:
+    x: int
+    y: int
+$
+
+@ main || do
+    p: P = P{x: 3, y: 4}
+    print(p.x)
+    print(p.y)
+    p.x = 9
+    print(p.x)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	module, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, module)
+	if err != nil {
+		t.Fatalf("node failed: %v (%q)", err, got)
+	}
+	if got != "3\n4\n9\n" {
+		t.Fatalf("WASM struct output = %q", got)
+	}
+}
+
 func TestWASMBackendArrays(t *testing.T) {
 	src := `program wasm_arrays
 
