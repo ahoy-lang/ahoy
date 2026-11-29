@@ -371,11 +371,28 @@ func compileAndRun(t *testing.T, ahoyFile string, compilerPath string) (string, 
 	if strings.Contains(string(cFileContent), "raylib.h") {
 		compileArgs = append(compileArgs, "-I../repos/raylib/src", "-L../repos/raylib/src", "-lraylib", "-lGL", "-lm", "-lpthread", "-ldl", "-lrt", "-lX11")
 	} else {
-		compileArgs = append(compileArgs, "-lm")
+		// Spawned tasks use pthreads; the compiler's -r path always links
+		// them too. Without -lpthread the task runtime intermittently loses
+		// updates on glibc builds.
+		compileArgs = append(compileArgs, "-lm", "-lpthread")
+	}
+
+	// Spawned tasks need a compiler with thread-local storage: TCC has none
+	// and corrupts per-worker arenas, which made spawn timing tests flaky.
+	cc := testCCompiler()
+	if strings.Contains(string(cFileContent), "ahoy_task_submit") ||
+		strings.Contains(string(cFileContent), "pthread_create") {
+		if gccPath, err := exec.LookPath("gcc"); err == nil {
+			cc = gccPath
+			compileArgs = append([]string{"-O0",
+				"-Wno-parentheses-equality", "-Wno-unused-function",
+				"-Wno-unused-variable", "-Wno-incompatible-pointer-types-discards-qualifiers",
+				"-Wno-unused-but-set-variable"}, compileArgs...)
+		}
 	}
 
 	// Compile C code (cached across runs; see build_cache_test.go).
-	if _, err := compileCached(executable, cFiles, compileArgs); err != nil {
+	if _, err := compileCached(executable, cFiles, compileArgs, cc); err != nil {
 		return "", fmt.Errorf("C compilation failed: %v", err)
 	}
 

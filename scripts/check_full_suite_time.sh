@@ -17,22 +17,16 @@ log="${TMPDIR:-/tmp}/ahoy-full-suite-gate.log"
 
 cd "$test_dir" || { echo "FAIL cannot enter $test_dir"; exit 1; }
 
-ok=0
-elapsed=0
-# A few retries absorb the known intermittent Go_Spawn_Strings_Test flake.
-# The budget applies to a successful suite run, not to the retries.
-for attempt in 1 2 3 4; do
-  start=$(date +%s)
-  if go test -count=1 ./... >"$log" 2>&1; then
-    ok=1
-    elapsed=$(( $(date +%s) - start ))
-    break
-  fi
-  echo "full suite attempt $attempt failed (see $log)"
-done
+start=$(date +%s)
+if go test -count=1 ./... >"$log" 2>&1; then
+  ok=1
+else
+  ok=0
+fi
+elapsed=$(( $(date +%s) - start ))
 
 if [[ "$ok" -ne 1 ]]; then
-  echo "FAIL full suite did not pass in 4 attempts"
+  echo "FAIL full suite did not pass (see $log)"
   tail -40 "$log"
   exit 1
 fi

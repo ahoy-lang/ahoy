@@ -36,10 +36,9 @@ func testBuildCacheDir() (string, error) {
 	return dir, nil
 }
 
-func hashTestCompile(exePath string, cFiles []string, args []string) (string, error) {
+func hashTestCompile(exePath string, cFiles []string, args []string, cc string) (string, error) {
 	h := sha256.New()
 	// Compiler identity: an upgrade changes the binary even for the same C.
-	cc := testCCompiler()
 	if out, err := exec.Command(cc, "--version").Output(); err == nil {
 		_, _ = h.Write(out)
 	} else {
@@ -105,8 +104,7 @@ func testCCompiler() string {
 
 // compileCached compiles cFiles into exePath, reusing a previously cached
 // executable when the inputs are unchanged. Returns true when the cache hit.
-func compileCached(exePath string, cFiles []string, args []string) (bool, error) {
-	cc := testCCompiler()
+func compileCached(exePath string, cFiles []string, args []string, cc string) (bool, error) {
 	if os.Getenv("AHOY_TEST_NO_CACHE") != "" {
 		cmd := exec.Command(cc, args...)
 		out, err := cmd.CombinedOutput()
@@ -116,7 +114,7 @@ func compileCached(exePath string, cFiles []string, args []string) (bool, error)
 		return false, nil
 	}
 
-	key, err := hashTestCompile(exePath, cFiles, args)
+	key, err := hashTestCompile(exePath, cFiles, args, cc)
 	if err != nil {
 		return false, err
 	}

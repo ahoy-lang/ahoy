@@ -337,7 +337,9 @@ The full integration suite has a separate CI gate:
 # PASS full suite 47s (budget 120s)
 ```
 
-It times `go test -count=1 ./...` in `ahoy/test`, retries the known flaky
-`Go_Spawn_Strings_Test` case, and fails when a successful run exceeds the
-budget. Override with `AHOY_FULL_SUITE_BUDGET_SECONDS` or skip with
+It times `go test -count=1 ./...` in `ahoy/test` and fails if the suite fails
+or exceeds the budget. The old `Go_Spawn_Strings_Test` flake came from the test
+harness compiling spawned programs with TCC (no TLS) while the compiler uses
+gcc; the harness now matches the compiler, so no retries are needed.
+Override with `AHOY_FULL_SUITE_BUDGET_SECONDS` or skip with
 `AHOY_SKIP_FULL_SUITE_GATE=1`.
