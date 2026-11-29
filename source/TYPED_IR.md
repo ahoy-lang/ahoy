@@ -325,6 +325,15 @@ mode and with TCC.
 The legacy generator remains available for the complete language while this
 backend grows feature by feature.
 
+## Incremental lowering measurement
+
+The per-source function-body cache is exercised by unit tests, but a one-file
+edit of the 28-file editor measured **514.6 ms cold vs 523.0 ms edited**
+codegen: whole-program pre-scans (aliases, structs, contracts, globals) still
+dominate and are not cached, so the body cache alone gives no editor-level win.
+The measurable incremental gains are the per-function C emission cache and the
+object-file cache.
+
 ## Performance gates
 
 `go test ./source -run TestEditorCodegenBudget` enforces typed (600 ms) and
