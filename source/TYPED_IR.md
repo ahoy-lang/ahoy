@@ -327,12 +327,21 @@ backend grows feature by feature.
 
 ## Incremental lowering measurement
 
-The per-source function-body cache is exercised by unit tests, but a one-file
-edit of the 28-file editor measured **514.6 ms cold vs 523.0 ms edited**
-codegen: whole-program pre-scans (aliases, structs, contracts, globals) still
-dominate and are not cached, so the body cache alone gives no editor-level win.
-The measurable incremental gains are the per-function C emission cache and the
-object-file cache.
+The per-source function-body cache is exercised by unit tests and a one-file
+editor edit reuses **1678 of 2008** function bodies. Measured codegen with the
+cache enabled vs disabled:
+
+```text
+enabled:  553.6 ms cold, 533.0 ms one-file edit
+disabled: 545.3 ms cold, 536.3 ms one-file edit
+```
+
+So the cache avoids most body lowering but nets only a few milliseconds:
+whole-program pre-scans cost about 23 ms, and gob/IO for the cache offsets the
+saving. Caching pre-scan state would not recover the remaining ~470 ms — the
+dominant cost is elsewhere — so the body cache is kept for correctness and
+unit-level reuse, not as an editor-level speedup. The measurable incremental
+gains remain the per-function C emission cache and the object-file cache.
 
 ## Performance gates
 
