@@ -58,6 +58,41 @@ func TestTypedIRSeaBackendRuns(t *testing.T) {
 	}
 }
 
+// TestTypedIRReleaseDefineLowering covers the RELEASE-only `pool.stop()` path
+// that previously made `-typed-ir -release` fail on the Bell editor.
+func TestTypedIRReleaseDefineLowering(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "release_mode.ahoy")
+	if err := os.WriteFile(source, []byte(`program release_mode
+
+@ main || do
+    when RELEASE then
+        p: pool = jobs(2)
+        p.stop()
+        print("release stopped")
+    $
+    else
+        print("debug")
+    $
+$
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := filepath.Abs(testCompilerPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(compiler, "-f", source, "-typed-ir", "-release", "-r", "-quiet")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("-typed-ir -release failed: %v\n%s", err, out)
+	}
+	if got := programOutput(string(out)); got != "release stopped\n" {
+		t.Fatalf("release output = %q", got)
+	}
+}
+
 func TestTypedIRLLVMBackendRejectsSea(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "llvm_sea.ahoy")

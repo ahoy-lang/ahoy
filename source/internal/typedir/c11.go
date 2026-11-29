@@ -317,6 +317,7 @@ func EmitC11(program *Program) (string, error) {
 	if analysis.needJobs {
 		g.line("(void)ahoy_jobs_new; (void)ahoy_jobs_submit; (void)ahoy_jobs_wait;")
 		g.line("(void)ahoy_jobs_result; (void)ahoy_jobs_done; (void)ahoy_jobs_drain;")
+		g.line("(void)ahoy_jobs_stop;")
 	}
 	if len(spawnCalls) > 0 {
 		g.line("(void)ahoy_tasks_report;")
@@ -955,6 +956,19 @@ func (g *c11Gen) emitJobRuntime() {
 	g.indent--
 	g.line("}")
 	g.line("return count;")
+	g.indent--
+	g.line("}")
+	// `pool.stop()` is idempotent. The typed job pool runs submissions
+	// synchronously, so stopping only has to release jobs that were left on
+	// the completed list; there are no worker threads to join.
+	g.line("void ahoy_jobs_stop(struct AhoyPool* pool) {")
+	g.indent++
+	g.line("if (!pool) return;")
+	g.line("while (pool->completed) {")
+	g.indent++
+	g.line("struct AhoyJob* j = pool->completed; pool->completed = j->next_completed; free(j);")
+	g.indent--
+	g.line("}")
 	g.indent--
 	g.line("}")
 	g.line("")

@@ -2649,6 +2649,7 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 			"drain":  {"ahoy_jobs_drain", TypeInt},
 			"count":  {"ahoy_jobs_count", TypeInt},
 			"cancel": {"ahoy_jobs_cancel", TypeVoid},
+			"stop":   {"ahoy_jobs_stop", TypeVoid},
 			"submit": {"ahoy_jobs_submit", CStructType("job", "struct AhoyJob*")},
 		}
 		if mapped, ok := external[node.Value]; ok {
