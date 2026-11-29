@@ -642,8 +642,10 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		if err != nil {
 			return 0, &Error{Pos: e.Position, Msg: err.Error()}
 		}
+		// Start empty and push each element; passing the element count here
+		// would pre-fill len and place the values after the logical end.
 		g.op(0x41)
-		g.i32(int32(len(e.Args)))
+		g.i32(0)
 		g.callOp(newOp)
 		idx := g.tempLocal()
 		g.localSet(idx)
@@ -1018,6 +1020,59 @@ func (g *wasmGen) stmts(list []Stmt) error {
 					return err
 				}
 			}
+			g.op(0x0b)
+		case StmtForIn:
+			if !s.Expr.Type.IsArray() {
+				return g.unsupported(s.Position, "iteration over "+string(s.Expr.Type))
+			}
+			lenOp, err := g.arrayOp(s.Expr.Type, "len")
+			if err != nil {
+				return err
+			}
+			getOp, err := g.arrayOp(s.Expr.Type, "get")
+			if err != nil {
+				return err
+			}
+			base := g.tempLocal()
+			idx := g.tempLocal()
+			item := g.tempLocal()
+			length := g.tempLocal()
+			if _, err := g.expr(s.Expr); err != nil {
+				return err
+			}
+			g.localSet(base)
+			g.localGet(base)
+			g.callOp(lenOp)
+			g.localSet(length)
+			g.op(0x41)
+			g.i32(0)
+			g.localSet(idx)
+			g.op(0x02, 0x40)
+			g.op(0x03, 0x40)
+			g.localGet(idx)
+			g.localGet(length)
+			g.op(0x48)
+			g.op(0x45)
+			g.op(0x0d)
+			g.u32(1)
+			g.localGet(base)
+			g.localGet(idx)
+			g.callOp(getOp)
+			g.localSet(item)
+			g.pushBindings()
+			g.bindings[len(g.bindings)-1][s.Name] = item
+			if err := g.stmts(s.Body); err != nil {
+				return err
+			}
+			g.popBindings()
+			g.localGet(idx)
+			g.op(0x41)
+			g.i32(1)
+			g.op(0x6a)
+			g.localSet(idx)
+			g.op(0x0c)
+			g.u32(0)
+			g.op(0x0b)
 			g.op(0x0b)
 		case StmtWhile:
 			g.op(0x02, 0x40) // block: break target

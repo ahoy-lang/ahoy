@@ -92,6 +92,55 @@ $
 	}
 }
 
+func TestWASMBackendFloatArrays(t *testing.T) {
+	src := `program wasm_floats
+
+@ main || do
+    xs: array[float] = [1.5, 2.5]
+    print(xs)
+    xs[0] = 3.5
+    print(xs[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	// The host runner logs each print call on its own line; the values and
+	// order are what matter for this backend subset test.
+	if err != nil || got != "[\n1.5\n, \n2.5\n]\n\n3.5\n" {
+		t.Fatalf("WASM float array = %q (%v)", got, err)
+	}
+}
+
+func TestWASMBackendForIn(t *testing.T) {
+	src := `program wasm_forin
+@ main || do
+ xs: array[int] = [1, 2, 3]
+ loop x in xs do print(x) $
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	if err != nil || got != "1\n2\n3\n" {
+		t.Fatalf("WASM for-in = %q (%v)", got, err)
+	}
+}
+
 func TestWASMBackendBoundsCrash(t *testing.T) {
 	src := `program wasm_oob
 @ main || do
