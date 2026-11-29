@@ -20,14 +20,16 @@ func EmitLLVMIR(program *Program) (string, error) {
 		return "", err
 	}
 	g := &llvmGen{
-		formats:    map[string]string{},
-		program:    program,
-		strings:    map[string]string{},
-		funcNames:  map[string]string{},
-		funcResult: map[string]Type{},
-		funcParams: map[string][]Type{},
-		tupleTypes: map[Type]string{},
-		vars:       []map[string]llvmVar{{}},
+		formats:     map[string]string{},
+		program:     program,
+		strings:     map[string]string{},
+		funcNames:   map[string]string{},
+		funcResult:  map[string]Type{},
+		funcParams:  map[string][]Type{},
+		tupleTypes:  map[Type]string{},
+		arrayTypes:  map[Type]string{},
+		structTypes: map[string]string{},
+		vars:        []map[string]llvmVar{{}},
 	}
 	for _, fn := range program.Functions {
 		if fn.Result.IsTuple() {
@@ -46,11 +48,16 @@ func EmitLLVMIR(program *Program) (string, error) {
 			g.funcParams[fn.Name] = append(g.funcParams[fn.Name], param.Type)
 		}
 	}
+	analysis := analyzeProgram(program)
+	g.registerArrayTypes(analysis.arrays)
+	g.registerStructs(program)
 	g.collect()
 	g.header()
+	g.emitStructTypes(program)
 	if err := g.declarations(); err != nil {
 		return "", err
 	}
+	g.emitArrayRuntime(analysis.arrays)
 	for _, fn := range program.Functions {
 		if fn.External {
 			continue
@@ -98,6 +105,8 @@ type llvmGen struct {
 	funcResult    map[string]Type
 	funcParams    map[string][]Type
 	tupleTypes    map[Type]string
+	arrayTypes    map[Type]string
+	structTypes   map[string]string
 	sret          string
 	sretType      Type
 	deferStmt     *Stmt
@@ -176,6 +185,9 @@ func (g *llvmGen) collect() {
 			if _, ok := g.strings[e.Value]; !ok {
 				g.strings[e.Value] = ""
 			}
+		}
+		if _, ok := g.formats["\n"]; !ok {
+			g.formats["\n"] = ""
 		}
 		if e.Kind == ExprCall && (e.Value == "print" || e.Value == "ahoy") && len(e.Args) > 0 {
 			parts := make([]string, 0, len(e.Args))
@@ -362,6 +374,12 @@ func llvmType(t Type) (string, error) {
 	case TypeString:
 		return "ptr", nil
 	default:
+		if t.IsArray() {
+			return "ptr", nil
+		}
+		if t.IsStruct() {
+			return "%" + structLLVMName(t.StructName()), nil
+		}
 		return "", fmt.Errorf("LLVM IR backend does not support type %s", t)
 	}
 }
@@ -610,11 +628,42 @@ func (g *llvmGen) stmt(s *Stmt) error {
 				return err
 			}
 			g.store(local, s.Type, value)
+		} else if s.Type.IsStruct() {
+			lt := llvmMustType(s.Type)
+			g.emit("store %s zeroinitializer, ptr %s, align 8", lt, local)
 		}
 		return nil
 	case StmtAssign:
-		if s.Member != "" || s.Index != nil || s.Lvalue {
-			return g.unsupported(s.Position, "member, index and lvalue assignments")
+		if s.Index != nil {
+			base, ok := g.lookup(s.Name)
+			if !ok {
+				return &Error{Pos: s.Position, Msg: fmt.Sprintf("LLVM backend: unknown array %q", s.Name)}
+			}
+			name := g.arrayTypes[base.typ]
+			if name == "" {
+				return g.unsupported(s.Position, "array element assignment")
+			}
+			arrayValue, err := g.expr(&Expr{Kind: ExprVar, Type: base.typ, Value: s.Name, Position: s.Position})
+			if err != nil {
+				return err
+			}
+			index, err := g.expr(s.Index)
+			if err != nil {
+				return err
+			}
+			value, err := g.expr(s.Expr)
+			if err != nil {
+				return err
+			}
+			lt, _ := llvmType(s.Expr.Type)
+			g.emit("call void @%s_set(ptr %s, i32 %s, %s %s)", name, arrayValue, index, lt, value)
+			return nil
+		}
+		if s.Member != "" {
+			return g.memberAssign(s)
+		}
+		if s.Lvalue {
+			return g.unsupported(s.Position, "lvalue assignments")
 		}
 		v, ok := g.lookup(s.Name)
 		if !ok {
@@ -995,6 +1044,57 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		return g.binary(e)
 	case ExprTernary:
 		return g.ternary(e)
+	case ExprObjectLit:
+		return g.objectLiteral(e)
+	case ExprMember:
+		return g.memberExpr(e)
+	case ExprArrayLit:
+		name := g.arrayTypes[e.Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "array type "+string(e.Type))
+		}
+		out := g.temp("arr")
+		// Start empty and push each element, matching the C11 backend's
+		// reference-array semantics.
+		g.emit("%s = call ptr @%s_new(i64 0)", out, name)
+		lt, _ := llvmType(e.Type.Element())
+		for _, arg := range e.Args {
+			value, err := g.expr(arg)
+			if err != nil {
+				return "", err
+			}
+			g.emit("call void @%s_push(ptr %s, %s %s)", name, out, lt, value)
+		}
+		return out, nil
+	case ExprIndex:
+		base, err := g.expr(e.Args[0])
+		if err != nil {
+			return "", err
+		}
+		index, err := g.expr(e.Args[1])
+		if err != nil {
+			return "", err
+		}
+		name := g.arrayTypes[e.Args[0].Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "array indexing on "+string(e.Args[0].Type))
+		}
+		lt, _ := llvmType(e.Type)
+		out := g.temp("elem")
+		g.emit("%s = call %s @%s_get(ptr %s, i32 %s)", out, lt, name, base, index)
+		return out, nil
+	case ExprLen:
+		base, err := g.expr(e.Args[0])
+		if err != nil {
+			return "", err
+		}
+		name := g.arrayTypes[e.Args[0].Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "array length")
+		}
+		out := g.temp("len")
+		g.emit("%s = call i32 @%s_len(ptr %s)", out, name, base)
+		return out, nil
 	case ExprCall:
 		return g.call(e)
 	default:
@@ -1268,13 +1368,32 @@ func (g *llvmGen) ternary(e *Expr) (string, error) {
 }
 
 func (g *llvmGen) call(e *Expr) (string, error) {
+	if e.Value == "push" && len(e.Args) == 2 && e.Args[0].Type.IsArray() {
+		name := g.arrayTypes[e.Args[0].Type]
+		if name == "" {
+			return "", g.unsupported(e.Position, "array push")
+		}
+		base, err := g.expr(e.Args[0])
+		if err != nil {
+			return "", err
+		}
+		value, err := g.expr(e.Args[1])
+		if err != nil {
+			return "", err
+		}
+		lt, _ := llvmType(e.Args[1].Type)
+		g.emit("call void @%s_push(ptr %s, %s %s)", name, base, lt, value)
+		return "", nil
+	}
 	if e.Value == "print" || e.Value == "ahoy" {
 		if len(e.Args) == 0 {
 			return "", nil
 		}
 		parts := make([]string, 0, len(e.Args))
 		for _, arg := range e.Args {
-			parts = append(parts, printfSpec(arg.Type))
+			if !arg.Type.IsArray() {
+				parts = append(parts, printfSpec(arg.Type))
+			}
 		}
 		text := strings.Join(parts, " ") + "\n"
 		formatName := g.formats[text]
@@ -1283,6 +1402,15 @@ func (g *llvmGen) call(e *Expr) (string, error) {
 		}
 		values := make([]string, 0, len(e.Args))
 		for _, arg := range e.Args {
+			if arg.Type.IsArray() {
+				name := g.arrayTypes[arg.Type]
+				value, err := g.expr(arg)
+				if err != nil {
+					return "", err
+				}
+				g.emit("call void @%s_print(ptr %s)", name, value)
+				continue
+			}
 			value, err := g.expr(arg)
 			if err != nil {
 				return "", err
@@ -1310,7 +1438,9 @@ func (g *llvmGen) call(e *Expr) (string, error) {
 			}
 			values = append(values, lt+" "+value)
 		}
-		g.emit("call i32 (ptr, ...) @printf(ptr @%s, %s)", formatName, strings.Join(values, ", "))
+		if len(values) > 0 {
+			g.emit("call i32 (ptr, ...) @printf(ptr @%s, %s)", formatName, strings.Join(values, ", "))
+		}
 		return "", nil
 	}
 	name, ok := g.funcNames[e.Value]

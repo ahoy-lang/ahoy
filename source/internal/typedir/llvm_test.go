@@ -139,14 +139,94 @@ $
 	}
 }
 
+// TestLLVMBackendArrays checks array literal, indexing, length, push and
+// printing against the C11 backend's observable output.
+func TestLLVMBackendArrays(t *testing.T) {
+	src := `program llvm_arrays
+
+@ main || do
+    xs: array[int] = [1, 2, 3]
+    print(xs)
+    print(xs.length())
+    xs[0] = 9
+    v: int = xs[0]
+    print(v)
+    xs.push(4)
+    print(xs.length())
+    print(xs)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil {
+		t.Fatalf("LLVM program failed: %v (%q)", err, got)
+	}
+	if got != want {
+		t.Fatalf("LLVM output %q, C11 output %q", got, want)
+	}
+}
+
+func TestLLVMBackendStructs(t *testing.T) {
+	src := `program llvm_structs
+
+struct P:
+    x: int
+    y: string
+$
+
+@ main || do
+    p: P = P{x: 3, y: "ok"}
+    print(p.x)
+    print(p.y)
+    p.x = 9
+    v: int = p.x
+    print(v)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil {
+		t.Fatalf("LLVM program failed: %v (%q)", err, got)
+	}
+	if got != want {
+		t.Fatalf("LLVM output %q, C11 output %q", got, want)
+	}
+}
+
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
 func TestLLVMBackendRejectsUnsupportedIR(t *testing.T) {
 	src := `program llvm_unsupported
 
 @ main || do
-    xs: array[int] = [1, 2, 3]
-    print(xs.length())
+    d: dict[string, int] = {"a": 1}
+    print(d["a"])
 $
 `
 	program, err := lowerForTest(t, src)
@@ -155,7 +235,7 @@ $
 	}
 	Optimize(program)
 	if _, err := EmitLLVMIR(program); err == nil {
-		t.Fatal("expected an explicit LLVM backend error for arrays")
+		t.Fatal("expected an explicit LLVM backend error for dicts")
 	} else if !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("unexpected error: %v", err)
 	}
