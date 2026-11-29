@@ -221,6 +221,32 @@ $
 
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
+func TestLLVMBackendDebugMetadata(t *testing.T) {
+	src := `program llvm_dbg
+
+@ main || do
+    print(7)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"!llvm.dbg.cu", "!DISubprogram", "!DILocation", ", !dbg !"} {
+		if !strings.Contains(ir, needle) {
+			t.Fatalf("LLVM IR is missing %s", needle)
+		}
+	}
+	if _, err := compileAndRunLLVM(t, ir); err != nil {
+		t.Fatalf("IR with debug metadata failed to compile: %v", err)
+	}
+}
+
 func TestLLVMBackendRejectsUnsupportedIR(t *testing.T) {
 	src := `program llvm_unsupported
 

@@ -54,6 +54,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 	g.collect()
 	g.header()
 	g.emitStructTypes(program)
+	g.emitDebugPrologue(program)
 	if err := g.declarations(); err != nil {
 		return "", err
 	}
@@ -79,6 +80,7 @@ func EmitLLVMIR(program *Program) (string, error) {
 	}
 	g.emit("ret i32 0")
 	g.emit("}")
+	g.emitDebugEpilogue()
 	return g.out.String(), nil
 }
 
@@ -117,10 +119,22 @@ type llvmGen struct {
 	defers        []Stmt
 	inDefers      bool
 	term          bool // current block already has a terminator
+	nextMeta      int
+	dbgScope      int
+	dbgLoc        int
+	dbgLocations  map[Position]int
+	debugMeta     []string
 }
 
 func (g *llvmGen) emit(format string, args ...any) {
-	fmt.Fprintf(&g.out, format+"\n", args...)
+	line := fmt.Sprintf(format, args...)
+	if g.dbgLoc > 0 && !strings.HasSuffix(line, ":") && line != "}" &&
+		!strings.HasPrefix(line, "define ") && !strings.HasPrefix(line, "declare ") &&
+		!strings.HasPrefix(line, "!") {
+		line += fmt.Sprintf(", !dbg !%d", g.dbgLoc)
+	}
+	g.out.WriteString(line)
+	g.out.WriteByte('\n')
 }
 
 func (g *llvmGen) unsupported(pos Position, what string) error {
@@ -507,6 +521,8 @@ func (g *llvmGen) function(fn *Function) error {
 	}
 	g.currentResult = fn.Result
 	g.defers = fn.Defers
+	g.dbgLoc = 0
+	g.newDebugScope(fn)
 	g.deferStmt = firstReturnStmt(fn.Body)
 	g.deferEmitted = false
 	g.pushScope()
@@ -577,6 +593,7 @@ func (g *llvmGen) emitDefers() error {
 
 func (g *llvmGen) stmts(list []Stmt) error {
 	for i := range list {
+		g.setDebug(list[i].Position)
 		if err := g.stmt(&list[i]); err != nil {
 			return err
 		}

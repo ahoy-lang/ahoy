@@ -90,6 +90,7 @@ func (g *llvmGen) emitArraySupport(arr Type) {
 
 	g.emit("define void @%s_push(ptr %%a, %s %%v) {", name, lt)
 	g.emit("entry:")
+	g.emit("%%datap = getelementptr %%%s, ptr %%a, i32 0, i32 0", name)
 	g.emit("%%lenp = getelementptr %%%s, ptr %%a, i32 0, i32 1", name)
 	g.emit("%%capp = getelementptr %%%s, ptr %%a, i32 0, i32 2", name)
 	g.emit("%%len = load i64, ptr %%lenp, align 8")
@@ -98,7 +99,6 @@ func (g *llvmGen) emitArraySupport(arr Type) {
 	g.emit("br i1 %%full, label %%grow, label %%store")
 	g.emit("grow:")
 	g.emit("%%newcap = mul i64 %%cap, 2")
-	g.emit("%%datap = getelementptr %%%s, ptr %%a, i32 0, i32 0", name)
 	g.emit("%%old = load ptr, ptr %%datap, align 8")
 	g.emit("%%bytes = mul i64 %%newcap, %d", size)
 	g.emit("%%newdata = call ptr @realloc(ptr %%old, i64 %%bytes)")
