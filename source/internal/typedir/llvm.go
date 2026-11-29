@@ -852,6 +852,8 @@ func (g *llvmGen) stmt(s *Stmt) error {
 		return nil
 	case StmtForRange:
 		return g.forRange(s)
+	case StmtForIn:
+		return g.forIn(s)
 	case StmtBreak, StmtContinue:
 		if len(g.loops) == 0 {
 			return g.unsupported(s.Position, "loop control outside a loop")
@@ -911,11 +913,63 @@ func (g *llvmGen) stmt(s *Stmt) error {
 			g.store(v.name, v.typ, value)
 		}
 		return nil
-	case StmtJoin, StmtForIn, StmtForInDict:
+	case StmtJoin, StmtForInDict:
 		return g.unsupported(s.Position, fmt.Sprintf("statement kind %d", s.Kind))
 	default:
 		return g.unsupported(s.Position, fmt.Sprintf("statement kind %d", s.Kind))
 	}
+}
+
+func (g *llvmGen) forIn(s *Stmt) error {
+	if !s.Expr.Type.IsArray() {
+		return g.unsupported(s.Position, "iteration over "+string(s.Expr.Type))
+	}
+	name := g.arrayTypes[s.Expr.Type]
+	if name == "" {
+		return g.unsupported(s.Position, "array iteration")
+	}
+	array, err := g.expr(s.Expr)
+	if err != nil {
+		return err
+	}
+	lenVal := g.temp("len")
+	g.emit("%s = call i32 @%s_len(ptr %s)", lenVal, name, array)
+	index := g.temp("idx")
+	g.emit("%s = alloca i32, align 4", index)
+	g.emit("store i32 0, ptr %s, align 4", index)
+	elemType, _ := llvmType(s.Type)
+	item := g.temp("item")
+	g.emit("%s = alloca %s, align 8", item, elemType)
+	g.bind(s.Name, llvmVar{name: strings.TrimPrefix(item, "%"), typ: s.Type})
+
+	g.emit("br label %%loopcond")
+	g.markLabel("loopcond")
+	cur := g.temp("cur")
+	g.emit("%s = load i32, ptr %s, align 4", cur, index)
+	cmp := g.temp("cmp")
+	g.emit("%s = icmp slt i32 %s, %s", cmp, cur, lenVal)
+	g.brCond(cmp, "loopbody", "loopend")
+	g.markLabel("loopbody")
+	g.loops = append(g.loops, llvmLoop{breakLabel: "loopend", continueLabel: "loopinc"})
+	g.pushScope()
+	value := g.temp("value")
+	g.emit("%s = call %s @%s_get(ptr %s, i32 %s)", value, elemType, name, array, cur)
+	g.emit("store %s %s, ptr %s, align 8", elemType, value, item)
+	if err := g.stmts(s.Body); err != nil {
+		return err
+	}
+	g.popScope()
+	g.loops = g.loops[:len(g.loops)-1]
+	if !g.term {
+		g.br("loopinc")
+	}
+	g.markLabel("loopinc")
+	next := g.temp("next")
+	g.emit("%s = add i32 %s, 1", next, cur)
+	g.emit("store i32 %s, ptr %s, align 4", next, index)
+	g.br("loopcond")
+	g.markLabel("loopend")
+	return nil
 }
 
 func (g *llvmGen) forRange(s *Stmt) error {
