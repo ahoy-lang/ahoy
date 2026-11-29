@@ -68,7 +68,7 @@ func (g *wasmGen) emitArrayHelpers() error {
 		emit([]byte{0x00}, func() { g.emitArrayGet(arr) })
 		emit([]byte{0x00}, func() { g.emitArraySet(arr) })
 		emit([]byte{0x00}, func() { g.emitArrayPush(arr) })
-		emit([]byte{0x01, 0x02, 0x7f}, func() { g.emitArrayPrint(arr) })
+		emit([]byte{0x01, 0x03, 0x7f}, func() { g.emitArrayPrint(arr) })
 		g.code = saved
 	}
 	return nil
@@ -202,12 +202,15 @@ func (g *wasmGen) printElem(t Type) {
 	case wasmElemValType(t) == wasmF64:
 		g.callOp(1) // print_f64
 	case t == TypeString:
-		tmp := g.tempLocal()
 		g.op(0x22)
-		g.u32(tmp)
-		g.localGet(tmp)
-		g.i32Load(0)
-		g.callOp(3) // print_str(ptr, len)
+		g.u32(3) // scratch local declared by the print helper
+		g.localGet(3)
+		g.op(0x41)
+		g.i32(4)
+		g.op(0x6a) // pointer to bytes (after length prefix)
+		g.localGet(3)
+		g.i32Load(0) // length
+		g.callOp(3)  // print_str(ptr, len)
 	default:
 		g.callOp(0) // print_i32
 	}

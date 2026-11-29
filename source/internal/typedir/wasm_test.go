@@ -92,6 +92,35 @@ $
 	}
 }
 
+func TestWASMBackendStringArrays(t *testing.T) {
+	src := `program wasm_strarr
+
+@ main || do
+    xs: array[string] = ["a", "b"]
+    print(xs)
+    print(xs[0])
+    xs[0] = "z"
+    print(xs[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	if err != nil {
+		t.Fatalf("node: %v (%q)", err, got)
+	}
+	if !strings.Contains(got, "a") || !strings.Contains(got, "b") || !strings.Contains(got, "z") {
+		t.Fatalf("WASM string array = %q", got)
+	}
+}
+
 func TestWASMBackendFloatArrays(t *testing.T) {
 	src := `program wasm_floats
 

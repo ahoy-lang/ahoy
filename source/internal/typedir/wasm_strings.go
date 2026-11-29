@@ -42,8 +42,13 @@ func (g *wasmGen) printString() {
 	g.op(0x22) // local.tee: keep ptr on stack and remember it
 	g.u32(tmp)
 	g.localGet(tmp)
+	g.op(0x41)
+	g.i32(4)
+	g.op(0x6a) // pointer to bytes
+	g.localGet(tmp)
 	g.i32Load(0) // length prefix
 	g.callOp(3)  // print_str(ptr, len)
+	g.op(0x1a)   // drop the original pointer left by local.tee
 }
 
 func (g *wasmGen) stringConcat(left, right *Expr) (wasmValType, error) {

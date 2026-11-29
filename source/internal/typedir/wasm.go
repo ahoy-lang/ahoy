@@ -91,6 +91,8 @@ func wasmType(t Type) (wasmValType, error) {
 		return wasmF64, nil
 	case TypeF32:
 		return wasmF32, nil
+	case TypeString:
+		return wasmI32, nil // pointer to a length-prefixed string block
 	default:
 		if t.IsArray() || t.IsStruct() || t.IsDict() {
 			return wasmI32, nil
