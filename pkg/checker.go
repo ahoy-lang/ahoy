@@ -3833,47 +3833,20 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 	if c.p.soaStructs[typeName] {
 		return
 	}
-	// Struct update: `V{..base, x: 1}` expands the base's fields that are
-	// not explicitly overridden into member reads on base.
-	var spread *ASTNode
-	kept := node.Children[:0]
+	// Struct update: `V{..base, x: 1}` copies fields from base. Codegen
+	// expands it; here we only validate that the spread has a compatible
+	// type so a wrong struct is reported at the literal.
 	for _, prop := range node.Children {
 		if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == "__spread" {
-			spread = prop
-			continue
-		}
-		kept = append(kept, prop)
-	}
-	if spread != nil {
-		node.Children = kept
-		if len(spread.Children) == 0 {
-			c.errorAt(node, "struct update spread needs a value: write `V{..base}`")
-		} else {
-			base := spread.Children[0]
-			c.checkExpr(base)
-			if baseType := c.inferType(base); baseType != "" && NormalizeReceiverType(baseType) != typeName {
-				c.errorAt(base, "struct update spread has type '%s', expected '%s'", baseType, structDef.Name)
-			}
-			for _, field := range structDef.Fields {
-				if field.IsStatic || field.IsConst {
-					continue
-				}
-				overridden := false
-				for _, prop := range node.Children {
-					if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == field.Name {
-						overridden = true
-						break
+			if len(prop.Children) == 0 {
+				c.errorAt(node, "struct update spread needs a value: write `V{..base}`")
+			} else {
+				base := prop.Children[0]
+				c.checkExpr(base)
+				if base.Type == NODE_IDENTIFIER {
+					if bt := c.lookupType(base.Value); bt != "" && NormalizeReceiverType(bt) != typeName {
+						c.errorAt(base, "struct update spread has type '%s', expected '%s'", bt, structDef.Name)
 					}
-				}
-				if !overridden {
-					node.Children = append(node.Children, &ASTNode{
-						Type: NODE_OBJECT_PROPERTY, Value: field.Name,
-						Children: []*ASTNode{{
-							Type: NODE_MEMBER_ACCESS, Value: field.Name,
-							Children: []*ASTNode{base}, Line: base.Line,
-						}},
-						Line: base.Line,
-					})
 				}
 			}
 		}
@@ -3884,12 +3857,33 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 		if prop == nil || prop.Type != NODE_OBJECT_PROPERTY {
 			continue
 		}
+		if prop.Value == "__spread" {
+			continue
+		}
 		if !c.p.structHasField(typeName, prop.Value) {
 			c.errorAt(prop, "Invalid property: '%s' does not exist in type '%s'", prop.Value, structDef.Name)
 			continue
 		}
 		if len(prop.Children) > 0 {
 			present[prop.Value] = prop.Children[0]
+		}
+	}
+
+	// A struct update spread supplies every field of its own type.
+	hasSpread := false
+	for _, prop := range node.Children {
+		if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == "__spread" {
+			hasSpread = true
+		}
+	}
+	if hasSpread {
+		for _, field := range structDef.Fields {
+			if field.IsStatic || field.IsConst {
+				continue
+			}
+			if _, ok := present[field.Name]; !ok {
+				present[field.Name] = nil
+			}
 		}
 	}
 
@@ -3909,7 +3903,7 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 			}
 			continue
 		}
-		if IsFunctionType(field.Type) {
+		if value != nil && IsFunctionType(field.Type) {
 			if refName, ok := fnRefName(value); ok {
 				c.checkFnRef(value, refName, field.Type, "field '"+field.Name+"'")
 			}

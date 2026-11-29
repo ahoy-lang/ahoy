@@ -553,6 +553,9 @@ func (p *Parser) peek(offset int) Token {
 // object literal body. Besides `name:` / `"name":`, an identifier followed by
 // a comma or `}` is the shorthand `Point{x, y}`.
 func (p *Parser) looksLikeObjectFields() bool {
+	if p.current().Type == TOKEN_DOT && p.peek(1).Type == TOKEN_DOT {
+		return true // struct update spread: V{..base}
+	}
 	if p.current().Type == TOKEN_STRING {
 		return p.peek(1).Type == TOKEN_ASSIGN
 	}

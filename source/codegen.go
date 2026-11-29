@@ -24926,10 +24926,18 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 
 	gen.output.WriteString("{")
 
-	// Collect explicitly set properties
+	// Collect explicitly set properties. A `..base` spread (struct update)
+	// supplies the values of every field that is not overridden.
 	explicitProps := make(map[string]bool)
+	var spreadBase *ahoy.ASTNode
 	for _, prop := range node.Children {
 		if prop.Type == ahoy.NODE_OBJECT_PROPERTY {
+			if prop.Value == "__spread" {
+				if len(prop.Children) > 0 {
+					spreadBase = prop.Children[0]
+				}
+				continue
+			}
 			explicitProps[prop.Value] = true
 		}
 	}
@@ -25013,6 +25021,12 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 					gen.output.WriteString("strdup(")
 					gen.output.WriteString(def)
 					gen.output.WriteString(")")
+				} else if spreadBase != nil {
+					// Struct update: copy this field from the spread value.
+					gen.output.WriteString("(")
+					gen.generateNodeInternal(spreadBase, false)
+					gen.output.WriteString(").")
+					gen.output.WriteString(field.Name)
 				} else if field.DefaultValue != "" {
 					gen.output.WriteString(field.DefaultValue)
 				} else {

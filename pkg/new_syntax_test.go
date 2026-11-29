@@ -72,6 +72,27 @@ $
 	}
 }
 
+func TestStructUpdateSpreadParses(t *testing.T) {
+	src := `program p
+struct P:
+  x: int
+  y: int
+$
+
+@ main || do
+  p: P = P{x: 1, y: 2}
+  q: P = P{..p, y: 9}
+  print(q.x, q.y)
+$
+`
+	_, errs := ParseLintWithPath(Tokenize(src), "test.ahoy")
+	for _, e := range errs {
+		if !e.IsWarning() {
+			t.Fatalf("unexpected diagnostic: %s", e.Message)
+		}
+	}
+}
+
 func TestFormatterShortensMatchingObjectFields(t *testing.T) {
 	in := "@ f || do\n  x: int = 1\n  y: int = 2\n  p: P = P{x: x, y: y}\n$\n"
 	got := FormatSource(in)
