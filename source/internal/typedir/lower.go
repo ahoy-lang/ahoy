@@ -254,7 +254,7 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			cacheKey = functionLowerKey(fn, file, declFingerprint)
 		}
 		if cacheKey != "" {
-			if cached, hit := cache.Lookup(cacheKey); hit {
+			if cached, hit := cache.Lookup(cacheKey); hit && !hasUnregisteredCall(cached.Body, b.funcs) {
 				fn.Body = cached.Body
 				b.program.Functions = append(b.program.Functions, fn)
 				continue
@@ -265,7 +265,7 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			return nil, err
 		}
 		fn.Body = body
-		if cacheKey != "" {
+		if cacheKey != "" && !hasUnregisteredCall(fn.Body, b.funcs) {
 			cache.Store(cacheKey, fn)
 		}
 		b.program.Functions = append(b.program.Functions, fn)
@@ -3708,4 +3708,57 @@ func (b *builder) lookup(name string) (Type, bool) {
 
 func numericLike(t Type) bool {
 	return t.IsNumeric() || t == TypeAny || (t.IsCStruct() && t.CStructName() == "opaque")
+}
+
+// hasUnregisteredCall reports whether a lowered body calls a function that is
+// not yet registered in funcs. Such bodies are not cached: builtins and C
+// imports are registered lazily by lowerCall, which cached bodies skip.
+func hasUnregisteredCall(body []Stmt, funcs map[string]*Function) bool {
+	var expr func(*Expr) bool
+	expr = func(e *Expr) bool {
+		if e == nil {
+			return false
+		}
+		// Calls to already registered Ahoy functions are safe; builtins and
+		// imported C functions are registered lazily by lowerCall and would be
+		// missing when a cached body is reused.
+		if e.Kind == ExprCall && funcs[e.Value] == nil {
+			return true
+		}
+		for _, arg := range e.Args {
+			if expr(arg) {
+				return true
+			}
+		}
+		return false
+	}
+	var stmts func([]Stmt) bool
+	stmts = func(list []Stmt) bool {
+		for i := range list {
+			s := &list[i]
+			if expr(s.Expr) || expr(s.Index) || expr(s.Base) || expr(s.End) {
+				return true
+			}
+			for _, r := range s.Results {
+				if expr(r) {
+					return true
+				}
+			}
+			for i := range s.Cases {
+				for _, v := range s.Cases[i].Values {
+					if expr(v) {
+						return true
+					}
+				}
+				if stmts(s.Cases[i].Body) {
+					return true
+				}
+			}
+			if stmts(s.Body) || stmts(s.Else) {
+				return true
+			}
+		}
+		return false
+	}
+	return stmts(body)
 }

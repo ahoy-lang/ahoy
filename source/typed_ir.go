@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -57,7 +58,15 @@ func typedIRFunctionCache(program, context string, enabled bool) typedir.Emitter
 	// Defines and imported header contents affect lowering even when the
 	// emitted preamble happens to stay identical; fold them into the cache
 	// identity so a -D change can never serve stale function bodies.
-	program = program + "-" + computeChecksum(context)
+	// Compiler identity guards against codegen/lowering changes that do not
+	// change any source content.
+	identity := ""
+	if exe, err := os.Executable(); err == nil {
+		if fi, err := os.Stat(exe); err == nil {
+			identity = fmt.Sprintf(":%d:%d", fi.Size(), fi.ModTime().Unix()/60)
+		}
+	}
+	program = program + "-" + computeChecksum(context+identity)
 	base, err := os.UserCacheDir()
 	if err != nil || base == "" {
 		base = os.TempDir()

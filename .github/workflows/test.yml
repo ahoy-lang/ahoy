@@ -46,6 +46,14 @@ jobs:
           cd test
           go test -v
 
+      - name: Editor codegen budget
+        run: |
+          cd source
+          go test -count=1 -run '^TestEditorCodegenBudget$' -v
+
+      - name: Full-suite timing gate
+        run: ./scripts/check_full_suite_time.sh
+
       - name: Memory ownership gate
         run: |
           sudo apt-get install -y valgrind

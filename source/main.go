@@ -2356,8 +2356,12 @@ func main() {
 				if cachedProgram, ok := loadTypedIRProgram(genProgram, irKey); ok {
 					program = cachedProgram
 				} else {
+					// Per-function keys already include each source file's
+					// content. The cache identity must therefore cover only
+					// inputs shared by every function (defines and compiler
+					// identity), not the whole-program fingerprint.
 					program, err = buildTypedIRProgramWithCache(ast, sourceFile,
-						typedIRLowerCache(genProgram, validationFingerprint(genPackages, buildDefines), true), packageASTs)
+						typedIRLowerCache(genProgram, strings.Join(buildDefines, ","), true), packageASTs)
 					if err == nil {
 						if saveErr := saveTypedIRProgram(genProgram, irKey, program); saveErr != nil {
 							fmt.Fprintf(os.Stderr, "warning: could not cache lowered typed IR: %v\n", saveErr)

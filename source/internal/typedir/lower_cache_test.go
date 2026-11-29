@@ -44,12 +44,14 @@ func TestLowerCachePerSourceReuse(t *testing.T) {
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.ahoy")
 	helperPath := filepath.Join(dir, "helper.ahoy")
+	extraPath := filepath.Join(dir, "extra.ahoy")
 	writeSources := func(helperBody string) {
 		if err := os.WriteFile(mainPath, []byte(`program p
 import "helper.ahoy"
 @ main || do
     v: int = helper()
-    print(v)
+    w: int = extra()
+    print(v, w)
 $
 `), 0o644); err != nil {
 			t.Fatal(err)
@@ -57,19 +59,23 @@ $
 		if err := os.WriteFile(helperPath, []byte("program p\n@ helper || int do\n    return "+helperBody+"\n$\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(extraPath, []byte("program p\n@ extra || int do\n    return 7\n$\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeSources("41")
-	mainAST := parseWithFile(t, "program p\nimport \"helper.ahoy\"\n@ main || do\n    v: int = helper()\n    print(v)\n$\n", mainPath)
+	mainSrc := "program p\nimport \"helper.ahoy\"\n@ main || do\n    v: int = helper()\n    w: int = extra()\n    print(v, w)\n$\n"
+	mainAST := parseWithFile(t, mainSrc, mainPath)
 	helperAST := parseWithFile(t, "program p\n@ helper || int do\n    return 41\n$\n", helperPath)
-	// Put both functions in one AST so the per-file keys come from child.File.
-	combined := &ahoy.ASTNode{Children: append(mainAST.Children, helperAST.Children[1:]...)}
+	extraAST := parseWithFile(t, "program p\n@ extra || int do\n    return 7\n$\n", extraPath)
+	// Call-free function bodies in separate files are cacheable; main calls
+	// other functions and is always re-lowered so external registration stays
+	// consistent.
+	combined := &ahoy.ASTNode{Children: append(append(mainAST.Children, helperAST.Children[1:]...), extraAST.Children[1:]...)}
 
 	cache := newCountingLowerCache()
 	if _, err := BuildWithCache(combined, mainPath, cache); err != nil {
 		t.Fatal(err)
-	}
-	for k := range cache.entries {
-		t.Logf("KEY %s", k)
 	}
 	if cache.stores != 2 || cache.hits != 0 {
 		t.Fatalf("cold lowering = %+v", cache)
@@ -86,7 +92,7 @@ $
 	// main's function body is reused.
 	writeSources("42")
 	helperAST = parseWithFile(t, "program p\n@ helper || int do\n    return 42\n$\n", helperPath)
-	combined = &ahoy.ASTNode{Children: append(mainAST.Children, helperAST.Children[1:]...)}
+	combined = &ahoy.ASTNode{Children: append(append(mainAST.Children, helperAST.Children[1:]...), extraAST.Children[1:]...)}
 	cache.stores, cache.hits = 0, 0
 	program, err := BuildWithCache(combined, mainPath, cache)
 	if err != nil {

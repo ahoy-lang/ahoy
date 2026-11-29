@@ -110,27 +110,57 @@ func (c *DiskLowerCache) Flush() {
 // body lowers: struct/enum/sum/contract definitions, globals, imports and all
 // function signatures. Ordinary body edits do not change it.
 func programDeclFingerprint(program *Program) string {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	_ = enc.Encode(program.Imports)
-	_ = enc.Encode(program.Structs)
-	_ = enc.Encode(program.Enums)
-	_ = enc.Encode(program.Sums)
-	_ = enc.Encode(program.Contracts)
-	_ = enc.Encode(program.CStructs)
-	_ = enc.Encode(program.Globals)
-	_ = enc.Encode(program.Statics)
-	_ = enc.Encode(program.SwitchExprs)
-	sigs := make([]string, 0, len(program.Functions))
-	for _, fn := range program.Functions {
-		sigs = append(sigs, fmt.Sprintf("%s:%s", fn.Name, fn.Result))
-		for _, p := range fn.Params {
-			sigs = append(sigs, p.Name+":"+string(p.Type))
-		}
+	// Semantic declarations only: source positions and initializer expressions
+	// are deliberately excluded so a comment or line shift in one file does
+	// not invalidate every function body's cache entry.
+	var b strings.Builder
+	for _, name := range program.Imports {
+		b.WriteString("I:" + name + "\x00")
 	}
-	sort.Strings(sigs)
-	_ = enc.Encode(sigs)
-	sum := sha256.Sum256(buf.Bytes())
+	for _, def := range program.Structs {
+		fmt.Fprintf(&b, "S:%s{", def.Name)
+		for _, field := range def.Fields {
+			fmt.Fprintf(&b, "%s:%s;", field.Name, field.Type)
+		}
+		b.WriteString("}\x00")
+	}
+	for _, def := range program.Enums {
+		fmt.Fprintf(&b, "E:%s{", def.Name)
+		for _, member := range def.Members {
+			b.WriteString(member + ";")
+		}
+		b.WriteString("}\x00")
+	}
+	for _, def := range program.Sums {
+		fmt.Fprintf(&b, "U:%s{", def.Name)
+		for _, variant := range def.Variants {
+			b.WriteString(variant.Name + ";")
+		}
+		b.WriteString("}\x00")
+	}
+	for _, def := range program.Contracts {
+		b.WriteString("C:" + def.Name + "\x00")
+	}
+	for _, def := range program.CStructs {
+		fmt.Fprintf(&b, "T:%s:%s\x00", def.Name, def.CType)
+	}
+	for _, v := range program.Globals {
+		fmt.Fprintf(&b, "G:%s:%s:%t\x00", v.Name, v.Type, v.IsConst)
+	}
+	for _, v := range program.Statics {
+		fmt.Fprintf(&b, "L:%s.%s:%s\x00", v.Function, v.Name, v.Type)
+	}
+	for _, sw := range program.SwitchExprs {
+		fmt.Fprintf(&b, "W:%s:%s:%s\x00", sw.Name, sw.Result, sw.ParamType)
+	}
+	for _, fn := range program.Functions {
+		fmt.Fprintf(&b, "F:%s:%s(", fn.Name, fn.Result)
+		for _, param := range fn.Params {
+			fmt.Fprintf(&b, "%s:%s;", param.Name, param.Type)
+		}
+		b.WriteString(")\x00")
+	}
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 
