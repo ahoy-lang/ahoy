@@ -22,6 +22,7 @@ func EmitWASM(program *Program) ([]byte, error) {
 	if err := program.Verify(); err != nil {
 		return nil, err
 	}
+	LowerPhis(program) // WASM uses locals, not phi nodes.
 	g := &wasmGen{
 		program:    program,
 		funcIndex:  map[string]uint32{},

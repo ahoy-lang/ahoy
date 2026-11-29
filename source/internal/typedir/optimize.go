@@ -324,7 +324,6 @@ func (o *optimizer) ssaPasses(fn *Function) {
 	}
 	rewrite(fn.Body, 0)
 	o.insertPhis(fn, info)
-	o.lowerPhis(fn, info)
 	o.crossBlockDeadStores(fn, info)
 }
 
@@ -393,6 +392,7 @@ func (o *optimizer) insertPhis(fn *Function, info *ssaInfo) {
 		copy(list, inserted)
 		*site.parent = append(*site.parent, inserted[len(inserted)-1])
 		site.phi = &(*site.parent)[idx+1]
+		o.stats.PhiNodes++
 	}
 }
 
@@ -412,6 +412,18 @@ func zeroExpr(t Type) *Expr {
 // lowerPhis rewrites phi nodes into a declaration at the merge point plus an
 // assignment on each incoming edge. This is shared by every backend: emitters
 // only see ordinary declarations and assignments.
+// LowerPhis rewrites phi nodes into edge assignments for backends that do not
+// have native phi instructions. LLVM IR keeps the phi nodes instead.
+func LowerPhis(program *Program) {
+	o := &optimizer{stats: &OptimizeStats{}}
+	for _, fn := range program.Functions {
+		if fn == nil || fn.External {
+			continue
+		}
+		o.lowerPhis(fn, analyzeSSA(fn))
+	}
+}
+
 func (o *optimizer) lowerPhis(fn *Function, info *ssaInfo) {
 	for _, site := range info.phiSites {
 		phi := site.phi

@@ -128,6 +128,7 @@ type llvmGen struct {
 	dbgLoc        int
 	dbgLocations  map[Position]int
 	debugMeta     []string
+	branchLabels  []struct{ then, otherwise string }
 }
 
 func (g *llvmGen) emit(format string, args ...any) {
@@ -529,6 +530,7 @@ func (g *llvmGen) function(fn *Function) error {
 	g.currentResult = fn.Result
 	g.defers = fn.Defers
 	g.dbgLoc = 0
+	g.branchLabels = nil
 	g.newDebugScope(fn)
 	g.deferStmt = firstReturnStmt(fn.Body)
 	g.deferEmitted = false
@@ -793,6 +795,7 @@ func (g *llvmGen) stmt(s *Stmt) error {
 		}
 		thenLabel, elseLabel, merge := g.label("then"), g.label("else"), g.label("ifend")
 		g.brCond(cond, thenLabel, elseLabel)
+		g.branchLabels = append(g.branchLabels, struct{ then, otherwise string }{thenLabel, elseLabel})
 		g.markLabel(thenLabel)
 		g.pushScope()
 		if err := g.stmts(s.Body); err != nil {
@@ -851,6 +854,24 @@ func (g *llvmGen) stmt(s *Stmt) error {
 		return nil
 	case StmtSwitch:
 		return g.switchStmt(s)
+	case StmtPhi:
+		if len(s.Incoming) != 2 || len(g.branchLabels) == 0 {
+			return g.unsupported(s.Position, "phi node without branch labels")
+		}
+		labels := g.branchLabels[len(g.branchLabels)-1]
+		first, err := g.expr(s.Incoming[0].Value)
+		if err != nil {
+			return err
+		}
+		second, err := g.expr(s.Incoming[1].Value)
+		if err != nil {
+			return err
+		}
+		lt, _ := llvmType(s.Type)
+		out := g.temp("phi")
+		g.emit("%s = phi %s [ %s, %%%s ], [ %s, %%%s ]", out, lt, first, labels.then, second, labels.otherwise)
+		g.bind(s.Name, llvmVar{name: strings.TrimPrefix(out, "%"), typ: s.Type, direct: true})
+		return nil
 	case StmtDefer:
 		// Defer registrations are stored in Function.Defers and emitted at
 		// each exit path by emitDefers.

@@ -26,6 +26,7 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 	if err := program.Verify(); err != nil {
 		return "", err
 	}
+	LowerPhis(program) // C11 has no phi instruction; use edge assignments.
 	analysis := analyzeProgram(program)
 	g := &c11Gen{
 		program:      program,

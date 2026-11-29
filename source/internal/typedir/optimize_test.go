@@ -230,6 +230,18 @@ $
 	if stats.PhiNodes == 0 {
 		t.Fatalf("no phi node was inserted/lowered: %+v", stats)
 	}
+	// LLVM consumes the phi node natively, so run it before the structured
+	// backends lower phis into edge assignments.
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ir, "phi i32") {
+		t.Fatal("LLVM IR did not emit a native phi instruction")
+	}
+	if got, err := compileAndRunLLVM(t, ir); err != nil || got != "pos\n10\nneg\n20\n" {
+		t.Fatalf("LLVM phi output = %q (%v)", got, err)
+	}
 	c, err := EmitC11(program)
 	if err != nil {
 		t.Fatal(err)
@@ -239,13 +251,6 @@ $
 	}
 	if got := compileAndRun(t, c); got != "pos\n10\nneg\n20\n" {
 		t.Fatalf("phi output = %q", got)
-	}
-	ir, err := EmitLLVMIR(program)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := compileAndRunLLVM(t, ir); err != nil || got != "pos\n10\nneg\n20\n" {
-		t.Fatalf("LLVM phi output = %q (%v)", got, err)
 	}
 	module, err := EmitWASM(program)
 	if err != nil {
