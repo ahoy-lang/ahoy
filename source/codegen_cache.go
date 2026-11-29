@@ -29,7 +29,7 @@ const codegenCacheHeaderFile = "header.h"
 // file, define or flag changing (i.e. a codegen edit). The executable size is
 // also part of the key, but size alone is not a guarantee; this constant is
 // the safety net. Keep it in sync with codegen changes.
-const codegenCacheVersion = "3"
+const codegenCacheVersion = "4"
 
 // codegenCacheProgramName gives each program/source directory/target its own
 // directory, so two projects with the same `program` name cannot evict each

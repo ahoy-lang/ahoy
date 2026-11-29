@@ -1,0 +1,801 @@
+package typedir
+
+import (
+	"math"
+	"strconv"
+	"strings"
+)
+
+// This file implements the typed-IR optimization stage that runs after
+// lowering and before backend emission.
+//
+// The IR is structured, not SSA, so the pass builds an SSA-like view of the
+// subset of locals that are assigned exactly once at their declaration (the
+// single-assignment form). Those locals are immutable values: a reaching
+// definition is enough to propagate them without phi nodes. Everything else
+// is left alone. On top of that view the pass performs:
+//
+//   - constant folding of pure scalar expressions,
+//   - copy propagation of immutable scalar locals,
+//   - dead code elimination for pure expression statements and statically
+//     unreachable branches.
+//
+// The pass is deliberately conservative. It never changes evaluation order,
+// never folds a potentially trapping operation (division by zero, invalid
+// shifts), and never removes an expression that can call, allocate, index a
+// container, or otherwise have an observable effect. Output is deterministic
+// because the pass only rewrites IR nodes in source order.
+
+// OptimizeStats reports what the optimization stage changed. It is used by
+// tests and diagnostics; generated C never depends on the counters.
+type OptimizeStats struct {
+	FoldedExprs    int
+	PropagatedVars int
+	RemovedStmts   int
+	FoldedBranches int
+}
+
+// Optimize applies the typed-IR optimization stage in place. An optimizer run
+// is safe to repeat: a second run normally finds nothing left to fold.
+func Optimize(program *Program) OptimizeStats {
+	var stats OptimizeStats
+	if program == nil {
+		return stats
+	}
+	o := &optimizer{stats: &stats}
+	for _, fn := range program.Functions {
+		if fn == nil || fn.External {
+			continue
+		}
+		o.function(fn)
+	}
+	for _, lambda := range program.Lambdas {
+		if lambda == nil || lambda.Body == nil {
+			continue
+		}
+		lambda.Body = o.expr(lambda.Body, nil)
+	}
+	for _, sw := range program.SwitchExprs {
+		if sw == nil {
+			continue
+		}
+		for i, captured := range sw.Captured {
+			sw.Captured[i].Default = o.expr(captured.Default, nil)
+		}
+		for i := range sw.Cases {
+			for j, value := range sw.Cases[i].Values {
+				sw.Cases[i].Values[j] = o.expr(value, nil)
+			}
+			sw.Cases[i].Body = o.expr(sw.Cases[i].Body, nil)
+		}
+	}
+	for _, global := range program.Globals {
+		if global != nil {
+			global.Init = o.expr(global.Init, nil)
+		}
+	}
+	for _, static := range program.Statics {
+		if static != nil {
+			static.Init = o.expr(static.Init, nil)
+		}
+	}
+	for _, def := range program.Structs {
+		if def == nil {
+			continue
+		}
+		for i := range def.Fields {
+			def.Fields[i].Default = o.expr(def.Fields[i].Default, nil)
+		}
+	}
+	for _, def := range program.CStructs {
+		if def == nil {
+			continue
+		}
+		for i := range def.Fields {
+			def.Fields[i].Default = o.expr(def.Fields[i].Default, nil)
+		}
+	}
+	for _, def := range program.Sums {
+		if def == nil {
+			continue
+		}
+		for i := range def.Variants {
+			for j := range def.Variants[i].Fields {
+				def.Variants[i].Fields[j].Default = o.expr(def.Variants[i].Fields[j].Default, nil)
+			}
+		}
+	}
+	return stats
+}
+
+type optimizer struct {
+	stats *OptimizeStats
+	// single is the SSA-like fact set for the function being optimized: a
+	// local appears here only when it has exactly one write (its declaration),
+	// its initializer folds to a constant, and its address is never taken.
+	single map[string]bool
+	// undo records environment changes so each nested scope can be restored
+	// without copying the whole environment map.
+	undo []undoBinding
+}
+
+type undoBinding struct {
+	env   map[string]*Expr
+	name  string
+	value *Expr
+	had   bool
+}
+
+func (o *optimizer) bind(env map[string]*Expr, name string, value *Expr) {
+	o.undo = append(o.undo, undoBinding{env: env, name: name, value: env[name], had: env[name] != nil})
+	env[name] = value
+}
+
+func (o *optimizer) unbind(env map[string]*Expr, name string) {
+	if _, ok := env[name]; !ok {
+		return
+	}
+	o.undo = append(o.undo, undoBinding{env: env, name: name, value: env[name], had: true})
+	delete(env, name)
+}
+
+func (o *optimizer) restore(mark int) {
+	for len(o.undo) > mark {
+		last := o.undo[len(o.undo)-1]
+		o.undo = o.undo[:len(o.undo)-1]
+		if last.had {
+			last.env[last.name] = last.value
+		} else {
+			delete(last.env, last.name)
+		}
+	}
+}
+
+func (o *optimizer) function(fn *Function) {
+	o.single = o.singleAssignmentLocals(fn)
+	for i, param := range fn.Params {
+		fn.Params[i].Default = o.expr(param.Default, nil)
+	}
+	fn.Body = o.stmts(fn.Body, map[string]*Expr{})
+	fn.Defers = o.stmts(fn.Defers, map[string]*Expr{})
+	o.single = nil
+}
+
+// ssaLocal is the result of the local single-assignment analysis.
+type ssaLocal struct {
+	Declared bool
+	Writes   int
+	Unsafe   bool
+}
+
+// singleAssignmentLocals builds the immutable-local view used for copy
+// propagation. It is intentionally whole-function: a variable written in a
+// late branch is not a safe constant in an earlier one.
+func (o *optimizer) singleAssignmentLocals(fn *Function) map[string]bool {
+	locals := map[string]*ssaLocal{}
+	get := func(name string) *ssaLocal {
+		if name == "" {
+			return nil
+		}
+		if _, ok := locals[name]; !ok {
+			locals[name] = &ssaLocal{}
+		}
+		return locals[name]
+	}
+	var walkExpr func(*Expr)
+	walkExpr = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprAddrOf {
+			if e.Args[0] != nil && e.Args[0].Kind == ExprVar {
+				if local := get(e.Args[0].Value); local != nil {
+					local.Unsafe = true
+				}
+			}
+		}
+		for _, arg := range e.Args {
+			walkExpr(arg)
+		}
+	}
+	var walkStmts func([]Stmt)
+	walkStmts = func(list []Stmt) {
+		for i := range list {
+			s := &list[i]
+			switch s.Kind {
+			case StmtDecl:
+				if local := get(s.Name); local != nil {
+					local.Declared = true
+					local.Writes++
+				}
+			case StmtAssign:
+				if s.Name != "" && s.Member == "" && s.Index == nil && !s.Lvalue {
+					if local := get(s.Name); local != nil {
+						local.Writes++
+					}
+				}
+				walkExpr(s.Base)
+			case StmtTupleAssign:
+				for _, name := range s.Targets {
+					if local := get(name); local != nil {
+						local.Writes++
+					}
+				}
+			case StmtForRange, StmtForIn:
+				if local := get(s.Name); local != nil {
+					local.Writes++
+				}
+			case StmtForInDict:
+				if local := get(s.Key); local != nil {
+					local.Writes++
+				}
+				if local := get(s.Value); local != nil {
+					local.Writes++
+				}
+			}
+			walkExpr(s.Expr)
+			walkExpr(s.Index)
+			walkExpr(s.Base)
+			walkExpr(s.End)
+			for _, result := range s.Results {
+				walkExpr(result)
+			}
+			walkStmts(s.Body)
+			walkStmts(s.Else)
+			for i := range s.Cases {
+				for _, value := range s.Cases[i].Values {
+					walkExpr(value)
+				}
+				walkStmts(s.Cases[i].Body)
+			}
+		}
+	}
+	walkStmts(fn.Body)
+	walkStmts(fn.Defers)
+	out := make(map[string]bool)
+	for name, local := range locals {
+		if local.Declared && local.Writes == 1 && !local.Unsafe {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// optConst is a folded scalar value. Keeping all scalar classes separate
+// avoids accidental C conversion semantics creeping into the fold.
+type optConstKind uint8
+
+const (
+	constNone optConstKind = iota
+	constInt
+	constUint
+	constFloat
+	constBool
+	constString
+)
+
+type optConst struct {
+	kind optConstKind
+	i    int64
+	u    uint64
+	f    float64
+	b    bool
+	s    string
+	typ  Type
+}
+
+func constOf(e *Expr) (optConst, bool) {
+	if e == nil || e.Kind != ExprLiteral {
+		return optConst{}, false
+	}
+	switch {
+	case e.Type == TypeBool:
+		if e.Value == "true" {
+			return optConst{kind: constBool, b: true, typ: e.Type}, true
+		}
+		if e.Value == "false" {
+			return optConst{kind: constBool, typ: e.Type}, true
+		}
+	case e.Type == TypeString:
+		return optConst{kind: constString, s: e.Value, typ: e.Type}, true
+	case e.Type.IsFloat():
+		if e.Type == TypeF32 {
+			// C float rounds every operation to float precision; folding in
+			// float64 could change the result.
+			return optConst{}, false
+		}
+		f, err := strconv.ParseFloat(e.Value, 64)
+		if err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
+			return optConst{kind: constFloat, f: f, typ: e.Type}, true
+		}
+	case e.Type.IsInteger() && e.Type != TypeChar:
+		if isUnsigned(e.Type) {
+			u, err := strconv.ParseUint(e.Value, 0, 64)
+			if err == nil {
+				return optConst{kind: constUint, u: u, typ: e.Type}, true
+			}
+		} else {
+			i, err := strconv.ParseInt(e.Value, 0, 64)
+			if err == nil {
+				return optConst{kind: constInt, i: i, typ: e.Type}, true
+			}
+		}
+	}
+	return optConst{}, false
+}
+
+func intBits(t Type) int {
+	switch t {
+	case TypeI8, TypeU8:
+		return 8
+	case TypeI16, TypeU16:
+		return 16
+	case TypeI64, TypeU64:
+		return 64
+	default:
+		return 32
+	}
+}
+
+func wrapInt(v int64, t Type) int64 {
+	bits := intBits(t)
+	if bits >= 64 {
+		return v
+	}
+	mask := int64(1)<<uint(bits) - 1
+	v &= mask
+	if v&(1<<uint(bits-1)) != 0 {
+		v |= ^mask
+	}
+	return v
+}
+
+func wrapUint(v uint64, t Type) uint64 {
+	bits := intBits(t)
+	if bits >= 64 {
+		return v
+	}
+	return v & (uint64(1)<<uint(bits) - 1)
+}
+
+func intLiteral(v int64, typ Type, pos Position) *Expr {
+	v = wrapInt(v, typ)
+	if isUnsigned(typ) {
+		return &Expr{Kind: ExprLiteral, Type: typ, Value: strconv.FormatUint(uint64(v), 10), Position: pos}
+	}
+	return &Expr{Kind: ExprLiteral, Type: typ, Value: strconv.FormatInt(v, 10), Position: pos}
+}
+
+func uintLiteral(v uint64, typ Type, pos Position) *Expr {
+	return &Expr{Kind: ExprLiteral, Type: typ, Value: strconv.FormatUint(wrapUint(v, typ), 10), Position: pos}
+}
+
+func floatLiteral(v float64, typ Type, pos Position) *Expr {
+	return &Expr{Kind: ExprLiteral, Type: typ, Value: strconv.FormatFloat(v, 'g', -1, 64), Position: pos}
+}
+
+func boolLiteral(v bool, pos Position) *Expr {
+	value := "false"
+	if v {
+		value = "true"
+	}
+	return &Expr{Kind: ExprLiteral, Type: TypeBool, Value: value, Position: pos}
+}
+
+func stringLiteral(v string, pos Position) *Expr {
+	return &Expr{Kind: ExprLiteral, Type: TypeString, Value: v, Position: pos}
+}
+
+func truthy(c optConst) (bool, bool) {
+	switch c.kind {
+	case constBool:
+		return c.b, true
+	case constInt:
+		return c.i != 0, true
+	case constUint:
+		return c.u != 0, true
+	case constFloat:
+		return c.f != 0, true
+	case constString:
+		// A C string literal is always a non-NULL pointer.
+		return true, true
+	}
+	return false, false
+}
+
+// expr optimizes one expression tree and returns the replacement. New literal
+// nodes are allocated rather than mutating shared expressions in place.
+func (o *optimizer) expr(e *Expr, env map[string]*Expr) *Expr {
+	if e == nil {
+		return nil
+	}
+	for i := range e.Args {
+		e.Args[i] = o.expr(e.Args[i], env)
+	}
+	if e.Kind == ExprVar && env != nil {
+		if value := env[e.Value]; value != nil {
+			if _, ok := constOf(value); ok {
+				o.stats.PropagatedVars++
+				// Literals are immutable; sharing the node avoids an
+				// allocation per use site.
+				return value
+			}
+		}
+	}
+	var folded *Expr
+	switch e.Kind {
+	case ExprUnary:
+		folded = foldUnary(e)
+	case ExprBinary:
+		folded = foldBinary(e)
+	case ExprTernary:
+		folded = foldTernary(e)
+	}
+	if folded != nil {
+		o.stats.FoldedExprs++
+		return folded
+	}
+	return e
+}
+
+func cloneLiteral(c optConst, pos Position) *Expr {
+	out := &Expr{Kind: ExprLiteral, Type: c.typ, Value: c.s, Position: pos}
+	switch c.kind {
+	case constInt:
+		out.Value = strconv.FormatInt(c.i, 10)
+	case constUint:
+		out.Value = strconv.FormatUint(c.u, 10)
+	case constFloat:
+		out.Value = strconv.FormatFloat(c.f, 'g', -1, 64)
+	case constBool:
+		if c.b {
+			out.Value = "true"
+		} else {
+			out.Value = "false"
+		}
+	}
+	return out
+}
+
+func foldUnary(e *Expr) *Expr {
+	if len(e.Args) != 1 {
+		return nil
+	}
+	c, ok := constOf(e.Args[0])
+	if !ok {
+		return nil
+	}
+	switch e.Value {
+	case "not":
+		if b, ok := truthy(c); ok {
+			return boolLiteral(!b, e.Position)
+		}
+	case "+":
+		if c.kind == constInt || c.kind == constUint || c.kind == constFloat {
+			return cloneLiteral(c, e.Position)
+		}
+	case "-":
+		switch c.kind {
+		case constInt:
+			return intLiteral(-c.i, e.Type, e.Position)
+		case constUint:
+			return uintLiteral(uint64(0)-c.u, e.Type, e.Position)
+		case constFloat:
+			return floatLiteral(-c.f, e.Type, e.Position)
+		}
+	case "bnot":
+		switch c.kind {
+		case constInt:
+			return intLiteral(^c.i, e.Type, e.Position)
+		case constUint:
+			return uintLiteral(^c.u, e.Type, e.Position)
+		}
+	}
+	return nil
+}
+
+func foldBinary(e *Expr) *Expr {
+	if len(e.Args) != 2 {
+		return nil
+	}
+	left, okLeft := constOf(e.Args[0])
+	right, okRight := constOf(e.Args[1])
+	if !okLeft || !okRight {
+		return nil
+	}
+	// String concatenation is value concatenation: IR literal Values hold raw
+	// (unescaped) contents, so joining them preserves the emitter's quoting.
+	if e.Value == "+" && left.kind == constString && right.kind == constString {
+		return stringLiteral(left.s+right.s, e.Position)
+	}
+	if e.Value == "and" || e.Value == "or" {
+		if left.kind != constBool || right.kind != constBool {
+			return nil
+		}
+		value := left.b && right.b
+		if e.Value == "or" {
+			value = left.b || right.b
+		}
+		return boolLiteral(value, e.Position)
+	}
+	if strings.EqualFold(e.Value, "**") {
+		return nil
+	}
+	// Only fold operands of the same arithmetic class. Mixed signed/unsigned
+	// C promotions and float-to-int narrowing are left to the emitter.
+	if left.kind != right.kind {
+		return nil
+	}
+	cmp := func() (bool, bool) {
+		switch left.kind {
+		case constInt:
+			switch e.Value {
+			case "is", "==":
+				return left.i == right.i, true
+			case "is not", "!=":
+				return left.i != right.i, true
+			case "<":
+				return left.i < right.i, true
+			case "<=":
+				return left.i <= right.i, true
+			case ">":
+				return left.i > right.i, true
+			case ">=":
+				return left.i >= right.i, true
+			}
+		case constUint:
+			switch e.Value {
+			case "is", "==":
+				return left.u == right.u, true
+			case "is not", "!=":
+				return left.u != right.u, true
+			case "<":
+				return left.u < right.u, true
+			case "<=":
+				return left.u <= right.u, true
+			case ">":
+				return left.u > right.u, true
+			case ">=":
+				return left.u >= right.u, true
+			}
+		case constFloat:
+			switch e.Value {
+			case "is", "==":
+				return left.f == right.f, true
+			case "is not", "!=":
+				return left.f != right.f, true
+			case "<":
+				return left.f < right.f, true
+			case "<=":
+				return left.f <= right.f, true
+			case ">":
+				return left.f > right.f, true
+			case ">=":
+				return left.f >= right.f, true
+			}
+		case constBool:
+			switch e.Value {
+			case "is", "==":
+				return left.b == right.b, true
+			case "is not", "!=":
+				return left.b != right.b, true
+			}
+		case constString:
+			switch e.Value {
+			case "is", "==":
+				return left.s == right.s, true
+			case "is not", "!=":
+				return left.s != right.s, true
+			}
+		}
+		return false, false
+	}
+	if value, ok := cmp(); ok {
+		return boolLiteral(value, e.Position)
+	}
+	switch left.kind {
+	case constInt:
+		switch e.Value {
+		case "+":
+			return intLiteral(left.i+right.i, e.Type, e.Position)
+		case "-":
+			return intLiteral(left.i-right.i, e.Type, e.Position)
+		case "*":
+			return intLiteral(left.i*right.i, e.Type, e.Position)
+		case "/":
+			if right.i != 0 && !(left.i == math.MinInt64 && right.i == -1) {
+				return intLiteral(left.i/right.i, e.Type, e.Position)
+			}
+		case "%":
+			if right.i != 0 && !(left.i == math.MinInt64 && right.i == -1) {
+				return intLiteral(left.i%right.i, e.Type, e.Position)
+			}
+		case "band":
+			return intLiteral(left.i&right.i, e.Type, e.Position)
+		case "bor":
+			return intLiteral(left.i|right.i, e.Type, e.Position)
+		case "bxor":
+			return intLiteral(left.i^right.i, e.Type, e.Position)
+		case "shl", "shr":
+			if right.i >= 0 && right.i < int64(intBits(e.Type)) {
+				if e.Value == "shl" {
+					return intLiteral(left.i<<uint(right.i), e.Type, e.Position)
+				}
+				return intLiteral(left.i>>uint(right.i), e.Type, e.Position)
+			}
+		}
+	case constUint:
+		switch e.Value {
+		case "+":
+			return uintLiteral(left.u+right.u, e.Type, e.Position)
+		case "-":
+			return uintLiteral(left.u-right.u, e.Type, e.Position)
+		case "*":
+			return uintLiteral(left.u*right.u, e.Type, e.Position)
+		case "/":
+			if right.u != 0 {
+				return uintLiteral(left.u/right.u, e.Type, e.Position)
+			}
+		case "%":
+			if right.u != 0 {
+				return uintLiteral(left.u%right.u, e.Type, e.Position)
+			}
+		case "band":
+			return uintLiteral(left.u&right.u, e.Type, e.Position)
+		case "bor":
+			return uintLiteral(left.u|right.u, e.Type, e.Position)
+		case "bxor":
+			return uintLiteral(left.u^right.u, e.Type, e.Position)
+		case "shl", "shr":
+			if right.u < uint64(intBits(e.Type)) {
+				if e.Value == "shl" {
+					return uintLiteral(left.u<<right.u, e.Type, e.Position)
+				}
+				return uintLiteral(left.u>>right.u, e.Type, e.Position)
+			}
+		}
+	case constFloat:
+		switch e.Value {
+		case "+":
+			return floatLiteralSafely(left.f+right.f, e.Type, e.Position)
+		case "-":
+			return floatLiteralSafely(left.f-right.f, e.Type, e.Position)
+		case "*":
+			return floatLiteralSafely(left.f*right.f, e.Type, e.Position)
+		case "/":
+			if right.f != 0 {
+				return floatLiteralSafely(left.f/right.f, e.Type, e.Position)
+			}
+		}
+	}
+	return nil
+}
+
+func floatLiteralSafely(v float64, typ Type, pos Position) *Expr {
+	if math.IsInf(v, 0) || math.IsNaN(v) {
+		return nil
+	}
+	return floatLiteral(v, typ, pos)
+}
+
+func foldTernary(e *Expr) *Expr {
+	if len(e.Args) != 3 {
+		return nil
+	}
+	c, ok := constOf(e.Args[0])
+	if !ok || c.kind != constBool {
+		return nil
+	}
+	if c.b {
+		return e.Args[1]
+	}
+	return e.Args[2]
+}
+
+// isPureScalarExpr reports whether an expression can be computed away without
+// changing observable behaviour. Containers, calls, indexing and allocation
+// are all excluded: they can trap, allocate, or run user code.
+func isPureScalarExpr(e *Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case ExprLiteral, ExprVar:
+		return true
+	case ExprUnary:
+		return len(e.Args) == 1 && isPureScalarExpr(e.Args[0])
+	case ExprBinary:
+		return len(e.Args) == 2 && isPureScalarExpr(e.Args[0]) && isPureScalarExpr(e.Args[1])
+	case ExprTernary:
+		return len(e.Args) == 3 && isPureScalarExpr(e.Args[0]) &&
+			isPureScalarExpr(e.Args[1]) && isPureScalarExpr(e.Args[2])
+	default:
+		return false
+	}
+}
+
+// stmts optimizes a statement list in place and returns its live prefix.
+// Nested scopes share one environment with an undo log, so no environment
+// maps are copied per block.
+func (o *optimizer) stmts(list []Stmt, env map[string]*Expr) []Stmt {
+	mark := len(o.undo)
+	live := list[:0]
+	for i := range list {
+		s := &list[i]
+		s.Expr = o.expr(s.Expr, env)
+		s.Index = o.expr(s.Index, env)
+		s.Base = o.expr(s.Base, env)
+		s.End = o.expr(s.End, env)
+		for j := range s.Results {
+			s.Results[j] = o.expr(s.Results[j], env)
+		}
+		for j := range s.Cases {
+			for k := range s.Cases[j].Values {
+				s.Cases[j].Values[k] = o.expr(s.Cases[j].Values[k], env)
+			}
+		}
+
+		switch s.Kind {
+		case StmtDecl:
+			if o.single[s.Name] && s.Expr != nil {
+				if _, ok := constOf(s.Expr); ok {
+					o.bind(env, s.Name, s.Expr)
+				} else {
+					o.unbind(env, s.Name)
+				}
+			} else {
+				o.unbind(env, s.Name)
+			}
+		case StmtAssign:
+			if s.Name != "" && s.Member == "" && s.Index == nil && !s.Lvalue {
+				o.unbind(env, s.Name)
+			}
+		case StmtTupleAssign:
+			for _, name := range s.Targets {
+				o.unbind(env, name)
+			}
+		case StmtBlock:
+			s.Body = o.stmts(s.Body, env)
+		case StmtIf:
+			if c, ok := constOf(s.Expr); ok && c.kind == constBool {
+				branch := s.Else
+				if c.b {
+					branch = s.Body
+				}
+				o.stats.FoldedBranches++
+				o.stats.RemovedStmts++
+				if len(branch) == 0 {
+					continue
+				}
+				// Keep an explicit scope: branch locals may shadow names in
+				// the surrounding C function.
+				block := Stmt{Kind: StmtBlock, Body: branch, Position: s.Position}
+				block.Body = o.stmts(block.Body, env)
+				live = append(live, block)
+				continue
+			}
+			s.Body = o.stmts(s.Body, env)
+			s.Else = o.stmts(s.Else, env)
+		case StmtWhile:
+			if c, ok := constOf(s.Expr); ok && c.kind == constBool && !c.b {
+				o.stats.RemovedStmts++
+				continue
+			}
+			s.Body = o.stmts(s.Body, env)
+		case StmtForRange, StmtForIn, StmtForInDict, StmtDefer:
+			s.Body = o.stmts(s.Body, env)
+		case StmtSwitch:
+			for i := range s.Cases {
+				s.Cases[i].Body = o.stmts(s.Cases[i].Body, env)
+			}
+		}
+
+		if s.Kind == StmtExpr && isPureScalarExpr(s.Expr) {
+			o.stats.RemovedStmts++
+			continue
+		}
+		live = append(live, *s)
+	}
+	o.restore(mark)
+	return live
+}

@@ -83,6 +83,8 @@ func BenchmarkGenerateTypedIRCEditor(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+		// The optimization stage is part of the production typed-IR pipeline.
+		typedir.Optimize(program)
 		c, err := typedir.EmitC11(program)
 		if err != nil {
 			b.Fatal(err)
@@ -90,5 +92,23 @@ func BenchmarkGenerateTypedIRCEditor(b *testing.B) {
 		if c == "" {
 			b.Fatal("typed IR generated empty C")
 		}
+	}
+}
+
+// BenchmarkTypedIROptimizeEditor isolates the steady-state cost of the
+// optimization traversal on a fully lowered 28-file program.
+func BenchmarkTypedIROptimizeEditor(b *testing.B) {
+	ast, abs, packageASTs := loadEditorCodegenInputs(b)
+	typedir.SetDefines([]string{"DEMO_SHOT"})
+	program, err := typedir.Build(ast, abs, packageASTs...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm the program once so the benchmark measures a stable traversal.
+	typedir.Optimize(program)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		typedir.Optimize(program)
 	}
 }

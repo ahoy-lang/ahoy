@@ -15,6 +15,10 @@ func generateTypedIRC(ast *ahoy.ASTNode, sourceFile string, packageASTs []*ahoy.
 	if err != nil {
 		return "", nil, err
 	}
+	// SSA-style optimization runs on the verified IR before any backend emits
+	// code. Both the C11 backend and future backends consume the same folded
+	// program.
+	typedir.Optimize(program)
 	c, err := typedir.EmitC11(program)
 	if err != nil {
 		return "", nil, err
