@@ -36,6 +36,7 @@ func EmitWASM(program *Program) ([]byte, error) {
 	g.collectStrings(program)
 	analysis := analyzeProgram(program)
 	g.registerArrays(analysis.arrays)
+	g.registerDicts(analysis.dicts)
 	// Function indices include the three imported print helpers.
 	for i, fn := range program.Functions {
 		if fn.External {
@@ -58,6 +59,9 @@ func EmitWASM(program *Program) ([]byte, error) {
 		bodies = append(bodies, body)
 	}
 	if err := g.emitArrayHelpers(); err != nil {
+		return nil, err
+	}
+	if err := g.emitDictHelpers(); err != nil {
 		return nil, err
 	}
 	return g.assemble(bodies), nil
@@ -83,7 +87,7 @@ func wasmType(t Type) (wasmValType, error) {
 	case TypeF32:
 		return wasmF32, nil
 	default:
-		if t.IsArray() || t.IsStruct() {
+		if t.IsArray() || t.IsStruct() || t.IsDict() {
 			return wasmI32, nil
 		}
 		return 0, fmt.Errorf("WASM backend does not support type %s", t)
@@ -111,6 +115,9 @@ type wasmGen struct {
 	bodies        [][]byte
 	nextTempLocal uint32
 	localTypes    map[string]Type
+	dictOps       map[Type]map[string]uint32
+	dictKeys      map[Type][]string
+	dictTypes     []Type
 	moduleTypes   []wasmFuncType
 	funcTypes     []uint32
 	loops         []wasmLoop
@@ -322,7 +329,7 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 		if e == nil {
 			return
 		}
-		if e.Kind == ExprArrayLit || e.Kind == ExprObjectLit {
+		if e.Kind == ExprArrayLit || e.Kind == ExprObjectLit || e.Kind == ExprDictLit {
 			arrayTemps++
 		}
 		for _, arg := range e.Args {
@@ -549,6 +556,67 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		}
 		g.op(0x0b)
 		return t, nil
+	case ExprDictLit:
+		newOp, err := g.dictOp(e.Type, "new")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		g.callOp(newOp)
+		ptr := g.tempLocal()
+		g.localSet(ptr)
+		for i := 0; i+1 < len(e.Args); i += 2 {
+			key, err := g.dictLiteralKey(e.Args[i])
+			if err != nil {
+				return 0, err
+			}
+			index := g.keyIndex(e.Type, key)
+			g.localGet(ptr)
+			g.dictEntryAddr(index)
+			g.op(0x41)
+			g.i32(4) // value slot
+			g.op(0x6a)
+			if _, err := g.expr(e.Args[i+1]); err != nil {
+				return 0, err
+			}
+			g.i32Store(0)
+			// Store the key string offset in the key slot (identity for literals).
+			g.localGet(ptr)
+			g.dictEntryAddr(index)
+			g.op(0x41)
+			g.i32(int32(g.stringData[key]))
+			g.i32Store(0)
+		}
+		g.localGet(ptr)
+		g.op(0x41)
+		g.i32(int32(len(e.Args) / 2))
+		g.i32Store(0)
+		g.localGet(ptr)
+		return wasmI32, nil
+	case ExprDictIndex:
+		key, err := g.dictLiteralKey(e.Args[1])
+		if err != nil {
+			return 0, err
+		}
+		index := g.keyIndex(e.Args[0].Type, key)
+		if _, err := g.expr(e.Args[0]); err != nil {
+			return 0, err
+		}
+		g.dictEntryAddr(index)
+		g.op(0x41)
+		g.i32(4)
+		g.op(0x6a)
+		g.i32Load(0)
+		return wasmI32, nil
+	case ExprDictLen:
+		lenOp, err := g.dictOp(e.Args[0].Type, "len")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		if _, err := g.expr(e.Args[0]); err != nil {
+			return 0, err
+		}
+		g.callOp(lenOp)
+		return wasmI32, nil
 	case ExprObjectLit:
 		return g.objectLiteral(e)
 	case ExprMember:
@@ -816,6 +884,27 @@ func (g *wasmGen) stmts(list []Stmt) error {
 				break
 			}
 			if s.Index != nil {
+				if g.lookupType(s.Name).IsDict() {
+					key, err := g.dictLiteralKey(s.Index)
+					if err != nil {
+						return err
+					}
+					index := g.keyIndex(g.lookupType(s.Name), key)
+					idx, err := g.lookup(s.Name)
+					if err != nil {
+						return err
+					}
+					g.localGet(idx)
+					g.dictEntryAddr(index)
+					g.op(0x41)
+					g.i32(4)
+					g.op(0x6a)
+					if _, err := g.expr(s.Expr); err != nil {
+						return err
+					}
+					g.i32Store(0)
+					break
+				}
 				op, err := g.arrayOp(g.lookupType(s.Name), "set")
 				if err != nil {
 					return &Error{Pos: s.Position, Msg: err.Error()}

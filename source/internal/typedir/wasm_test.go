@@ -125,6 +125,35 @@ $
 	}
 }
 
+func TestWASMBackendDicts(t *testing.T) {
+	src := `program wasm_dicts
+
+@ main || do
+    d: dict[string, int] = {"a": 1, "b": 2}
+    print(d["a"])
+    d["a"] = 9
+    print(d["a"])
+    print(d.length)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	module, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, module)
+	if err != nil {
+		t.Fatalf("node failed: %v (%q)", err, got)
+	}
+	if got != "1\n9\n2\n" {
+		t.Fatalf("WASM dict output = %q", got)
+	}
+}
+
 func TestWASMBackendArrays(t *testing.T) {
 	src := `program wasm_arrays
 
@@ -163,8 +192,9 @@ func TestWASMBackendRejectsUnsupportedIR(t *testing.T) {
 	src := `program wasm_unsupported
 
 @ main || do
-    d: dict[string, int] = {"a": 1}
-    print(d["a"])
+    xs: array[int] = [1, 2]
+    v: view[int] = xs.view(0, 1)
+    print(v[0])
 $
 `
 	program, err := lowerForTest(t, src)
@@ -173,7 +203,7 @@ $
 	}
 	Optimize(program)
 	if _, err := EmitWASM(program); err == nil {
-		t.Fatal("expected an explicit WASM backend error for dicts")
+		t.Fatal("expected an explicit WASM backend error for views")
 	} else if !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("unexpected error: %v", err)
 	}
