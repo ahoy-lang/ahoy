@@ -3,6 +3,7 @@ package typedir
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -150,6 +151,7 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 		g.line("} %s;", g.structCName(def.Name))
 		g.line("")
 	}
+	g.emitZeroHelpers(program)
 	seenTuples := map[Type]bool{}
 	for _, fn := range program.Functions {
 		if fn.Result.IsTuple() && !seenTuples[fn.Result] {
@@ -1305,6 +1307,7 @@ func (g *c11Gen) emitArrayTypedef(arr Type) {
 func (g *c11Gen) emitArraySupport(arr Type) {
 	structName := arrayStruct(arr)
 	element := g.cType(arr.Element())
+	castElement := g.cCastType(arr.Element())
 	format, argument := printFormat(arr.Element(), "(a->data[i])")
 	if arr.Element() == TypeString {
 		// Legacy prints string elements quoted: ["a", "b"].
@@ -1314,7 +1317,7 @@ func (g *c11Gen) emitArraySupport(arr Type) {
 	g.indent++
 	g.line("%s* a = (%s*)malloc(sizeof(%s));", structName, structName, structName)
 	g.line("a->cap = n > 1 ? n : 1;")
-	g.line("a->data = (%s*)malloc(a->cap * sizeof(%s));", element, element)
+	g.line("a->data = malloc(a->cap * sizeof(%s));", castElement)
 	g.line("a->len = n;")
 	g.line("return a;")
 	g.indent--
@@ -1324,7 +1327,7 @@ func (g *c11Gen) emitArraySupport(arr Type) {
 	g.line("if (a->len == a->cap) {")
 	g.indent++
 	g.line("a->cap *= 2;")
-	g.line("a->data = (%s*)realloc(a->data, a->cap * sizeof(%s));", element, element)
+	g.line("a->data = realloc(a->data, a->cap * sizeof(%s));", castElement)
 	g.indent--
 	g.line("}")
 	g.line("a->data[a->len++] = value;")
@@ -1350,7 +1353,7 @@ func (g *c11Gen) emitArraySupport(arr Type) {
 	g.indent++
 	g.line("if (n <= a->cap) { a->len = n; return a; }")
 	g.line("size_t cap = a->cap * 2; if (cap < n) cap = n;")
-	g.line("a->data = (%s*)realloc(a->data, cap * sizeof(%s));", element, element)
+	g.line("a->data = realloc(a->data, cap * sizeof(%s));", castElement)
 	g.line("for (size_t i = a->cap; i < cap; i++) a->data[i] = %s;", g.zeroValue(arr.Element()))
 	g.line("a->cap = cap; a->len = n; return a;")
 	g.indent--
@@ -1465,6 +1468,7 @@ type c11Gen struct {
 	displayFiles       map[string]string
 	cTypes             map[Type]string
 	idents             map[string]string
+	zeroHelpers        map[string]bool
 	scratch            []byte
 }
 
@@ -3145,17 +3149,74 @@ func (g *c11Gen) cLiteral(expr *Expr) string {
 	}
 }
 
+func (g *c11Gen) zeroHelperName(typ Type) string {
+	name := g.structCName(g.structNameOf(typ))
+	return "ahoy_zero_" + name
+}
+
+func (g *c11Gen) structNameOf(typ Type) string {
+	if typ.IsStruct() {
+		return typ.StructName()
+	}
+	if typ.IsCStruct() {
+		return typ.CStructName()
+	}
+	return string(typ)
+}
+
+// emitZeroHelpers emits file-scope zero-initializers for aggregate types.
+// A compound literal such as `(T){ 0 }` is valid C11 but the sea compiler's
+// parser rejects it inside function bodies, so use these helpers instead.
+func (g *c11Gen) emitZeroHelpers(program *Program) {
+	if g.zeroHelpers == nil {
+		g.zeroHelpers = map[string]bool{}
+	}
+	types := []Type{}
+	for _, def := range program.Structs {
+		types = append(types, StructType(def.Name))
+	}
+	for _, def := range program.CStructs {
+		types = append(types, CStructType(def.Name, def.CType))
+	}
+	for name := range knownStructs {
+		types = append(types, Type(name))
+	}
+	sort.Slice(types, func(i, j int) bool { return string(types[i]) < string(types[j]) })
+	for _, typ := range types {
+		name := g.zeroHelperName(typ)
+		if g.zeroHelpers[name] {
+			continue
+		}
+		g.zeroHelpers[name] = true
+		lt := g.cType(typ)
+		// Non-static so strict builds do not warn about unused helpers.
+		g.line("%s %s(void) {", lt, name)
+		g.indent++
+		g.line("%s v; memset(&v, 0, sizeof(v)); return v;", lt)
+		g.indent--
+		g.line("}")
+	}
+	g.line("")
+}
+
+// cCastType drops const from an allocation cast. The sea compiler's C parser
+// rejects `const` inside a cast expression, while malloc/realloc assignments
+// to const-qualified pointers are fine without it.
+func (g *c11Gen) cCastType(t Type) string {
+	return strings.TrimPrefix(g.cType(t), "const ")
+}
+
 func (g *c11Gen) zeroValue(typ Type) string {
 	switch {
 	case typ.IsPtr(), typ.IsArray(), typ.IsDict():
 		return "NULL"
 	case typ.IsStruct(), typ.IsCStruct():
-		return "(" + g.cType(typ) + "){ 0 }"
+		return g.zeroHelperName(typ) + "()"
 	case typ.IsFunc():
 		return "NULL"
 	default:
 		if knownStructs[string(typ)] {
-			return "(" + g.structCName(string(typ)) + "){ 0 }"
+			return g.zeroHelperName(typ) + "()"
 		}
 	}
 	switch typ {

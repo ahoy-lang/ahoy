@@ -2412,6 +2412,15 @@ func main() {
 		fmt.Println("❌ Code generation failed")
 		os.Exit(1)
 	}
+	// The sea compiler's C parser cannot handle imported engine headers or
+	// very large translation units (the same limitation affects the legacy
+	// backend). Fail early with an actionable message instead of dumping a
+	// wall of sea parse errors.
+	if *seaFlag && (strings.Contains(cCode, "#include \"") || strings.Count(cCode, "\n") > 20000) {
+		fmt.Fprintln(os.Stderr, "Error: -sea cannot parse this program's generated C (imported C headers or a very large translation unit).")
+		fmt.Fprintln(os.Stderr, "Use the default typed-IR backend (TCC/GCC) by dropping -sea.")
+		os.Exit(1)
+	}
 
 	codegenTime := time.Since(codegenStart)
 

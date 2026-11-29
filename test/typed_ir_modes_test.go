@@ -123,6 +123,33 @@ $
 	}
 }
 
+func TestTypedIRSeaRejectsImportedHeaders(t *testing.T) {
+	seaCompilerAvailable(t)
+	dir := t.TempDir()
+	source := filepath.Join(dir, "sea_import.ahoy")
+	if err := os.WriteFile(source, []byte(`program sea_import
+import "stdio.h"
+@ main || do
+    print(1)
+$
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := filepath.Abs(testCompilerPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(compiler, "-f", source, "-typed-ir", "-sea", "-r", "-quiet")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected an explicit sea incompatibility error:\n%s", out)
+	}
+	if !strings.Contains(string(out), "-sea cannot parse this program") {
+		t.Fatalf("unexpected sea diagnostic: %s", out)
+	}
+}
+
 func TestTypedIRLLVMBackendRejectsSea(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "llvm_sea.ahoy")
