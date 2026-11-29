@@ -310,11 +310,16 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 			continue
 		}
 		if cache != nil {
-			key := functionIRKey(fn, preambleHash, sourceFileHash(fn.Position.File, fileHashes), fn.Position.File)
+			startTemp := g.temp
+			key := functionIRKey(fn, preambleHash, sourceFileHash(fn.Position.File, fileHashes), fn.Position.File, startTemp)
 			if key != "" {
-				if text, ok := cache.Lookup(key); ok {
+				if text, temps, ok := cache.Lookup(key); ok {
 					g.out.WriteString(text)
 					g.out.WriteByte('\n')
+					// Replay the counter consumed by the cached text so the
+					// following function sees exactly the state it had when
+					// the entry was written.
+					g.temp = startTemp + temps
 					continue
 				}
 				// Emit into a fresh builder so caching never copies the
@@ -328,7 +333,7 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 				if emitErr != nil {
 					return "", emitErr
 				}
-				cache.Store(key, text)
+				cache.Store(key, text, g.temp-startTemp)
 				g.out.WriteString(text)
 				g.out.WriteByte('\n')
 				continue

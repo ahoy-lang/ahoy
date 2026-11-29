@@ -22,26 +22,38 @@ import (
 // needs a few dozen cache-file reads rather than thousands.
 
 // c11FunctionCacheVersion must be bumped whenever emitted C can change for an
-// unchanged function IR (emitter edits, new shims, changed type spellings).
-const c11FunctionCacheVersion = "1"
+// unchanged function IR (emitter edits, new shims, changed type spellings), or
+// when the cache directory identity or entry layout changes, so stale entries
+// from an older identity can never be reused.
+const c11FunctionCacheVersion = "3"
 
-// EmitterCache stores emitted C text for one function IR. Flush persists any
-// pending entries after a whole translation unit has been emitted.
+// EmitterCache stores emitted C text for one function IR. temps is the number
+// of generator temporaries (`__ahoy_tN`) consumed by that text; replaying it on
+// a cache hit keeps the program-wide counter in step so a later function emits
+// byte-identical names whether or not earlier functions were cached.
+// Flush persists any pending entries after a whole translation unit has been
+// emitted.
 type EmitterCache interface {
-	Lookup(key string) (string, bool)
-	Store(key string, text string)
+	Lookup(key string) (text string, temps int, ok bool)
+	Store(key string, text string, temps int)
 	Flush()
+}
+
+// emitEntry is gob-encodable and versioned with c11FunctionCacheVersion.
+type emitEntry struct {
+	Text  string
+	Temps int
 }
 
 // DiskEmitterCache stores one gob file per source-file group.
 type DiskEmitterCache struct {
 	Dir    string
-	groups map[string]map[string]string
+	groups map[string]map[string]emitEntry
 	dirty  map[string]bool
 }
 
 func NewDiskEmitterCache(dir string) *DiskEmitterCache {
-	return &DiskEmitterCache{Dir: dir, groups: map[string]map[string]string{}, dirty: map[string]bool{}}
+	return &DiskEmitterCache{Dir: dir, groups: map[string]map[string]emitEntry{}, dirty: map[string]bool{}}
 }
 
 func computeTypedIRChecksum(data []byte) string {
@@ -57,11 +69,11 @@ func (c *DiskEmitterCache) groupPath(group string) string {
 	return filepath.Join(c.Dir, group+".gob")
 }
 
-func (c *DiskEmitterCache) loadGroup(group string) map[string]string {
+func (c *DiskEmitterCache) loadGroup(group string) map[string]emitEntry {
 	if entries, ok := c.groups[group]; ok {
 		return entries
 	}
-	entries := map[string]string{}
+	entries := map[string]emitEntry{}
 	data, err := os.ReadFile(c.groupPath(group))
 	if err == nil && len(data) > 0 {
 		if decoded := gobDecodeEntries(data); decoded != nil {
@@ -72,27 +84,27 @@ func (c *DiskEmitterCache) loadGroup(group string) map[string]string {
 	return entries
 }
 
-func gobDecodeEntries(data []byte) map[string]string {
-	var entries map[string]string
+func gobDecodeEntries(data []byte) map[string]emitEntry {
+	var entries map[string]emitEntry
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&entries); err != nil {
 		return nil
 	}
 	return entries
 }
 
-func (c *DiskEmitterCache) Lookup(key string) (string, bool) {
+func (c *DiskEmitterCache) Lookup(key string) (string, int, bool) {
 	if c == nil || c.Dir == "" {
-		return "", false
+		return "", 0, false
 	}
 	group, entry, ok := splitCacheKey(key)
 	if !ok {
-		return "", false
+		return "", 0, false
 	}
-	text, found := c.loadGroup(group)[entry]
-	return text, found
+	saved, found := c.loadGroup(group)[entry]
+	return saved.Text, saved.Temps, found
 }
 
-func (c *DiskEmitterCache) Store(key, text string) {
+func (c *DiskEmitterCache) Store(key, text string, temps int) {
 	if c == nil || c.Dir == "" || text == "" {
 		return
 	}
@@ -100,7 +112,7 @@ func (c *DiskEmitterCache) Store(key, text string) {
 	if !ok {
 		return
 	}
-	c.loadGroup(group)[entry] = text
+	c.loadGroup(group)[entry] = emitEntry{Text: text, Temps: temps}
 	c.dirty[group] = true
 }
 
@@ -139,7 +151,7 @@ func splitCacheKey(key string) (string, string, bool) {
 // functionIRKey returns "group|entry": the group is one source file's content,
 // the entry is one function within it. Falling back to the full IR hash keeps
 // hand-built IR (no readable source file) safe.
-func functionIRKey(fn *Function, preambleHash, fileHash, file string) string {
+func functionIRKey(fn *Function, preambleHash, fileHash, file string, startTemp int) string {
 	var group, entry []byte
 	group = appendField(group, "c11fn-v"+c11FunctionCacheVersion)
 	group = appendField(group, preambleHash)
@@ -152,6 +164,10 @@ func functionIRKey(fn *Function, preambleHash, fileHash, file string) string {
 		entry = appendField(entry, preambleHash)
 		entry = appendField(entry, fileHash)
 	}
+	// The generator's temporary counter is program-wide. Include the value at
+	// function entry so cached C can never be replayed at a different counter
+	// position (that would change only names, but would break byte parity).
+	entry = appendUint(entry, uint64(startTemp))
 	return computeTypedIRChecksum(group) + "|" + computeTypedIRChecksum(entry)
 }
 

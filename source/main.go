@@ -2378,7 +2378,7 @@ func main() {
 					// Incremental emission: reuse C for functions whose IR and
 					// program-wide preamble are unchanged.
 					headerCode, files, err = emitTypedIRCWithCache(program,
-						typedIRFunctionCache(genProgram, validationFingerprint(genPackages, buildDefines), true))
+						typedIRFunctionCache(genProgram, emitterContextFingerprint(genPackages, buildDefines), true))
 					if err == nil {
 						saveCodegenCache(genProgram, genKey, headerCode, files)
 					}
@@ -3246,6 +3246,20 @@ func getQuickProgramName(filePath string) string {
 // builds with equal fingerprints validate identically, so the second may
 // reuse the first's diagnostics instead of re-running the pass.
 func validationFingerprint(packages []*Package, defines defineList) string {
+	return inputFingerprint(packages, defines, true)
+}
+
+// emitterContextFingerprint hashes only the inputs that can change a function's
+// emitted C without changing that function's own source file or the shared
+// preamble (both already part of functionIRKey): -D defines and imported C
+// header contents. Source file contents are deliberately excluded. Hashing all
+// sources here would give every one-file edit a brand-new emitter cache
+// directory and force a full 2000-function re-emission.
+func emitterContextFingerprint(packages []*Package, defines defineList) string {
+	return inputFingerprint(packages, defines, false)
+}
+
+func inputFingerprint(packages []*Package, defines defineList, includeSources bool) string {
 	var sb strings.Builder
 	paths := make([]string, 0)
 	contents := make(map[string]string)
@@ -3272,7 +3286,9 @@ func validationFingerprint(packages []*Package, defines defineList) string {
 	for _, path := range paths {
 		sb.WriteString(path)
 		sb.WriteString("\x00")
-		sb.WriteString(computeChecksum(contents[path]))
+		if includeSources {
+			sb.WriteString(computeChecksum(contents[path]))
+		}
 		sb.WriteString("\x00")
 	}
 	flagCopy := make([]string, len(defines))

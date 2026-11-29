@@ -51,6 +51,11 @@ jobs:
           cd source
           go test -count=1 -run '^TestEditorCodegenBudget$' -v
 
+      - name: Incremental codegen budget
+        run: |
+          cd source
+          go test -count=1 -run '^TestIncrementalCodegenBudget$' -v
+
       - name: Full-suite timing gate
         run: ./scripts/check_full_suite_time.sh
 

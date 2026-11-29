@@ -90,7 +90,11 @@ lowered, optimized and verified `Program`:
 - `wasm` — a WebAssembly binary for the scalar subset (integers, floats, bools,
   locals, calls, branches, loops, defer and print). The compiler writes
   `<program>.wasm` plus a small Node runner providing the print imports; `-r`
-  executes it with `node`.
+  executes it with `node`. Crash locations mirror the C11 backend's
+  `__ahoy_file` / `__ahoy_line` / `__ahoy_func`: each statement stores an index
+  in the exported `__ahoy_loc` global and the exported `__ahoy_loc_table` data
+  segment maps that index to file, line and function names, so a host trap can
+  report `file:line in func`.
 
 Adding another backend requires no lowering changes: implement `Backend` and
 register its name in `internal/typedir/backend.go`.
@@ -339,32 +343,51 @@ The function-body cache reuses 1678 of 2008 bodies on a one-file edit. Cached
 functions carry the program-level artifacts created while lowering their bodies
 (lambdas, statics, switch-expression helpers, tuple temp numbering) and the
 optimizer's `Optimized` marker, so warm builds skip both lowering and
-optimization for unchanged functions. Cold, warm and uncached builds emit
-byte-identical C — verified by unit tests and by comparing the 14.8 MB generated
-C for the 28-file editor.
+optimization for unchanged functions.
 
-Two avoidable costs were removed during measurement:
+Three avoidable costs were removed during measurement:
 
 - the whole-program IR snapshot was rewritten on every edit with a key that the
   next edit could never load; it is now written only on cold builds;
 - the lowering cache is flushed after optimization, so cached bodies are already
-  optimized and `Optimize` skips them on subsequent builds.
+  optimized and `Optimize` skips them on subsequent builds;
+- the per-function C emission cache directory was keyed by the *validation*
+  fingerprint, which includes every source file. Every edit therefore started
+  with an empty emission cache and re-emitted all ~2000 functions. The directory
+  is now keyed only by inputs that can change a body's C without changing its
+  source file or the shared preamble (`-D` defines and imported C headers);
+  source contents are already part of `functionIRKey`. `TestEmitterContextFingerprintSkipsSourceContents`
+  pins this distinction down.
+
+The emission cache also records how many program-wide `__ahoy_tN` temporaries a
+function consumed and includes the counter's entry value in its key. Replaying
+cached C at a different counter position changed only generated names but broke
+byte-for-byte parity; `TestFunctionEmissionCacheTracksTempCounter` covers it.
+Cold, warm and uncached builds now emit byte-identical C, verified by unit tests
+and by comparing the 14.8 MB generated C for the 28-file editor, before and after
+a one-file edit.
 
 Measured codegen on the 28-file editor (one-file comment edits with a warmed
-cache), before and after these changes:
+cache), through each change:
 
 ```text
-before:                       479 / 493 / 492 ms
-after save-skip:              413 / 406 / 421 ms
-after optimized-body caching: 388 / 404 / 399 ms
-caches disabled baseline:     418 / 390 / 397 ms
+before this work:                   479 / 493 / 492 ms
+after save-skip:                    413 / 406 / 421 ms
+after optimized-body caching:       388 / 404 / 399 ms
+after emission-cache identity fix:  300 / 312 / 323 ms
+caches disabled baseline:           418 / 390 / 397 ms
 ```
 
-That is roughly a 90 ms (18%) reduction, and the caches no longer impose a net
-penalty relative to disabling them. The remaining cost is dominated by gob
-decoding of ~2000 cached bodies and by regenerating the large `main.c` unit;
-the per-function C emission and object-file caches remain the primary
-incremental wins.
+That is roughly a 40% reduction from the starting point, and the caches are now
+clearly faster than disabling them. The remaining cost is dominated by gob
+decoding of ~2000 cached bodies and by assembling the large `main.c` string.
+
+CI enforces the caching behaviour with `TestIncrementalCodegenBudget`: a
+generated 12-file / 373-function fixture is built cold, edited with a one-line
+comment change, then rebuilt. The test requires hundreds of lower- and
+emit-cache hits, byte-identical C against a full uncached rebuild, and a
+generous absolute time budget. It is self-contained, so unlike the
+`bell`-dependent `TestEditorCodegenBudget` it runs in CI.
 
 ## Performance gates
 

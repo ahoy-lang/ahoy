@@ -17,7 +17,19 @@ const imports = { env: {
   print_f64: (v) => out.push(String(v)),
   print_bool: (v) => out.push(v ? "true" : "false"),
   print_str: (ptr, len) => out.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len))),
-  ahoy_crash: (ptr, len) => { throw new Error("WASM crash: " + new TextDecoder().decode(new Uint8Array(inst.exports.memory.buffer, ptr, len))); }
+  ahoy_crash: (ptr, len) => {
+    const mem = inst.exports.memory.buffer;
+    const text = (p, l) => new TextDecoder().decode(new Uint8Array(mem, p, l));
+    let where = "";
+    if (inst.exports.__ahoy_loc !== undefined && inst.exports.__ahoy_loc_table !== undefined) {
+      const dv = new DataView(mem);
+      const base = inst.exports.__ahoy_loc_table.value + inst.exports.__ahoy_loc.value * 20;
+      where = " at " + text(dv.getInt32(base, true), dv.getInt32(base + 4, true)) +
+              ":" + dv.getInt32(base + 8, true) +
+              " in " + text(dv.getInt32(base + 12, true), dv.getInt32(base + 16, true));
+    }
+    throw new Error("WASM crash: " + text(ptr, len) + where);
+  }
 }};
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod, imports);
@@ -311,6 +323,12 @@ $
 	if err == nil || !strings.Contains(out+err.Error(), "array bounds violation") {
 		t.Fatalf("expected WASM bounds crash, got %q (%v)", out, err)
 	}
+	// The C11 backend reports the exact Ahoy statement through
+	// __ahoy_file/__ahoy_line/__ahoy_func. The WASM table must carry the same
+	// attribution so host crash reports are equally useful.
+	if !strings.Contains(out+err.Error(), "test.ahoy:4 in main") {
+		t.Fatalf("WASM crash did not carry the Ahoy location: %q (%v)", out, err)
+	}
 }
 
 func TestWASMBackendStringVariables(t *testing.T) {
@@ -463,5 +481,31 @@ func TestWASMBackendRegistry(t *testing.T) {
 	backend, err := BackendByName("wasm")
 	if err != nil || backend.Name() != "wasm" {
 		t.Fatalf("BackendByName(wasm): %v %v", backend, err)
+	}
+}
+
+func TestWASMBackendCrashLocationNamesHelper(t *testing.T) {
+	src := `program wasm_oob_helper
+@ fetch |i:int| int do
+    xs: array[int] = [1]
+    return xs[i]
+$
+
+@ main || do
+    print(fetch(4))
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	module, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runWASM(t, module)
+	if err == nil || !strings.Contains(out+err.Error(), "test.ahoy:4 in fetch") {
+		t.Fatalf("WASM helper crash location = %q (%v)", out, err)
 	}
 }

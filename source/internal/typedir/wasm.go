@@ -24,11 +24,13 @@ func EmitWASM(program *Program) ([]byte, error) {
 	}
 	LowerPhis(program) // WASM uses locals, not phi nodes.
 	g := &wasmGen{
-		program:    program,
-		funcIndex:  map[string]uint32{},
-		funcByName: map[string]*Function{},
-		localIndex: map[*Stmt]uint32{},
-		stringData: map[string]uint32{},
+		program:          program,
+		funcIndex:        map[string]uint32{},
+		funcByName:       map[string]*Function{},
+		localIndex:       map[*Stmt]uint32{},
+		stringData:       map[string]uint32{},
+		locationIndex:    map[wasmLocKey]uint32{},
+		nextStringOffset: uint32(len("array bounds violation") + 6),
 	}
 	// Reserve punctuation strings used by array printing.
 	g.stringData["["] = 0
@@ -116,41 +118,40 @@ type wasmLoop struct {
 }
 
 type wasmGen struct {
-	program       *Program
-	funcIndex     map[string]uint32
-	funcByName    map[string]*Function
-	localIndex    map[*Stmt]uint32
-	stringData    map[string]uint32 // string literal -> memory offset
-	arrayOps      map[Type]map[string]uint32
-	arrayTypes    []Type
-	bodies        [][]byte
-	nextTempLocal uint32
-	localTypes    map[string]Type
-	dictOps       map[Type]map[string]uint32
-	dictKeys      map[Type][]string
-	dictTypes     []Type
-	viewOps       map[Type]map[string]uint32
-	viewTypes     []Type
-	moduleTypes   []wasmFuncType
-	funcTypes     []uint32
-	loops         []wasmLoop
-	locals        []wasmValType
-	bindings      []map[string]uint32
-	code          []byte
-	current       *Function
-	returns       bool
-	deferStmt     *Stmt
-	deferDone     bool
+	program          *Program
+	funcIndex        map[string]uint32
+	funcByName       map[string]*Function
+	localIndex       map[*Stmt]uint32
+	stringData       map[string]uint32 // string literal -> memory offset
+	arrayOps         map[Type]map[string]uint32
+	arrayTypes       []Type
+	bodies           [][]byte
+	nextTempLocal    uint32
+	localTypes       map[string]Type
+	dictOps          map[Type]map[string]uint32
+	dictKeys         map[Type][]string
+	dictTypes        []Type
+	viewOps          map[Type]map[string]uint32
+	viewTypes        []Type
+	moduleTypes      []wasmFuncType
+	funcTypes        []uint32
+	loops            []wasmLoop
+	locals           []wasmValType
+	bindings         []map[string]uint32
+	code             []byte
+	current          *Function
+	returns          bool
+	deferStmt        *Stmt
+	deferDone        bool
+	locations        []wasmLocation
+	locationIndex    map[wasmLocKey]uint32
+	nextStringOffset uint32
 }
 
 func (g *wasmGen) collectStrings(program *Program) {
-	offset := uint32(len("array bounds violation") + 6) // after punctuation and crash text
 	add := func(e *Expr) {
 		if e != nil && e.Kind == ExprLiteral && e.Type == TypeString {
-			if _, ok := g.stringData[e.Value]; !ok {
-				g.stringData[e.Value] = offset
-				offset += uint32(len(e.Value)) + 1
-			}
+			g.internString(e.Value)
 		}
 	}
 	var walkExpr func(*Expr)
@@ -1109,6 +1110,7 @@ func (g *wasmGen) predicate(e *Expr) (wasmValType, error) {
 func (g *wasmGen) stmts(list []Stmt) error {
 	for i := range list {
 		s := &list[i]
+		g.trackLocation(s.Position)
 		switch s.Kind {
 		case StmtDecl:
 			if s.Expr != nil {
@@ -1439,7 +1441,8 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 	mem := []byte{0x01, 0x00, 0x01}
 	out = append(out, wasmSection(5, mem)...)
 
-	// Global section: mutable bump allocator for array backing storage.
+	// Global section: bump allocator for array storage, the active crash
+	// location index and the location table address (see wasm_debug.go).
 	heapStart := uint32(0)
 	for value, offset := range g.stringData {
 		if end := offset + uint32(len(value)); end > heapStart {
@@ -1447,10 +1450,18 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 		}
 	}
 	heapStart = (heapStart + 15) &^ 15
-	var globals []byte
-	globals = append(globals, 0x01, 0x7f, 0x01, 0x41)
-	globals = append(globals, encodeI32(int32(heapStart))...)
-	globals = append(globals, 0x0b)
+	tableOffset := heapStart
+	tableBytes := wasmLocationTableBytes(g.locations)
+	heapStart = (tableOffset + uint32(len(tableBytes)) + 15) &^ 15
+	globals := []byte{0x03}
+	appendGlobal := func(mutable byte, value int32) {
+		globals = append(globals, 0x7f, mutable, 0x41)
+		globals = append(globals, encodeI32(value)...)
+		globals = append(globals, 0x0b)
+	}
+	appendGlobal(0x01, int32(heapStart))   // 0: heap bump allocator
+	appendGlobal(0x01, 0)                  // 1: __ahoy_loc (active index)
+	appendGlobal(0x00, int32(tableOffset)) // 2: __ahoy_loc_table (address)
 	out = append(out, wasmSection(6, globals)...)
 
 	// Export section: export every Ahoy function plus main.
@@ -1460,7 +1471,7 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 		exportNames = append(exportNames, fn.Name)
 	}
 	sort.Strings(exportNames)
-	exports = append(exports, encodeU32(uint32(len(exportNames)+1))...)
+	exports = append(exports, encodeU32(uint32(len(exportNames)+3))...)
 	exports = append(exports, wasmString("memory")...)
 	exports = append(exports, 0x02, 0x00) // memory index 0
 	for _, name := range exportNames {
@@ -1468,6 +1479,10 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 		exports = append(exports, 0x00)
 		exports = append(exports, encodeU32(g.funcIndex[name])...)
 	}
+	exports = append(exports, wasmString("__ahoy_loc")...)
+	exports = append(exports, 0x03, wasmLocGlobal) // global index 1
+	exports = append(exports, wasmString("__ahoy_loc_table")...)
+	exports = append(exports, 0x03, wasmLocTableGlobal) // global index 2
 	out = append(out, wasmSection(7, exports)...)
 
 	// Code section: user functions followed by array helpers.
@@ -1479,15 +1494,19 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 		code = append(code, body...)
 	}
 	out = append(out, wasmSection(10, code)...)
-	// Data section: string literals used by print.
+	// Data section: string literals used by print plus the crash-location table.
 	if len(g.stringData) > 0 {
 		values := make([]string, 0, len(g.stringData))
 		for value := range g.stringData {
 			values = append(values, value)
 		}
 		sort.Strings(values)
+		segments := len(values)
+		if len(tableBytes) > 0 {
+			segments++
+		}
 		var data []byte
-		data = append(data, encodeU32(uint32(len(values)))...)
+		data = append(data, encodeU32(uint32(segments))...)
 		for _, value := range values {
 			data = append(data, 0x00) // memory index
 			data = append(data, 0x41) // i32.const offset
@@ -1495,6 +1514,13 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 			data = append(data, 0x0b) // end init expression
 			data = append(data, encodeU32(uint32(len(value)))...)
 			data = append(data, value...)
+		}
+		if len(tableBytes) > 0 {
+			data = append(data, 0x00, 0x41)
+			data = append(data, encodeI32(int32(tableOffset))...)
+			data = append(data, 0x0b)
+			data = append(data, encodeU32(uint32(len(tableBytes)))...)
+			data = append(data, tableBytes...)
 		}
 		out = append(out, wasmSection(11, data)...)
 	}
