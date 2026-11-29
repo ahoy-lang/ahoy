@@ -206,7 +206,7 @@ Representative results on the development machine:
 | backend | cold codegen / op | allocated / op | allocations / op |
 |---|---:|---:|---:|
 | legacy AST → C | 106.8 ms | 150.0 MB | 0.589 M |
-| typed IR → C11 | 199.3 ms | 149.3 MB | 1.535 M |
+| typed IR → C11 | 199.5 ms | 153.1 MB | 1.322 M |
 
 Typed IR is not claimed to win every cold-codegen benchmark; its advantages are
 strict portability, an explicit verified IR boundary, deterministic output, and
@@ -219,9 +219,10 @@ editor output as a cold build.
 
 The cold emitter uses one whole-IR analysis traversal for arrays, views, dicts,
 function types, jobs, and spawned tasks. Per-emitter caches avoid repeatedly
-quoting source locations, sanitizing identifiers, and spelling C types. A
-bounded output-buffer hint and strict `%s`/`%d`/`%%` formatting fast path reduce
-allocation and formatting overhead on large programs.
+quoting source locations, sanitizing identifiers, and spelling C types. Lowered
+expressions are allocated in stable per-build chunks; a bounded output-buffer
+hint and strict `%s`/`%d`/`%%` formatting fast path reduce allocation and
+formatting overhead on large programs.
 
 ## C11 guarantees
 

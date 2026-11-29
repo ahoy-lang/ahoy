@@ -822,7 +822,21 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		}
 	}
 
-	p.consumeSignatureBodyMarker("a function signature")
+	// An empty body may omit the marker entirely: `@ f || void $`, including
+	// when the `$` sits on the next line.
+	if p.current().Type != TOKEN_END {
+		lookahead := p.pos
+		for lookahead < len(p.tokens) && p.tokens[lookahead].Type == TOKEN_NEWLINE {
+			lookahead++
+		}
+		if lookahead < len(p.tokens) && p.tokens[lookahead].Type == TOKEN_END {
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+		} else {
+			p.consumeSignatureBodyMarker("a function signature")
+		}
+	}
 
 	// Skip newline after the signature marker
 	if p.current().Type == TOKEN_NEWLINE {

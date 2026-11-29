@@ -102,6 +102,7 @@ func FormatSourceWithOptions(source string, options FormatOptions) string {
 	lines = groupSignatureLines(lines)
 	lines = groupStructFieldLines(lines, options)
 	lines = groupLocalDeclarationLines(lines, options)
+	lines = stripEmptyBodyMarker(lines)
 	lines = normaliseMultilineLiterals(lines)
 	lines = expandWideLiterals(lines, options)
 	lines = collapseSwitchArms(lines, options)
@@ -902,6 +903,25 @@ type fFrame struct {
 
 // assignIndent gives every line a nesting level. A line that already carries its
 // own `$` is complete and does not open a block.
+// stripEmptyBodyMarker removes `do` from a function header whose body is
+// empty, since the closing `$` already says everything there is to say.
+// Both `@ f || void do $` and a header followed by a lone `$` are covered.
+func stripEmptyBodyMarker(lines []*fLine) []*fLine {
+	for i, line := range lines {
+		if line.blank || !strings.HasPrefix(strings.TrimSpace(line.text), "@") {
+			continue
+		}
+		text := strings.TrimRight(line.text, " ")
+		if !strings.HasSuffix(text, " do") {
+			continue
+		}
+		if line.selfClosing || (i+1 < len(lines) && lines[i+1].closer) {
+			lines[i].text = strings.TrimSuffix(text, " do")
+		}
+	}
+	return lines
+}
+
 // literalContinuations marks lines that start inside a still-open object or
 // dict literal. Their indentation comes from the source, not the block stack,
 // so a literal expanded over several lines stays stable when formatted again.

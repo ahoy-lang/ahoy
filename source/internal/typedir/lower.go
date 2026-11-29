@@ -56,6 +56,32 @@ type builder struct {
 	scopes          []map[string]Type
 	scopePool       []map[string]Type
 	context         Position
+	exprChunks      []*exprChunk
+}
+
+// exprChunk provides stable storage for lowered expressions. Expressions have
+// program lifetime but are created one at a time during lowering; allocating
+// them in fixed chunks removes hundreds of thousands of tiny GC objects from a
+// large build. Pointers into a chunk stay valid because chunks are never moved
+// or grown.
+const exprChunkSize = 256
+
+type exprChunk struct {
+	values [exprChunkSize]Expr
+	used   int
+}
+
+func (b *builder) newExpr(value Expr) *Expr {
+	n := len(b.exprChunks)
+	if n == 0 || b.exprChunks[n-1].used == len(b.exprChunks[n-1].values) {
+		b.exprChunks = append(b.exprChunks, &exprChunk{})
+		n = len(b.exprChunks)
+	}
+	chunk := b.exprChunks[n-1]
+	expr := &chunk.values[chunk.used]
+	chunk.used++
+	*expr = value
+	return expr
 }
 
 // Build lowers a parsed Ahoy AST into the typed IR.
@@ -1419,7 +1445,7 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 				return nil, b.errorf(node, "void function %q cannot return a value", b.current.Name)
 			}
 			if b.current.Result == TypeString && expr.Type.IsNumeric() {
-				expr = &Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{expr}, Position: b.pos(node)}
+				expr = b.newExpr(Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{expr}, Position: b.pos(node)})
 			}
 			if expr.Type == TypeVoid || !compatible(b.current.Result, expr.Type) {
 				return nil, b.errorf(node, "return type %s does not match function result %s", expr.Type, b.current.Result)
@@ -1512,13 +1538,13 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 					// `a, b := x, y` declares new locals with the inferred RHS types.
 					typ = tempTypes[i]
 					b.declare(target.Value, typ)
-					body = append(body, Stmt{Kind: StmtDecl, Name: target.Value, Type: typ, Expr: zeroLiteral(typ), Position: b.pos(target)})
+					body = append(body, Stmt{Kind: StmtDecl, Name: target.Value, Type: typ, Expr: b.zeroLiteral(typ), Position: b.pos(target)})
 				}
 				if !compatible(typ, tempTypes[i]) {
 					return nil, b.errorf(target, "tuple target %q has type %s, got %s", target.Value, typ, tempTypes[i])
 				}
 				body = append(body, Stmt{Kind: StmtAssign, Name: target.Value, Type: typ,
-					Expr:     &Expr{Kind: ExprVar, Type: tempTypes[i], Value: tempNames[i], Position: b.pos(target)},
+					Expr:     b.newExpr(Expr{Kind: ExprVar, Type: tempTypes[i], Value: tempNames[i], Position: b.pos(target)}),
 					Position: b.pos(target)})
 			}
 			return &Stmt{Kind: StmtBlock, Transparent: true, Body: body, Position: b.pos(node)}, nil
@@ -1673,7 +1699,7 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 				return nil, b.errorf(target, "unsupported grouped local type %q", target.DataType)
 			}
 			b.declare(target.Value, typ)
-			body = append(body, Stmt{Kind: StmtDecl, Name: target.Value, Type: typ, Expr: zeroLiteral(typ), Position: b.pos(target)})
+			body = append(body, Stmt{Kind: StmtDecl, Name: target.Value, Type: typ, Expr: b.zeroLiteral(typ), Position: b.pos(target)})
 			names = append(names, target.Value)
 		}
 		value, err := b.lowerExpr(node.Children[1].Children[0])
@@ -1690,8 +1716,8 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Stmt{Kind: StmtExpr, Expr: &Expr{Kind: ExprCall, Type: TypeVoid,
-			Value: "assert", Args: []*Expr{cond}, Position: b.pos(node)}, Position: b.pos(node)}, nil
+		return &Stmt{Kind: StmtExpr, Expr: b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid,
+			Value: "assert", Args: []*Expr{cond}, Position: b.pos(node)}), Position: b.pos(node)}, nil
 	case ahoy.NODE_FOR_COUNT_LOOP,
 		ahoy.NODE_LABEL_DECLARATION, ahoy.NODE_GOTO_STATEMENT:
 		return nil, b.unsupported(node, "statement")
@@ -1778,12 +1804,12 @@ func (b *builder) lowerSwitchExpr(node *ahoy.ASTNode, expected Type) (*Expr, err
 				continue
 			}
 			fn.Captured = append(fn.Captured, Parameter{Name: local, Type: typ})
-			args = append(args, &Expr{Kind: ExprVar, Type: typ, Value: local, Position: b.pos(node)})
+			args = append(args, b.newExpr(Expr{Kind: ExprVar, Type: typ, Value: local, Position: b.pos(node)}))
 		}
 	}
 	b.program.SwitchExprs = append(b.program.SwitchExprs, fn)
-	return &Expr{Kind: ExprSwitchValue, Type: fn.Result, Value: name,
-		Args: args, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprSwitchValue, Type: fn.Result, Value: name,
+		Args: args, Position: b.pos(node)}), nil
 }
 
 func (b *builder) dotEnum(name string) (string, bool) {
@@ -1830,12 +1856,12 @@ func (b *builder) lowerStringSwitch(node *ahoy.ASTNode, subject *Expr) (*Stmt, e
 			if err != nil {
 				return nil, err
 			}
-			eq := &Expr{Kind: ExprBinary, Type: TypeBool, Value: "is",
-				Args: []*Expr{subject, value}, Position: b.pos(one)}
+			eq := b.newExpr(Expr{Kind: ExprBinary, Type: TypeBool, Value: "is",
+				Args: []*Expr{subject, value}, Position: b.pos(one)})
 			if cond == nil {
 				cond = eq
 			} else {
-				cond = &Expr{Kind: ExprBinary, Type: TypeBool, Value: "or", Args: []*Expr{cond, eq}, Position: b.pos(one)}
+				cond = b.newExpr(Expr{Kind: ExprBinary, Type: TypeBool, Value: "or", Args: []*Expr{cond, eq}, Position: b.pos(one)})
 			}
 		}
 		chain = &Stmt{Kind: StmtIf, Expr: cond, Body: body, Else: fallback, Position: b.pos(arm)}
@@ -1879,11 +1905,11 @@ func (b *builder) lowerSwitch(node *ahoy.ASTNode) (*Stmt, error) {
 				}
 				if one.Type == ahoy.NODE_IDENTIFIER && strings.HasPrefix(one.Value, ".") {
 					if cname, ok := b.dotEnum(one.Value); ok {
-						value = &Expr{Kind: ExprLiteral, Type: TypeInt, Value: cname, Position: b.pos(one)}
+						value = b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt, Value: cname, Position: b.pos(one)})
 					}
 				}
 				if value.Kind == ExprFuncRef || value.Type == TypeReflect {
-					value = &Expr{Kind: ExprLiteral, Type: TypeInt, Value: astPath(one), Position: b.pos(one)}
+					value = b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt, Value: astPath(one), Position: b.pos(one)})
 				}
 				if !compatible(subject.Type, value.Type) {
 					return nil, b.errorf(one, "switch case has type %s, want %s", value.Type, subject.Type)
@@ -1967,47 +1993,47 @@ func (b *builder) lowerExpr(node *ahoy.ASTNode) (*Expr, error) {
 		if !typ.IsNumeric() {
 			return nil, b.errorf(node, "unsupported numeric literal type %q", node.DataType)
 		}
-		return &Expr{Kind: ExprLiteral, Type: typ, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: typ, Value: node.Value, Position: b.pos(node)}), nil
 	case ahoy.NODE_BOOLEAN:
-		return &Expr{Kind: ExprLiteral, Type: TypeBool, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeBool, Value: node.Value, Position: b.pos(node)}), nil
 	case ahoy.NODE_STRING, ahoy.NODE_RAW_STRING:
-		return &Expr{Kind: ExprLiteral, Type: TypeString, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeString, Value: node.Value, Position: b.pos(node)}), nil
 	case ahoy.NODE_CHAR:
-		return &Expr{Kind: ExprLiteral, Type: TypeChar, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeChar, Value: node.Value, Position: b.pos(node)}), nil
 	case ahoy.NODE_IDENTIFIER:
 		if node.Value == "reflect" {
-			return &Expr{Kind: ExprLiteral, Type: TypeReflect, Value: "reflect", Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeReflect, Value: "reflect", Position: b.pos(node)}), nil
 		}
 		if _, isEnum := b.enums[node.Value]; isEnum {
-			return &Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
 		if _, isSum := b.sums[node.Value]; isSum {
-			return &Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
 		if b.contracts[node.Value] {
-			return &Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
 		if _, isStruct := b.structs[node.Value]; isStruct {
-			return &Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
 		if _, isCStruct := b.cstructs[node.Value]; isCStruct {
-			return &Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
 		typ, ok := b.lookup(node.Value)
 		if !ok {
 			trimmed := strings.TrimSpace(node.Value)
 			if len(trimmed) > 0 && trimmed[0] >= 'A' && trimmed[0] <= 'Z' {
 				// Enum/define constants from imported C headers.
-				return &Expr{Kind: ExprLiteral, Type: TypeInt, Value: trimmed, Position: b.pos(node)}, nil
+				return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt, Value: trimmed, Position: b.pos(node)}), nil
 			}
 			if len(trimmed) > 0 {
 				// Imported package function used as a value (thunk).
-				return &Expr{Kind: ExprFuncRef, Type: CStructType("AhoyFn", "AhoyFn"),
-					Value: trimmed, Position: b.pos(node)}, nil
+				return b.newExpr(Expr{Kind: ExprFuncRef, Type: CStructType("AhoyFn", "AhoyFn"),
+					Value: trimmed, Position: b.pos(node)}), nil
 			}
 			return nil, b.errorf(node, "unknown local %q", node.Value)
 		}
-		return &Expr{Kind: ExprVar, Type: typ, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprVar, Type: typ, Value: node.Value, Position: b.pos(node)}), nil
 	case ahoy.NODE_BINARY_OP:
 		return b.lowerBinary(node)
 	case ahoy.NODE_UNARY_OP:
@@ -2038,7 +2064,7 @@ func (b *builder) lowerExpr(node *ahoy.ASTNode) (*Expr, error) {
 		if yes.Type == TypeVoid || no.Type == TypeVoid || !compatible(yes.Type, no.Type) {
 			return nil, b.errorf(node, "ternary branches have incompatible types %s and %s", yes.Type, no.Type)
 		}
-		return &Expr{Kind: ExprTernary, Type: numericResult(yes.Type, no.Type), Args: []*Expr{cond, yes, no}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprTernary, Type: numericResult(yes.Type, no.Type), Args: []*Expr{cond, yes, no}, Position: b.pos(node)}), nil
 	case ahoy.NODE_ARRAY_LITERAL:
 		return b.lowerArrayLiteral(node, TypeVoid)
 	case ahoy.NODE_ARRAY_ACCESS:
@@ -2072,13 +2098,13 @@ func (b *builder) lowerExpr(node *ahoy.ASTNode) (*Expr, error) {
 			if !compatible(subject.Type, candidate.Type) {
 				return nil, b.errorf(candidateNode, "cannot compare %s with %s", subject.Type, candidate.Type)
 			}
-			comparison := &Expr{Kind: ExprBinary, Type: TypeBool, Value: "is",
-				Args: []*Expr{subject, candidate}, Position: b.pos(node)}
+			comparison := b.newExpr(Expr{Kind: ExprBinary, Type: TypeBool, Value: "is",
+				Args: []*Expr{subject, candidate}, Position: b.pos(node)})
 			if result == nil {
 				result = comparison
 			} else {
-				result = &Expr{Kind: ExprBinary, Type: TypeBool, Value: "or",
-					Args: []*Expr{result, comparison}, Position: b.pos(node)}
+				result = b.newExpr(Expr{Kind: ExprBinary, Type: TypeBool, Value: "or",
+					Args: []*Expr{result, comparison}, Position: b.pos(node)})
 			}
 		}
 		return result, nil
@@ -2093,8 +2119,8 @@ func (b *builder) lowerExpr(node *ahoy.ASTNode) (*Expr, error) {
 		if call.Kind != ExprCall {
 			return nil, b.unsupported(node, "spawn target")
 		}
-		return &Expr{Kind: ExprSpawn, Type: call.Type, Value: call.Value,
-			Args: []*Expr{call}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprSpawn, Type: call.Type, Value: call.Value,
+			Args: []*Expr{call}, Position: b.pos(node)}), nil
 	case ahoy.NODE_LAMBDA:
 		return b.lowerLambdaExpr(node, TypeVoid)
 	case ahoy.NODE_STRING_SLICE,
@@ -2118,8 +2144,8 @@ func (b *builder) lowerExprFor(node *ahoy.ASTNode, expected Type) (*Expr, error)
 	}
 	if node.Type == ahoy.NODE_UNARY_OP && node.Value == "&" && expected.IsFunc() &&
 		len(node.Children) == 1 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
-		return &Expr{Kind: ExprFuncRef, Type: expected,
-			Value: node.Children[0].Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprFuncRef, Type: expected,
+			Value: node.Children[0].Value, Position: b.pos(node)}), nil
 	}
 	if node.Type == ahoy.NODE_ARRAY_LITERAL && expected.IsArray() {
 		return b.lowerArrayLiteral(node, expected.Element())
@@ -2134,7 +2160,7 @@ func (b *builder) lowerExprFor(node *ahoy.ASTNode, expected Type) (*Expr, error)
 		return b.lowerBufferCall(node, expected)
 	}
 	if node.Type == ahoy.NODE_NULL_LITERAL && expected.IsPtr() {
-		return &Expr{Kind: ExprLiteral, Type: expected, Value: "NULL", Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: expected, Value: "NULL", Position: b.pos(node)}), nil
 	}
 	if node.Type == ahoy.NODE_CALL && expected.IsValueType() {
 		b.externalHint = expected
@@ -2154,7 +2180,7 @@ func (b *builder) lowerBufferCall(node *ahoy.ASTNode, expected Type) (*Expr, err
 	if size.Type != TypeInt {
 		return nil, b.errorf(node, "buffer size has type %s, want int", size.Type)
 	}
-	return &Expr{Kind: ExprBufferNew, Type: expected, Args: []*Expr{size}, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprBufferNew, Type: expected, Args: []*Expr{size}, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerDictLiteral(node *ahoy.ASTNode, expected Type) (*Expr, error) {
@@ -2197,7 +2223,7 @@ func (b *builder) lowerDictLiteral(node *ahoy.ASTNode, expected Type) (*Expr, er
 		}
 		args = append(args, key, value)
 	}
-	return &Expr{Kind: ExprDictLit, Type: expected, Args: args, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprDictLit, Type: expected, Args: args, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerDictIndex(node *ahoy.ASTNode) (*Expr, error) {
@@ -2217,8 +2243,8 @@ func (b *builder) lowerDictIndex(node *ahoy.ASTNode) (*Expr, error) {
 	if !compatible(keyType, key.Type) {
 		return nil, b.errorf(node, "dictionary key has type %s, want %s", key.Type, keyType)
 	}
-	base := &Expr{Kind: ExprVar, Type: baseType, Value: node.Value, Position: b.pos(node)}
-	return &Expr{Kind: ExprDictIndex, Type: valueType, Args: []*Expr{base, key}, Position: b.pos(node)}, nil
+	base := b.newExpr(Expr{Kind: ExprVar, Type: baseType, Value: node.Value, Position: b.pos(node)})
+	return b.newExpr(Expr{Kind: ExprDictIndex, Type: valueType, Args: []*Expr{base, key}, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerArrayLiteral(node *ahoy.ASTNode, element Type) (*Expr, error) {
@@ -2250,7 +2276,7 @@ func (b *builder) lowerArrayLiteral(node *ahoy.ASTNode, element Type) (*Expr, er
 		}
 		args = append(args, value)
 	}
-	return &Expr{Kind: ExprArrayLit, Type: ArrayType(element), Args: args, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprArrayLit, Type: ArrayType(element), Args: args, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerIndex(node *ahoy.ASTNode) (*Expr, error) {
@@ -2269,7 +2295,7 @@ func (b *builder) lowerIndex(node *ahoy.ASTNode) (*Expr, error) {
 		if !ok || !baseType.IsContainer() {
 			return nil, b.errorf(node, "index on unknown container %q", node.Value)
 		}
-		base = &Expr{Kind: ExprVar, Type: baseType, Value: node.Value, Position: b.pos(node)}
+		base = b.newExpr(Expr{Kind: ExprVar, Type: baseType, Value: node.Value, Position: b.pos(node)})
 	}
 	if !base.Type.IsContainer() {
 		return nil, b.errorf(node, "index on non-container %s", base.Type)
@@ -2285,7 +2311,7 @@ func (b *builder) lowerIndex(node *ahoy.ASTNode) (*Expr, error) {
 	if !numericLike(index.Type) {
 		return nil, b.errorf(node, "array index has type %s, want int", index.Type)
 	}
-	return &Expr{Kind: ExprIndex, Type: base.Type.Element(), Args: []*Expr{base, index}, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprIndex, Type: base.Type.Element(), Args: []*Expr{base, index}, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerLambdaExpr(node *ahoy.ASTNode, expected Type) (*Expr, error) {
@@ -2345,7 +2371,7 @@ func (b *builder) lowerLambdaExpr(node *ahoy.ASTNode, expected Type) (*Expr, err
 	b.program.Lambdas = append(b.program.Lambdas, &Lambda{
 		Name: name, Params: params, Body: body, Result: result,
 	})
-	return &Expr{Kind: ExprLambda, Type: expected, Value: name, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprLambda, Type: expected, Value: name, Position: b.pos(node)}), nil
 }
 
 func substituteExpr(expr *Expr, name string, value *Expr) *Expr {
@@ -2437,8 +2463,8 @@ func (b *builder) lowerContractCall(node *ahoy.ASTNode, receiver *Expr) (*Expr, 
 	if len(cases) == 0 {
 		return nil, b.errorf(node, "no concrete implementation of %q provides %q", def.Name, node.Value)
 	}
-	return &Expr{Kind: ExprContractCall, Type: result, Value: node.Value,
-		Args: args, ContractCases: cases, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprContractCall, Type: result, Value: node.Value,
+		Args: args, ContractCases: cases, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
@@ -2453,10 +2479,10 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if def := b.structs[receiver.Value]; def != nil && def.IsSoa && node.Value == "new" {
 			args := make([]*Expr, 0, len(def.Fields))
 			for _, field := range def.Fields {
-				args = append(args, &Expr{Kind: ExprArrayLit, Type: field.Type, Position: b.pos(node)})
+				args = append(args, b.newExpr(Expr{Kind: ExprArrayLit, Type: field.Type, Position: b.pos(node)}))
 			}
-			return &Expr{Kind: ExprObjectLit, Type: StructType(def.Name), Value: def.Name,
-				Args: args, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprObjectLit, Type: StructType(def.Name), Value: def.Name,
+				Args: args, Position: b.pos(node)}), nil
 		}
 	}
 	if b.program.structIsSoa(receiver.Type) {
@@ -2470,7 +2496,7 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 			if len(callArgs) != 0 {
 				return nil, b.errorf(node, "length takes no arguments")
 			}
-			return &Expr{Kind: ExprSoaLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprSoaLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 		case "push":
 			if len(callArgs) != len(def.Fields) {
 				return nil, b.errorf(node, "push expects %d values, got %d", len(def.Fields), len(callArgs))
@@ -2487,7 +2513,7 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 				}
 				args = append(args, value)
 			}
-			return &Expr{Kind: ExprSoaPush, Type: TypeVoid, Args: args, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprSoaPush, Type: TypeVoid, Args: args, Position: b.pos(node)}), nil
 		}
 	}
 	if receiver.Kind == ExprVar && b.contracts[receiver.Value] && node.Value == "from" {
@@ -2518,8 +2544,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 				def.Implementations = append(def.Implementations, concreteName)
 			}
 		}
-		return &Expr{Kind: ExprContractFrom, Type: ContractType(receiver.Value),
-			Args: []*Expr{value}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprContractFrom, Type: ContractType(receiver.Value),
+			Args: []*Expr{value}, Position: b.pos(node)}), nil
 	}
 	if receiver.Type.IsContract() {
 		return b.lowerContractCall(node, receiver)
@@ -2546,7 +2572,7 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 				}
 				args = append(args, value)
 			}
-			return &Expr{Kind: ExprCall, Type: fn.Result, Value: fn.Name, Args: args, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprCall, Type: fn.Result, Value: fn.Name, Args: args, Position: b.pos(node)}), nil
 		}
 	}
 	if receiver.Kind == ExprVar {
@@ -2563,8 +2589,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if len(callArgs) != len(params) {
 			return nil, b.errorf(node, "function field %q expects %d arguments, got %d", node.Value, len(params), len(callArgs))
 		}
-		callee := &Expr{Kind: ExprMember, Type: ft, Value: node.Value,
-			Args: []*Expr{receiver}, Position: b.pos(node)}
+		callee := b.newExpr(Expr{Kind: ExprMember, Type: ft, Value: node.Value,
+			Args: []*Expr{receiver}, Position: b.pos(node)})
 		args := []*Expr{callee}
 		for i, argNode := range callArgs {
 			value, err := b.lowerExpr(argNode)
@@ -2577,7 +2603,7 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 			}
 			args = append(args, value)
 		}
-		return &Expr{Kind: ExprIndirectCall, Type: result, Args: args, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprIndirectCall, Type: result, Args: args, Position: b.pos(node)}), nil
 	}
 	if receiver.Type == TypeReflect {
 		if len(callArgs) == 0 {
@@ -2590,8 +2616,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		}
 		switch node.Value {
 		case "member_count":
-			return &Expr{Kind: ExprLiteral, Type: TypeInt,
-				Value: strconv.Itoa(len(enum.Members)), Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt,
+				Value: strconv.Itoa(len(enum.Members)), Position: b.pos(node)}), nil
 		case "member_name", "member_index":
 			if len(callArgs) < 2 {
 				return nil, b.errorf(node, "%s needs an index", node.Value)
@@ -2605,9 +2631,9 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 				return nil, b.errorf(node, "invalid reflect index %q", indexExpr.Value)
 			}
 			if node.Value == "member_index" {
-				return &Expr{Kind: ExprLiteral, Type: TypeInt, Value: strconv.Itoa(index), Position: b.pos(node)}, nil
+				return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt, Value: strconv.Itoa(index), Position: b.pos(node)}), nil
 			}
-			return &Expr{Kind: ExprLiteral, Type: TypeString, Value: enum.Members[index], Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeString, Value: enum.Members[index], Position: b.pos(node)}), nil
 		default:
 			return nil, b.errorf(node, "unsupported reflect method %q", node.Value)
 		}
@@ -2646,8 +2672,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 			default:
 				args = append(args, lowered...)
 			}
-			return &Expr{Kind: ExprCall, Type: mapped.result, Value: mapped.name,
-				Args: args, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprCall, Type: mapped.result, Value: mapped.name,
+				Args: args, Position: b.pos(node)}), nil
 		}
 	}
 	if !receiver.Type.IsContainer() && receiver.Type != TypeString {
@@ -2669,8 +2695,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if start.Type != TypeInt || end.Type != TypeInt {
 			return nil, b.errorf(node, "view bounds must be int")
 		}
-		return &Expr{Kind: ExprViewNew, Type: Type("view[" + string(receiver.Type.Element()) + "]"),
-			Args: []*Expr{receiver, start, end}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprViewNew, Type: Type("view[" + string(receiver.Type.Element()) + "]"),
+			Args: []*Expr{receiver, start, end}, Position: b.pos(node)}), nil
 	case "all", "filter", "count_if", "find_index", "find":
 		if len(callArgs) != 1 || callArgs[0].Type != ahoy.NODE_LAMBDA {
 			return nil, b.unsupported(node, "predicate callback (expected a lambda)")
@@ -2691,20 +2717,20 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		case "find":
 			result = receiver.Type.Element()
 		}
-		return &Expr{Kind: ExprPredicate, Type: result, Value: node.Value, Param: param,
-			Args: []*Expr{receiver, body}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprPredicate, Type: result, Value: node.Value, Param: param,
+			Args: []*Expr{receiver, body}, Position: b.pos(node)}), nil
 	case "byte_len":
 		if receiver.Type != TypeString || len(callArgs) != 0 {
 			return nil, b.errorf(node, "byte_len takes no arguments")
 		}
-		return &Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "utf8_len":
 		if receiver.Type != TypeString || len(callArgs) != 0 {
 			return nil, b.errorf(node, "utf8_len takes no arguments")
 		}
-		return &Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_utf8_len",
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_utf8_len",
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "byte_at":
 		if receiver.Type != TypeString || len(callArgs) != 1 {
 			return nil, b.errorf(node, "byte_at expects an index")
@@ -2713,8 +2739,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_at",
-			Args: []*Expr{receiver, index}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_at",
+			Args: []*Expr{receiver, index}, Position: b.pos(node)}), nil
 	case "contains":
 		if receiver.Type != TypeString || len(callArgs) != 1 {
 			return nil, b.errorf(node, "contains expects one string")
@@ -2723,14 +2749,14 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprCall, Type: TypeBool, Value: "ahoy_string_contains",
-			Args: []*Expr{receiver, piece}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeBool, Value: "ahoy_string_contains",
+			Args: []*Expr{receiver, piece}, Position: b.pos(node)}), nil
 	case "dupe":
 		if receiver.Type != TypeString || len(callArgs) != 0 {
 			return nil, b.errorf(node, "dupe takes no arguments")
 		}
-		return &Expr{Kind: ExprCall, Type: TypeString, Value: "ahoy_string_dup",
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeString, Value: "ahoy_string_dup",
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "insert_at":
 		if receiver.Type != TypeString || len(callArgs) != 2 {
 			return nil, b.errorf(node, "insert_at expects an index and a codepoint")
@@ -2743,8 +2769,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprCall, Type: TypeString, Value: "ahoy_string_insert_at",
-			Args: []*Expr{receiver, index, ch}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeString, Value: "ahoy_string_insert_at",
+			Args: []*Expr{receiver, index, ch}, Position: b.pos(node)}), nil
 	case "replace", "prefix", "byte_slice", "delete_range":
 		want := 1
 		cname := "ahoy_string_prefix"
@@ -2765,13 +2791,13 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 			}
 			args = append(args, value)
 		}
-		return &Expr{Kind: ExprCall, Type: TypeString, Value: cname, Args: args, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeString, Value: cname, Args: args, Position: b.pos(node)}), nil
 	case "strip", "trim":
 		if receiver.Type != TypeString || len(callArgs) != 0 {
 			return nil, b.errorf(node, "%s takes no arguments", node.Value)
 		}
-		return &Expr{Kind: ExprCall, Type: TypeString, Value: "ahoy_string_trim",
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeString, Value: "ahoy_string_trim",
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "split":
 		if receiver.Type != TypeString || len(callArgs) != 1 {
 			return nil, b.errorf(node, "split expects one separator")
@@ -2780,13 +2806,13 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprCall, Type: Type("array[string]"), Value: "ahoy_string_split",
-			Args: []*Expr{receiver, sep}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: Type("array[string]"), Value: "ahoy_string_split",
+			Args: []*Expr{receiver, sep}, Position: b.pos(node)}), nil
 	case "lower", "upper":
 		if receiver.Type != TypeString || len(callArgs) != 0 {
 			return nil, b.errorf(node, "unsupported %s call", node.Value)
 		}
-		return &Expr{Kind: ExprCall, Type: TypeString, Value: node.Value, Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeString, Value: node.Value, Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "has":
 		if len(callArgs) != 1 {
 			return nil, b.errorf(node, "has expects one value")
@@ -2795,18 +2821,18 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprArrayHas, Type: TypeBool, Value: string(receiver.Type),
-			Args: []*Expr{receiver, value}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprArrayHas, Type: TypeBool, Value: string(receiver.Type),
+			Args: []*Expr{receiver, value}, Position: b.pos(node)}), nil
 	case "pop":
 		if len(callArgs) != 0 {
 			return nil, b.errorf(node, "pop takes no arguments")
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: "pop", Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "pop", Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "clear":
 		if len(callArgs) != 0 {
 			return nil, b.errorf(node, "clear takes no arguments")
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: "clear", Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "clear", Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "map":
 		if len(callArgs) != 1 || callArgs[0].Type != ahoy.NODE_LAMBDA {
 			return nil, b.unsupported(node, "map callback (expected a lambda)")
@@ -2815,8 +2841,8 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprMap, Type: ArrayType(body.Type), Value: param,
-			Args: []*Expr{receiver, body}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprMap, Type: ArrayType(body.Type), Value: param,
+			Args: []*Expr{receiver, body}, Position: b.pos(node)}), nil
 	case "any":
 		if len(callArgs) != 1 || callArgs[0].Type != ahoy.NODE_LAMBDA {
 			return nil, b.unsupported(node, "any callback (expected a lambda)")
@@ -2828,17 +2854,17 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if body.Type != TypeBool {
 			return nil, b.errorf(callArgs[0], "any predicate has type %s, want bool", body.Type)
 		}
-		return &Expr{Kind: ExprAny, Type: TypeBool, Value: param,
-			Args: []*Expr{receiver, body}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprAny, Type: TypeBool, Value: param,
+			Args: []*Expr{receiver, body}, Position: b.pos(node)}), nil
 	case "length":
 		if len(callArgs) != 0 {
 			return nil, b.errorf(node, "length takes no arguments")
 		}
 		if receiver.Type == TypeString {
-			return &Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
-				Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
+				Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 		}
-		return &Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	case "push":
 		if len(callArgs) != 1 {
 			return nil, b.errorf(node, "push takes one argument")
@@ -2851,7 +2877,7 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 		if !compatible(receiver.Type.Element(), value.Type) {
 			return nil, b.errorf(node, "push value has type %s, want %s", value.Type, receiver.Type.Element())
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: "push", Args: []*Expr{receiver, value}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "push", Args: []*Expr{receiver, value}, Position: b.pos(node)}), nil
 	default:
 		return nil, b.unsupported(node, fmt.Sprintf("array method %q", node.Value))
 	}
@@ -2873,11 +2899,11 @@ func (b *builder) lowerObjectLiteral(node *ahoy.ASTNode) (*Expr, error) {
 				args = append(args, value)
 				names = append(names, property.Value)
 			}
-			return &Expr{Kind: ExprObjectLit, Type: CStructType(cdef.Name, cdef.CType), Value: cdef.Name,
-				Args: args, FieldNames: names, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprObjectLit, Type: CStructType(cdef.Name, cdef.CType), Value: cdef.Name,
+				Args: args, FieldNames: names, Position: b.pos(node)}), nil
 		}
-		return &Expr{Kind: ExprObjectLit, Type: CStructType(cdef.Name, cdef.CType), Value: cdef.Name,
-			Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprObjectLit, Type: CStructType(cdef.Name, cdef.CType), Value: cdef.Name,
+			Position: b.pos(node)}), nil
 	}
 	def, ok := b.structs[node.Value]
 	if !ok {
@@ -2915,18 +2941,18 @@ func (b *builder) lowerObjectLiteral(node *ahoy.ASTNode) (*Expr, error) {
 			if field.Default != nil {
 				value = field.Default
 			} else if field.Type.IsDict() {
-				value = &Expr{Kind: ExprDictLit, Type: field.Type, Position: b.pos(node)}
+				value = b.newExpr(Expr{Kind: ExprDictLit, Type: field.Type, Position: b.pos(node)})
 			} else if field.Type.IsArray() || field.Type.IsBuffer() {
 				// Legacy gives every container field a fresh empty container
 				// in a struct literal, rather than a NULL slot.
-				value = &Expr{Kind: ExprArrayLit, Type: field.Type, Position: b.pos(node)}
+				value = b.newExpr(Expr{Kind: ExprArrayLit, Type: field.Type, Position: b.pos(node)})
 			} else {
-				value = zeroLiteral(field.Type)
+				value = b.zeroLiteral(field.Type)
 			}
 		}
 		args = append(args, value)
 	}
-	return &Expr{Kind: ExprObjectLit, Type: StructType(def.Name), Value: def.Name, Args: args, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprObjectLit, Type: StructType(def.Name), Value: def.Name, Args: args, Position: b.pos(node)}), nil
 }
 
 // resolveFuncType resolves plain named types inside a function signature to
@@ -2992,56 +3018,56 @@ func (b *builder) lowerMember(node *ahoy.ASTNode) (*Expr, error) {
 	if receiver.Type.IsPtr() {
 		memberType, ok := b.lookupStructField(receiver.Type.PtrElem(), node.Value)
 		if ok {
-			return &Expr{Kind: ExprMember, Type: memberType, Value: node.Value,
-				Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprMember, Type: memberType, Value: node.Value,
+				Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 		}
 	}
 	if receiver.Kind == ExprLiteral && receiver.Type == TypeInt && len(receiver.Value) > 0 &&
 		receiver.Value[0] >= 'A' && receiver.Value[0] <= 'Z' {
 		// C enum constants are spelled Outer_member in generated C.
-		return &Expr{Kind: ExprLiteral, Type: TypeInt,
-			Value: receiver.Value + "_" + node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt,
+			Value: receiver.Value + "_" + node.Value, Position: b.pos(node)}), nil
 	}
 	if receiver.Kind == ExprVar {
 		if enum, ok := b.enums[receiver.Value]; ok {
 			for i, member := range enum.Members {
 				if member == node.Value {
-					return &Expr{Kind: ExprLiteral, Type: TypeInt,
-						Value: strconv.Itoa(i), Position: b.pos(node)}, nil
+					return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt,
+						Value: strconv.Itoa(i), Position: b.pos(node)}), nil
 				}
 			}
 			return nil, b.errorf(node, "enum %q has no member %q", enum.Name, node.Value)
 		}
 	}
 	if receiver.Type == TypeString && node.Value == "length" {
-		return &Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	}
 	if receiver.Type == TypeInt {
 		// Field of an imported C struct whose type was lost; the generated C
 		// still sees the real struct type, so pass the access through.
-		return &Expr{Kind: ExprMember, Type: TypeInt, Value: node.Value,
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprMember, Type: TypeInt, Value: node.Value,
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	}
 	if receiver.Type.IsCStruct() {
 		if cdef := b.cstructs[receiver.Type.CStructName()]; cdef != nil {
 			for _, field := range cdef.Fields {
 				if field.Name == node.Value {
-					return &Expr{Kind: ExprMember, Type: field.Type, Value: field.Name,
-						Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+					return b.newExpr(Expr{Kind: ExprMember, Type: field.Type, Value: field.Name,
+						Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 				}
 			}
 		}
 		// Imported C struct fields are not always parsed; treat unknown
 		// fields as opaque integers, matching legacy's pointer-sized slots.
-		return &Expr{Kind: ExprMember, Type: TypeInt, Value: node.Value,
-			Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprMember, Type: TypeInt, Value: node.Value,
+			Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	}
 	if receiver.Type.IsContainer() && node.Value == "length" {
-		return &Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	}
 	if receiver.Type.IsDict() && (node.Value == "length" || node.Value == "size") {
-		return &Expr{Kind: ExprDictLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprDictLen, Type: TypeInt, Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 	}
 	if !receiver.Type.IsStruct() {
 		return nil, b.errorf(node, "member %q on non-struct %s", node.Value, receiver.Type)
@@ -3052,8 +3078,8 @@ func (b *builder) lowerMember(node *ahoy.ASTNode) (*Expr, error) {
 	}
 	for _, field := range def.Fields {
 		if field.Name == node.Value {
-			return &Expr{Kind: ExprMember, Type: field.Type, Value: field.Name,
-				Args: []*Expr{receiver}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprMember, Type: field.Type, Value: field.Name,
+				Args: []*Expr{receiver}, Position: b.pos(node)}), nil
 		}
 	}
 	return nil, b.errorf(node, "struct %q has no field %q", def.Name, node.Value)
@@ -3066,7 +3092,7 @@ func (b *builder) lowerMember(node *ahoy.ASTNode) (*Expr, error) {
 func (b *builder) lowerFString(node *ahoy.ASTNode) (*Expr, error) {
 	pieces := node.Children
 	if len(pieces) == 0 {
-		return &Expr{Kind: ExprLiteral, Type: TypeString, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeString, Value: node.Value, Position: b.pos(node)}), nil
 	}
 	var result *Expr
 	for _, piece := range pieces {
@@ -3078,18 +3104,18 @@ func (b *builder) lowerFString(node *ahoy.ASTNode) (*Expr, error) {
 			return nil, b.errorf(piece, "cannot interpolate a void value")
 		}
 		if value.Type != TypeString {
-			value = &Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{value}, Position: b.pos(piece)}
+			value = b.newExpr(Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{value}, Position: b.pos(piece)})
 		}
 		if result == nil {
 			result = value
 			continue
 		}
-		result = &Expr{Kind: ExprBinary, Type: TypeString, Value: "+", Args: []*Expr{result, value}, Position: b.pos(node)}
+		result = b.newExpr(Expr{Kind: ExprBinary, Type: TypeString, Value: "+", Args: []*Expr{result, value}, Position: b.pos(node)})
 	}
 	return result, nil
 }
 
-func zeroLiteral(typ Type) *Expr {
+func (b *builder) zeroLiteral(typ Type) *Expr {
 	value := "0"
 	switch {
 	case typ == TypeString:
@@ -3099,7 +3125,7 @@ func zeroLiteral(typ Type) *Expr {
 	case typ.IsFloat():
 		value = "0.0"
 	}
-	return &Expr{Kind: ExprLiteral, Type: typ, Value: value}
+	return b.newExpr(Expr{Kind: ExprLiteral, Type: typ, Value: value})
 }
 
 func (b *builder) lowerSumConstructor(node *ahoy.ASTNode, def *SumDef) (*Expr, error) {
@@ -3142,18 +3168,18 @@ func (b *builder) lowerSumConstructor(node *ahoy.ASTNode, def *SumDef) (*Expr, e
 	args := make([]*Expr, 0, len(structDef.Fields))
 	for _, field := range structDef.Fields {
 		if field.Name == "kind" {
-			args = append(args, &Expr{Kind: ExprLiteral, Type: TypeInt,
-				Value: strconv.Itoa(variantIndex), Position: b.pos(node)})
+			args = append(args, b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt,
+				Value: strconv.Itoa(variantIndex), Position: b.pos(node)}))
 			continue
 		}
 		if value, ok := values[field.Name]; ok {
 			args = append(args, value)
 		} else {
-			args = append(args, zeroLiteral(field.Type))
+			args = append(args, b.zeroLiteral(field.Type))
 		}
 	}
-	return &Expr{Kind: ExprObjectLit, Type: StructType(def.Name), Value: def.Name,
-		Args: args, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprObjectLit, Type: StructType(def.Name), Value: def.Name,
+		Args: args, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerBinary(node *ahoy.ASTNode) (*Expr, error) {
@@ -3175,14 +3201,14 @@ func (b *builder) lowerBinary(node *ahoy.ASTNode) (*Expr, error) {
 	result := TypeBool
 	if op == "is" || op == "is not" || op == "==" || op == "!=" {
 		if left.Kind == ExprFuncRef && right.Type.IsFunc() {
-			left = &Expr{Kind: ExprFuncRef, Type: right.Type, Value: left.Value, Position: left.Position}
+			left = b.newExpr(Expr{Kind: ExprFuncRef, Type: right.Type, Value: left.Value, Position: left.Position})
 		}
 		if right.Kind == ExprFuncRef && left.Type.IsFunc() {
-			right = &Expr{Kind: ExprFuncRef, Type: left.Type, Value: right.Value, Position: right.Position}
+			right = b.newExpr(Expr{Kind: ExprFuncRef, Type: left.Type, Value: right.Value, Position: right.Position})
 		}
 	}
 	if op == "+" && (left.Type == TypeString || right.Type == TypeString) {
-		return &Expr{Kind: ExprBinary, Type: TypeString, Value: op, Args: []*Expr{left, right}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprBinary, Type: TypeString, Value: op, Args: []*Expr{left, right}, Position: b.pos(node)}), nil
 	}
 	switch op {
 	case "+", "-", "*", "/", "%", "**":
@@ -3215,7 +3241,7 @@ func (b *builder) lowerBinary(node *ahoy.ASTNode) (*Expr, error) {
 	default:
 		return nil, b.unsupported(node, fmt.Sprintf("binary operator %q", op))
 	}
-	return &Expr{Kind: ExprBinary, Type: result, Value: op, Args: []*Expr{left, right}, Position: b.pos(node)}, nil
+	return b.newExpr(Expr{Kind: ExprBinary, Type: result, Value: op, Args: []*Expr{left, right}, Position: b.pos(node)}), nil
 }
 
 func (b *builder) lowerUnary(node *ahoy.ASTNode) (*Expr, error) {
@@ -3230,12 +3256,12 @@ func (b *builder) lowerUnary(node *ahoy.ASTNode) (*Expr, error) {
 		name := node.Children[0].Value
 		_, isCFunc := b.cCFuncs[normCFuncName(name)]
 		if _, isFunc := b.funcs[name]; isFunc || isCFunc {
-			return &Expr{Kind: ExprFuncRef, Type: CStructType("AhoyFn", "AhoyFn"),
-				Value: name, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprFuncRef, Type: CStructType("AhoyFn", "AhoyFn"),
+				Value: name, Position: b.pos(node)}), nil
 		}
 		if typ, ok := b.lookup(name); ok && typ.IsValueType() {
-			return &Expr{Kind: ExprAddrOf, Type: PtrType(typ),
-				Args: []*Expr{arg}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprAddrOf, Type: PtrType(typ),
+				Args: []*Expr{arg}, Position: b.pos(node)}), nil
 		}
 	}
 	switch node.Value {
@@ -3243,17 +3269,17 @@ func (b *builder) lowerUnary(node *ahoy.ASTNode) (*Expr, error) {
 		if arg.Type != TypeBool && !arg.Type.IsNumeric() && !arg.Type.IsPtr() && !isOpaque(arg.Type) {
 			return nil, b.errorf(node, "not needs bool, got %s", arg.Type)
 		}
-		return &Expr{Kind: ExprUnary, Type: TypeBool, Value: "not", Args: []*Expr{arg}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprUnary, Type: TypeBool, Value: "not", Args: []*Expr{arg}, Position: b.pos(node)}), nil
 	case "-", "+":
 		if !arg.Type.IsNumeric() {
 			return nil, b.errorf(node, "unary %s needs a numeric operand", node.Value)
 		}
-		return &Expr{Kind: ExprUnary, Type: arg.Type, Value: node.Value, Args: []*Expr{arg}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprUnary, Type: arg.Type, Value: node.Value, Args: []*Expr{arg}, Position: b.pos(node)}), nil
 	case "bnot":
 		if !arg.Type.IsInteger() {
 			return nil, b.errorf(node, "bnot needs an integer operand")
 		}
-		return &Expr{Kind: ExprUnary, Type: arg.Type, Value: "bnot", Args: []*Expr{arg}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprUnary, Type: arg.Type, Value: "bnot", Args: []*Expr{arg}, Position: b.pos(node)}), nil
 	default:
 		return nil, b.unsupported(node, fmt.Sprintf("unary operator %q", node.Value))
 	}
@@ -3272,13 +3298,13 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 			}
 			args = append(args, expr)
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: "print", Args: args, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "print", Args: args, Position: b.pos(node)}), nil
 	}
 	if node.Value == "ahoy_task_count" {
-		return &Expr{Kind: ExprCall, Type: TypeInt, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 	}
 	if node.Value == "ahoy_tasks" {
-		return &Expr{Kind: ExprCall, Type: TypeString, Value: node.Value, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeString, Value: node.Value, Position: b.pos(node)}), nil
 	}
 	if node.Value == "sleep" {
 		if len(node.Children) != 1 {
@@ -3291,7 +3317,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 		if value.Type != TypeInt {
 			return nil, b.errorf(node, "sleep expects int milliseconds, got %s", value.Type)
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: "sleep", Args: []*Expr{value}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "sleep", Args: []*Expr{value}, Position: b.pos(node)}), nil
 	}
 	if node.Value == "ahoy_wait" {
 		args := make([]*Expr, 0, len(node.Children))
@@ -3305,7 +3331,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 			}
 			args = append(args, value)
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: node.Value, Args: args, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: node.Value, Args: args, Position: b.pos(node)}), nil
 	}
 	if node.Value == "grow" && len(node.Children) == 2 {
 		base, err := b.lowerExpr(node.Children[0])
@@ -3319,8 +3345,8 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 		if !base.Type.IsContainer() {
 			return nil, b.errorf(node, "grow expects a buffer, got %s", base.Type)
 		}
-		return &Expr{Kind: ExprGrow, Type: base.Type,
-			Args: []*Expr{base, size}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprGrow, Type: base.Type,
+			Args: []*Expr{base, size}, Position: b.pos(node)}), nil
 	}
 	if hint, ok := map[string]Type{
 		"fs_list": ArrayType(TypeString), "fs_read_text": TypeString,
@@ -3349,7 +3375,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 			b.importedFuncs[node.Value] = true
 			b.program.Functions = append(b.program.Functions, fn)
 		}
-		return &Expr{Kind: ExprCall, Type: hint, Value: node.Value, Args: args, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: hint, Value: node.Value, Args: args, Position: b.pos(node)}), nil
 	}
 	if node.Value == "free" {
 		if len(node.Children) != 1 {
@@ -3359,7 +3385,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{Kind: ExprCall, Type: TypeVoid, Value: "free", Args: []*Expr{value}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "free", Args: []*Expr{value}, Position: b.pos(node)}), nil
 	}
 	if node.Value == "len" {
 		if len(node.Children) != 1 {
@@ -3370,13 +3396,13 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 			return nil, err
 		}
 		if base.Type == TypeString {
-			return &Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
-				Args: []*Expr{base}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "ahoy_string_byte_len",
+				Args: []*Expr{base}, Position: b.pos(node)}), nil
 		}
 		if !base.Type.IsContainer() {
 			return nil, b.errorf(node, "len expects an array, buffer, or view, got %s", base.Type)
 		}
-		return &Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{base}, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{base}, Position: b.pos(node)}), nil
 	}
 	if node.Value == "buffer" || node.Value == "buffer_int" {
 		expected := Type("buffer[f32]")
@@ -3436,7 +3462,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 			}
 			args = append(args, value)
 		}
-		return &Expr{Kind: ExprIndirectCall, Type: result, Args: args, Position: b.pos(node)}, nil
+		return b.newExpr(Expr{Kind: ExprIndirectCall, Type: result, Args: args, Position: b.pos(node)}), nil
 	}
 	if len(node.Children) == 1 {
 		if castType, err := normalizeType(node.Value); err == nil && castType.IsValueType() {
@@ -3445,9 +3471,9 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 				return nil, err
 			}
 			if castType == TypeString && value.Type != TypeString {
-				value = &Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{value}, Position: b.pos(node)}
+				value = b.newExpr(Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{value}, Position: b.pos(node)})
 			}
-			return &Expr{Kind: ExprCast, Type: castType, Args: []*Expr{value}, Position: b.pos(node)}, nil
+			return b.newExpr(Expr{Kind: ExprCast, Type: castType, Args: []*Expr{value}, Position: b.pos(node)}), nil
 		}
 	}
 	fn, ok := b.funcs[node.Value]
@@ -3554,8 +3580,8 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 		}
 		args = append(args, expr)
 	}
-	b.applyCalleeAliases(&Expr{Kind: ExprCall, Type: fn.Result, Value: fn.Name, Args: args, Position: b.pos(node)})
-	return &Expr{Kind: ExprCall, Type: fn.Result, Value: fn.Name, Args: args, Position: b.pos(node)}, nil
+	b.applyCalleeAliases(b.newExpr(Expr{Kind: ExprCall, Type: fn.Result, Value: fn.Name, Args: args, Position: b.pos(node)}))
+	return b.newExpr(Expr{Kind: ExprCall, Type: fn.Result, Value: fn.Name, Args: args, Position: b.pos(node)}), nil
 }
 
 func coerceExpected(expr *Expr, expected Type) *Expr {
