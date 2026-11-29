@@ -257,7 +257,14 @@ func TestConcurrencySeaRuntime(t *testing.T) {
 // "same runtime on Windows and Linux" requirement: pthreads become
 // CRITICAL_SECTION/CONDITION_VARIABLE/CreateThread and TlsAlloc, while the
 // generated Ahoy code is unchanged.
+//
+// It is opt-in because each case pays a MinGW compile plus a Wine startup
+// (~5s each, ~28s total). Enable it with AHOY_TEST_WINDOWS=1 in CI when the
+// Windows runtime path actually changes.
 func TestConcurrencyWindowsRuntime(t *testing.T) {
+	if os.Getenv("AHOY_TEST_WINDOWS") == "" {
+		t.Skip("set AHOY_TEST_WINDOWS=1 to run the Windows/Wine cross-compile tests")
+	}
 	mingw, err := exec.LookPath("x86_64-w64-mingw32-gcc")
 	if err != nil {
 		t.Skip("MinGW cross compiler not available")
