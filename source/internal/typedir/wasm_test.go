@@ -15,10 +15,12 @@ const out = [];
 const imports = { env: {
   print_i32: (v) => out.push(String(v)),
   print_f64: (v) => out.push(String(v)),
-  print_bool: (v) => out.push(v ? "true" : "false")
+  print_bool: (v) => out.push(v ? "true" : "false"),
+  print_str: (ptr, len) => out.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len)))
 }};
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod, imports);
+const memory = inst.exports.memory;
 inst.exports.main();
 process.stdout.write(out.join("\n") + "\n");
 `
@@ -64,6 +66,7 @@ $
         print(0)
     $
     print(true)
+    print("wasm strings")
 $
 `
 	program, err := lowerForTest(t, src)
@@ -82,7 +85,7 @@ $
 	if err != nil {
 		t.Fatalf("node failed: %v (%q)", err, got)
 	}
-	want := "42\n43\n0\n1\n2\n1\ntrue\n"
+	want := "42\n43\n0\n1\n2\n1\ntrue\nwasm strings\n"
 	if got != want {
 		t.Fatalf("WASM output %q, want %q", got, want)
 	}

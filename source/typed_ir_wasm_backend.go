@@ -20,10 +20,12 @@ const lines = [];
 const imports = { env: {
   print_i32: (v) => lines.push(String(v)),
   print_f64: (v) => lines.push(String(v)),
-  print_bool: (v) => lines.push(v ? "true" : "false")
+  print_bool: (v) => lines.push(v ? "true" : "false"),
+  print_str: (ptr, len) => lines.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len)))
 }};
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod, imports);
+const memory = inst.exports.memory;
 inst.exports.main();
 process.stdout.write(lines.join("\n") + "\n");
 `

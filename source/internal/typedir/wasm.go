@@ -27,18 +27,21 @@ func EmitWASM(program *Program) ([]byte, error) {
 		funcIndex:  map[string]uint32{},
 		funcByName: map[string]*Function{},
 		localIndex: map[*Stmt]uint32{},
+		stringData: map[string]uint32{},
 	}
+	g.collectStrings(program)
 	// Function indices include the three imported print helpers.
 	for i, fn := range program.Functions {
 		if fn.External {
 			return nil, &Error{Pos: fn.Position, Msg: "WASM backend does not support external functions"}
 		}
 		g.funcByName[fn.Name] = fn
-		g.funcIndex[fn.Name] = uint32(i + 3)
+		g.funcIndex[fn.Name] = uint32(i + 4)
 	}
-	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32}, results: nil}) // print_i32
-	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmF64}, results: nil}) // print_f64
-	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32}, results: nil}) // print_bool
+	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32}, results: nil})          // print_i32
+	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmF64}, results: nil})          // print_f64
+	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32}, results: nil})          // print_bool
+	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32, wasmI32}, results: nil}) // print_str(ptr, len)
 
 	var bodies [][]byte
 	for _, fn := range program.Functions {
@@ -90,6 +93,7 @@ type wasmGen struct {
 	funcIndex   map[string]uint32
 	funcByName  map[string]*Function
 	localIndex  map[*Stmt]uint32
+	stringData  map[string]uint32 // string literal -> memory offset
 	moduleTypes []wasmFuncType
 	funcTypes   []uint32
 	loops       []wasmLoop
@@ -100,6 +104,56 @@ type wasmGen struct {
 	returns     bool
 	deferStmt   *Stmt
 	deferDone   bool
+}
+
+func (g *wasmGen) collectStrings(program *Program) {
+	offset := uint32(0)
+	add := func(e *Expr) {
+		if e != nil && e.Kind == ExprLiteral && e.Type == TypeString {
+			if _, ok := g.stringData[e.Value]; !ok {
+				g.stringData[e.Value] = offset
+				offset += uint32(len(e.Value)) + 1
+			}
+		}
+	}
+	var walkExpr func(*Expr)
+	walkExpr = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		add(e)
+		for _, arg := range e.Args {
+			walkExpr(arg)
+		}
+	}
+	var walkStmts func([]Stmt)
+	walkStmts = func(list []Stmt) {
+		for i := range list {
+			s := &list[i]
+			walkExpr(s.Expr)
+			walkExpr(s.Index)
+			walkExpr(s.Base)
+			walkExpr(s.End)
+			for _, r := range s.Results {
+				walkExpr(r)
+			}
+			for i := range s.Cases {
+				for _, v := range s.Cases[i].Values {
+					walkExpr(v)
+				}
+				walkStmts(s.Cases[i].Body)
+			}
+			walkStmts(s.Body)
+			walkStmts(s.Else)
+		}
+	}
+	for _, fn := range program.Functions {
+		for _, p := range fn.Params {
+			walkExpr(p.Default)
+		}
+		walkStmts(fn.Body)
+		walkStmts(fn.Defers)
+	}
 }
 
 func (g *wasmGen) unsupported(pos Position, what string) error {
@@ -151,6 +205,19 @@ func (g *wasmGen) f64(v float64) {
 	var tmp [8]byte
 	binary.LittleEndian.PutUint64(tmp[:], math.Float64bits(v))
 	g.code = append(g.code, tmp[:]...)
+}
+
+func encodeI32(v int32) []byte {
+	var out []byte
+	for {
+		b := byte(v) & 0x7f
+		sign := b&0x40 != 0
+		v >>= 7
+		if (v == 0 && !sign) || (v == -1 && sign) {
+			return append(out, b)
+		}
+		out = append(out, b|0x80)
+	}
 }
 
 func wasmString(s string) []byte {
@@ -500,6 +567,19 @@ func (g *wasmGen) binary(e *Expr) (wasmValType, error) {
 func (g *wasmGen) call(e *Expr) (wasmValType, error) {
 	if e.Value == "print" || e.Value == "ahoy" {
 		for _, arg := range e.Args {
+			if arg.Kind == ExprLiteral && arg.Type == TypeString {
+				offset, ok := g.stringData[arg.Value]
+				if !ok {
+					return 0, g.unsupported(e.Position, "string literal")
+				}
+				g.op(0x41)
+				g.i32(int32(offset))
+				g.op(0x41)
+				g.i32(int32(len(arg.Value)))
+				g.op(0x10)
+				g.u32(3)
+				continue
+			}
 			t, err := g.expr(arg)
 			if err != nil {
 				return 0, err
@@ -748,8 +828,8 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 
 	// Import section: three host print helpers.
 	var imports []byte
-	imports = append(imports, encodeU32(3)...)
-	for i, name := range []string{"print_i32", "print_f64", "print_bool"} {
+	imports = append(imports, encodeU32(4)...)
+	for i, name := range []string{"print_i32", "print_f64", "print_bool", "print_str"} {
 		imports = append(imports, wasmString("env")...)
 		imports = append(imports, wasmString(name)...)
 		imports = append(imports, 0x00, byte(i))
@@ -775,7 +855,9 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 		exportNames = append(exportNames, fn.Name)
 	}
 	sort.Strings(exportNames)
-	exports = append(exports, encodeU32(uint32(len(exportNames)))...)
+	exports = append(exports, encodeU32(uint32(len(exportNames)+1))...)
+	exports = append(exports, wasmString("memory")...)
+	exports = append(exports, 0x02, 0x00) // memory index 0
 	for _, name := range exportNames {
 		exports = append(exports, wasmString(name)...)
 		exports = append(exports, 0x00)
@@ -791,6 +873,26 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 		code = append(code, body...)
 	}
 	out = append(out, wasmSection(10, code)...)
+	// Data section: string literals used by print.
+	if len(g.stringData) > 0 {
+		values := make([]string, 0, len(g.stringData))
+		for value := range g.stringData {
+			values = append(values, value)
+		}
+		sort.Strings(values)
+		var data []byte
+		data = append(data, encodeU32(uint32(len(values)))...)
+		for _, value := range values {
+			data = append(data, 0x00) // memory index
+			data = append(data, 0x41) // i32.const offset
+			data = append(data, encodeI32(int32(g.stringData[value]))...)
+			data = append(data, 0x0b) // end init expression
+			data = append(data, encodeU32(uint32(len(value)))...)
+			data = append(data, value...)
+		}
+		out = append(out, wasmSection(11, data)...)
+	}
+
 	return out
 }
 

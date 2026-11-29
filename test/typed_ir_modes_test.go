@@ -104,6 +104,7 @@ func TestTypedIRWASMBackendRuns(t *testing.T) {
 @ main || do
     x: int = 6 * 7
     print(x)
+    print("wasm cli")
 $
 `), 0o644); err != nil {
 		t.Fatal(err)
@@ -118,7 +119,7 @@ $
 	if err != nil {
 		t.Fatalf("-typed-ir-backend=wasm failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "42") {
+	if !strings.Contains(string(out), "42") || !strings.Contains(string(out), "wasm cli") {
 		t.Fatalf("WASM output = %q", out)
 	}
 }
