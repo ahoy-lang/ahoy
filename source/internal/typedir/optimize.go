@@ -485,6 +485,9 @@ func (o *optimizer) crossBlockDeadStores(fn *Function, info *ssaInfo) {
 	walk = func(list []Stmt) {
 		for i := range list {
 			s := &list[i]
+			if s.Kind == StmtAssign && s.Name != "" && (s.Member != "" || s.Index != nil || s.Lvalue) {
+				reads[s.Name]++
+			}
 			collect(s.Expr)
 			collect(s.Index)
 			collect(s.Base)
@@ -566,23 +569,62 @@ func (o *optimizer) eliminateDeadStores(fn *Function, info *ssaInfo) {
 			collectReads(arg, reads)
 		}
 	}
+	var collectStmtReads func(*Stmt, map[string]bool)
+	collectStmtReads = func(s *Stmt, reads map[string]bool) {
+		if s.Kind == StmtAssign && s.Name != "" && (s.Member != "" || s.Index != nil || s.Lvalue) {
+			reads[s.Name] = true // member/index writes read the receiver
+		}
+		collectReads(s.Expr, reads)
+		collectReads(s.Index, reads)
+		collectReads(s.Base, reads)
+		collectReads(s.End, reads)
+		for _, result := range s.Results {
+			collectReads(result, reads)
+		}
+		for i := range s.Body {
+			collectStmtReads(&s.Body[i], reads)
+		}
+		for i := range s.Else {
+			collectStmtReads(&s.Else[i], reads)
+		}
+		for i := range s.Cases {
+			for _, value := range s.Cases[i].Values {
+				collectReads(value, reads)
+			}
+			for j := range s.Cases[i].Body {
+				collectStmtReads(&s.Cases[i].Body[j], reads)
+			}
+		}
+	}
+	totalReads := map[string]int{}
 	for _, blk := range info.blocks {
+		perBlock := map[string]bool{}
+		for _, s := range blk.stmts {
+			collectStmtReads(s, perBlock)
+		}
+		for name := range perBlock {
+			totalReads[name]++
+		}
+	}
+	for _, blk := range info.blocks {
+		blockReads := map[string]bool{}
+		for _, s := range blk.stmts {
+			collectStmtReads(s, blockReads)
+		}
 		pending := map[string]*Stmt{}
 		for _, s := range blk.stmts {
 			reads := map[string]bool{}
-			collectReads(s.Expr, reads)
-			collectReads(s.Index, reads)
-			collectReads(s.Base, reads)
-			collectReads(s.End, reads)
-			for _, result := range s.Results {
-				collectReads(result, reads)
-			}
+			collectStmtReads(s, reads)
 			for name := range reads {
 				delete(pending, name)
 			}
 			if (s.Kind == StmtAssign || s.Kind == StmtDecl) && s.Member == "" && s.Index == nil && !s.Lvalue && s.Name != "" {
 				if prev := pending[s.Name]; prev != nil {
-					dead[prev] = true
+					// Only drop a same-block overwrite when the variable is not
+					// read on any other CFG edge.
+					if totalReads[s.Name] == 0 || (totalReads[s.Name] == 1 && blockReads[s.Name]) {
+						dead[prev] = true
+					}
 				}
 				pending[s.Name] = s
 			}

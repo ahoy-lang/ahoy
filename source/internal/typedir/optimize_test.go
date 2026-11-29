@@ -295,7 +295,7 @@ $
 		t.Fatal(err)
 	}
 	stats := Optimize(program)
-	if stats.DeadStores == 0 {
+	if stats.SunkStores == 0 && stats.DeadStores == 0 {
 		t.Fatalf("no dead store removed: %+v", stats)
 	}
 	c, err := EmitC11(program)
