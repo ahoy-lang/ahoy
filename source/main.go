@@ -2337,9 +2337,25 @@ func main() {
 				headerCode, files = cachedHeader, cachedFiles
 				codegenCached = true
 			} else {
-				headerCode, files, err = generateTypedIRC(ast, sourceFile, packageASTs)
+				// Generated C missed. Reuse the lowered+optimized IR when only
+				// codegen flags changed; rebuilding the IR is the expensive part.
+				var program *typedir.Program
+				irKey := typedIRCacheKey(genPackages, buildDefines)
+				if cachedProgram, ok := loadTypedIRProgram(genProgram, irKey); ok {
+					program = cachedProgram
+				} else {
+					program, err = buildTypedIRProgram(ast, sourceFile, packageASTs)
+					if err == nil {
+						if saveErr := saveTypedIRProgram(genProgram, irKey, program); saveErr != nil {
+							fmt.Fprintf(os.Stderr, "warning: could not cache lowered typed IR: %v\n", saveErr)
+						}
+					}
+				}
 				if err == nil {
-					saveCodegenCache(genProgram, genKey, headerCode, files)
+					headerCode, files, err = emitTypedIRC(program)
+					if err == nil {
+						saveCodegenCache(genProgram, genKey, headerCode, files)
+					}
 				}
 			}
 		} else {

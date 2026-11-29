@@ -33,6 +33,14 @@ keys include the backend, every source/header content hash, `-D` defines,
 codegen flags, and compiler identity, so legacy and typed-IR artifacts cannot
 be served to each other.
 
+A second cache layer stores the lowered and optimized typed IR (`program.gob`)
+under a key made only from source/header contents, defines, compiler identity
+and an IR schema version. When codegen flags such as `-debug-info` or `-fast`
+change but the sources do not, the generated-C cache misses while the IR cache
+hits: the compiler skips parse/lint/lower/optimize and only re-emits C. On the
+28-file Bell editor this measured **305.7 ms** cold, **192.6 ms** with a reused
+IR and re-emitted C, and **20.3 ms** on a full generated-C cache hit.
+
 ## Optimization stage and pluggable backends
 
 Between lowering and emission the pipeline runs `typedir.Optimize`: a
