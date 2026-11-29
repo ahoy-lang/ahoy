@@ -915,6 +915,22 @@ func (p *Parser) parseObjectLiteralRaw() *ASTNode {
 			break
 		}
 
+		// Struct update: `V{..base, x: 1}` copies every field from base
+		// and overrides the listed ones (expanded by the checker).
+		if p.current().Type == TOKEN_DOT && p.peek(1).Type == TOKEN_DOT {
+			p.advance() // first .
+			p.advance() // second .
+			base := p.parseExpression()
+			object.Children = append(object.Children, p.newNode(ASTNode{
+				Type: NODE_OBJECT_PROPERTY, Value: "__spread",
+				Children: []*ASTNode{base}, Line: base.Line,
+			}))
+			if p.current().Type == TOKEN_COMMA {
+				p.advance()
+			}
+			continue
+		}
+
 		// Parse property name (can be identifier or string)
 		if p.current().Type != TOKEN_IDENTIFIER && p.current().Type != TOKEN_STRING {
 			if p.LintMode {

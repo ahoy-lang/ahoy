@@ -3833,6 +3833,52 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 	if c.p.soaStructs[typeName] {
 		return
 	}
+	// Struct update: `V{..base, x: 1}` expands the base's fields that are
+	// not explicitly overridden into member reads on base.
+	var spread *ASTNode
+	kept := node.Children[:0]
+	for _, prop := range node.Children {
+		if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == "__spread" {
+			spread = prop
+			continue
+		}
+		kept = append(kept, prop)
+	}
+	if spread != nil {
+		node.Children = kept
+		if len(spread.Children) == 0 {
+			c.errorAt(node, "struct update spread needs a value: write `V{..base}`")
+		} else {
+			base := spread.Children[0]
+			c.checkExpr(base)
+			if baseType := c.inferType(base); baseType != "" && NormalizeReceiverType(baseType) != typeName {
+				c.errorAt(base, "struct update spread has type '%s', expected '%s'", baseType, structDef.Name)
+			}
+			for _, field := range structDef.Fields {
+				if field.IsStatic || field.IsConst {
+					continue
+				}
+				overridden := false
+				for _, prop := range node.Children {
+					if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == field.Name {
+						overridden = true
+						break
+					}
+				}
+				if !overridden {
+					node.Children = append(node.Children, &ASTNode{
+						Type: NODE_OBJECT_PROPERTY, Value: field.Name,
+						Children: []*ASTNode{{
+							Type: NODE_MEMBER_ACCESS, Value: field.Name,
+							Children: []*ASTNode{base}, Line: base.Line,
+						}},
+						Line: base.Line,
+					})
+				}
+			}
+		}
+	}
+
 	present := map[string]*ASTNode{}
 	for _, prop := range node.Children {
 		if prop == nil || prop.Type != NODE_OBJECT_PROPERTY {
