@@ -189,6 +189,20 @@ func (g *wasmGen) emitArrayPush(arr Type) {
 	g.op(0x0b)
 }
 
+func (g *wasmGen) emitZeroValue(t Type) error {
+	switch wasmElemValType(t) {
+	case wasmI32:
+		g.op(0x41)
+		g.i32(0)
+	case wasmF64:
+		g.op(0x44)
+		g.f64(0)
+	default:
+		return fmt.Errorf("WASM backend: unsupported buffer element type %s", t)
+	}
+	return nil
+}
+
 func (g *wasmGen) printStr(value string) {
 	g.op(0x41)
 	g.i32(int32(g.stringData[value]))
@@ -264,6 +278,10 @@ func (g *wasmGen) emitArrayPrint(arr Type) {
 }
 
 func (g *wasmGen) arrayOp(arr Type, op string) (uint32, error) {
+	// Buffers and views use the same runtime layout as arrays.
+	if arr.IsBuffer() || arr.IsView() {
+		arr = ArrayType(arr.Element())
+	}
 	ops, ok := g.arrayOps[arr]
 	if !ok {
 		return 0, fmt.Errorf("WASM backend: unsupported array type %s", arr)

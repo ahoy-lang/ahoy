@@ -221,6 +221,36 @@ $
 
 // TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
 // scalar subset fail explicitly instead of being silently miscompiled.
+func TestLLVMBackendBuffers(t *testing.T) {
+	src := `program llvm_buffer
+
+@ main || do
+    b: buffer[int] = buffer(3)
+    print(b.length())
+    b[0] = 7
+    print(b[0])
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil || got != want {
+		t.Fatalf("LLVM buffer output %q (%v), C11 %q", got, err, want)
+	}
+}
+
 func TestLLVMBackendForIn(t *testing.T) {
 	src := `program llvm_forin
 

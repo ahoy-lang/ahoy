@@ -35,6 +35,13 @@ func llvmArrayName(t Type) string {
 	return "ahoy_arr_" + b.String()
 }
 
+func (g *llvmGen) arrayRuntimeType(t Type) Type {
+	if t.IsBuffer() || t.IsView() {
+		return ArrayType(t.Element())
+	}
+	return t
+}
+
 func (g *llvmGen) registerArrayTypes(arrays []Type) {
 	if g.arrayTypes == nil {
 		g.arrayTypes = map[Type]string{}

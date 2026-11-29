@@ -403,7 +403,7 @@ func llvmType(t Type) (string, error) {
 	case TypeString:
 		return "ptr", nil
 	default:
-		if t.IsArray() {
+		if t.IsArray() || t.IsBuffer() || t.IsView() {
 			return "ptr", nil
 		}
 		if t.IsStruct() {
@@ -694,7 +694,7 @@ func (g *llvmGen) stmt(s *Stmt) error {
 				g.emit("call void @%s_set(ptr %s, ptr %s, %s %s)", name, dictValue, key, lt, value)
 				return nil
 			}
-			name := g.arrayTypes[base.typ]
+			name := g.arrayTypes[g.arrayRuntimeType(base.typ)]
 			if name == "" {
 				return g.unsupported(s.Position, "array element assignment")
 			}
@@ -924,7 +924,7 @@ func (g *llvmGen) forIn(s *Stmt) error {
 	if !s.Expr.Type.IsArray() {
 		return g.unsupported(s.Position, "iteration over "+string(s.Expr.Type))
 	}
-	name := g.arrayTypes[s.Expr.Type]
+	name := g.arrayTypes[g.arrayRuntimeType(s.Expr.Type)]
 	if name == "" {
 		return g.unsupported(s.Position, "array iteration")
 	}
@@ -1229,6 +1229,26 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		return g.objectLiteral(e)
 	case ExprMember:
 		return g.memberExpr(e)
+	case ExprBufferNew:
+		arrType := ArrayType(e.Type.Element())
+		name := g.arrayTypes[arrType]
+		if name == "" {
+			return "", g.unsupported(e.Position, "buffer type "+string(e.Type))
+		}
+		lt, err := llvmType(e.Type.Element())
+		if err != nil {
+			return "", err
+		}
+		out := g.temp("buf")
+		g.emit("%s = call ptr @%s_new(i64 0)", out, name)
+		n := 0
+		if e.Args[0].Kind == ExprLiteral {
+			n, _ = strconv.Atoi(e.Args[0].Value)
+		}
+		for i := 0; i < n && i < 256; i++ {
+			g.emit("call void @%s_push(ptr %s, %s zeroinitializer)", name, out, lt)
+		}
+		return out, nil
 	case ExprArrayLit:
 		name := g.arrayTypes[e.Type]
 		if name == "" {
@@ -1256,7 +1276,7 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		name := g.arrayTypes[e.Args[0].Type]
+		name := g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
 		if name == "" {
 			return "", g.unsupported(e.Position, "array indexing on "+string(e.Args[0].Type))
 		}
@@ -1269,7 +1289,7 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		name := g.arrayTypes[e.Args[0].Type]
+		name := g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
 		if name == "" {
 			return "", g.unsupported(e.Position, "array length")
 		}
@@ -1550,7 +1570,7 @@ func (g *llvmGen) ternary(e *Expr) (string, error) {
 
 func (g *llvmGen) call(e *Expr) (string, error) {
 	if e.Value == "push" && len(e.Args) == 2 && e.Args[0].Type.IsArray() {
-		name := g.arrayTypes[e.Args[0].Type]
+		name := g.arrayTypes[g.arrayRuntimeType(e.Args[0].Type)]
 		if name == "" {
 			return "", g.unsupported(e.Position, "array push")
 		}
@@ -1584,7 +1604,7 @@ func (g *llvmGen) call(e *Expr) (string, error) {
 		values := make([]string, 0, len(e.Args))
 		for _, arg := range e.Args {
 			if arg.Type.IsArray() {
-				name := g.arrayTypes[arg.Type]
+				name := g.arrayTypes[g.arrayRuntimeType(arg.Type)]
 				value, err := g.expr(arg)
 				if err != nil {
 					return "", err

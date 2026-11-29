@@ -92,6 +92,30 @@ $
 	}
 }
 
+func TestWASMBackendBuffers(t *testing.T) {
+	src := `program wasm_buffer
+@ main || do
+ b: buffer[int] = buffer(3)
+ print(b.length())
+ b[0] = 7
+ print(b[0])
+$
+`
+	p, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(p)
+	m, err := EmitWASM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, m)
+	if err != nil || got != "3\n7\n" {
+		t.Fatalf("WASM buffer = %q (%v)", got, err)
+	}
+}
+
 func TestWASMBackendStringArrays(t *testing.T) {
 	src := `program wasm_strarr
 

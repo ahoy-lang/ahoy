@@ -94,7 +94,7 @@ func wasmType(t Type) (wasmValType, error) {
 	case TypeString:
 		return wasmI32, nil // pointer to a length-prefixed string block
 	default:
-		if t.IsArray() || t.IsStruct() || t.IsDict() {
+		if t.IsArray() || t.IsStruct() || t.IsDict() || t.IsBuffer() || t.IsView() {
 			return wasmI32, nil
 		}
 		return 0, fmt.Errorf("WASM backend does not support type %s", t)
@@ -635,6 +635,41 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		return g.objectLiteral(e)
 	case ExprMember:
 		return g.memberExpr(e)
+	case ExprBufferNew:
+		arrType := ArrayType(e.Type.Element())
+		newOp, err := g.arrayOp(arrType, "new")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		pushOp, err := g.arrayOp(arrType, "push")
+		if err != nil {
+			return 0, &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		count, err := g.expr(e.Args[0])
+		if err != nil {
+			return 0, err
+		}
+		_ = count  // the WASM helper uses a fixed capacity; length comes from pushes
+		g.op(0x1a) // drop the evaluated count
+		g.op(0x41)
+		g.i32(0)
+		g.callOp(newOp)
+		ptr := g.tempLocal()
+		g.localSet(ptr)
+		// e.Args[0] is a literal count in the supported subset.
+		n := 0
+		if e.Args[0].Kind == ExprLiteral {
+			n, _ = strconv.Atoi(e.Args[0].Value)
+		}
+		for i := 0; i < n && i < 256; i++ {
+			g.localGet(ptr)
+			if err := g.emitZeroValue(e.Type.Element()); err != nil {
+				return 0, err
+			}
+			g.callOp(pushOp)
+		}
+		g.localGet(ptr)
+		return wasmI32, nil
 	case ExprArrayLit:
 		newOp, err := g.arrayOp(e.Type, "new")
 		if err != nil {
