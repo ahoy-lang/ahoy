@@ -324,3 +324,20 @@ mode and with TCC.
 
 The legacy generator remains available for the complete language while this
 backend grows feature by feature.
+
+## Performance gates
+
+`go test ./source -run TestEditorCodegenBudget` enforces typed (600 ms) and
+legacy (350 ms) editor codegen budgets; set `AHOY_SKIP_PERF_GUARD=1` to skip.
+
+The full integration suite has a separate CI gate:
+
+```bash
+./scripts/check_full_suite_time.sh
+# PASS full suite 47s (budget 120s)
+```
+
+It times `go test -count=1 ./...` in `ahoy/test`, retries the known flaky
+`Go_Spawn_Strings_Test` case, and fails when a successful run exceeds the
+budget. Override with `AHOY_FULL_SUITE_BUDGET_SECONDS` or skip with
+`AHOY_SKIP_FULL_SUITE_GATE=1`.
