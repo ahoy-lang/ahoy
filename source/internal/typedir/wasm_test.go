@@ -394,8 +394,8 @@ func TestWASMBackendRejectsUnsupportedIR(t *testing.T) {
 
 @ main || do
     xs: array[int] = [1, 2]
-    v: view[int] = xs.view(0, 1)
-    print(v[0])
+    ys: array[int] = xs.filter(x do x > 1)
+    print(ys[0])
 $
 `
 	program, err := lowerForTest(t, src)
@@ -404,7 +404,7 @@ $
 	}
 	Optimize(program)
 	if _, err := EmitWASM(program); err == nil {
-		t.Fatal("expected an explicit WASM backend error for views")
+		t.Fatal("expected an explicit WASM backend error for filter")
 	} else if !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("unexpected error: %v", err)
 	}
