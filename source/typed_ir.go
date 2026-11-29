@@ -21,7 +21,23 @@ var hotReloadPackageASTs []*ahoy.ASTNode
 // buildTypedIRProgram is the lowering + optimization stage shared by the
 // normal compiler path and the lowered-IR cache.
 func buildTypedIRProgram(ast *ahoy.ASTNode, sourceFile string, packageASTs []*ahoy.ASTNode) (*typedir.Program, error) {
-	program, err := typedir.Build(ast, sourceFile, packageASTs...)
+	return buildTypedIRProgramWithCache(ast, sourceFile, nil, packageASTs)
+}
+
+func typedIRLowerCache(program, context string, enabled bool) typedir.LowerCache {
+	if !enabled {
+		return nil
+	}
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "ahoy", "build", "typedir-lower", program+"-"+computeChecksum(context))
+	return typedir.NewDiskLowerCache(dir)
+}
+
+func buildTypedIRProgramWithCache(ast *ahoy.ASTNode, sourceFile string, cache typedir.LowerCache, packageASTs []*ahoy.ASTNode) (*typedir.Program, error) {
+	program, err := typedir.BuildWithCache(ast, sourceFile, cache, packageASTs...)
 	if err != nil {
 		return nil, err
 	}

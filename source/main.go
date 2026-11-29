@@ -2356,7 +2356,8 @@ func main() {
 				if cachedProgram, ok := loadTypedIRProgram(genProgram, irKey); ok {
 					program = cachedProgram
 				} else {
-					program, err = buildTypedIRProgram(ast, sourceFile, packageASTs)
+					program, err = buildTypedIRProgramWithCache(ast, sourceFile,
+						typedIRLowerCache(genProgram, validationFingerprint(genPackages, buildDefines), true), packageASTs)
 					if err == nil {
 						if saveErr := saveTypedIRProgram(genProgram, irKey, program); saveErr != nil {
 							fmt.Fprintf(os.Stderr, "warning: could not cache lowered typed IR: %v\n", saveErr)

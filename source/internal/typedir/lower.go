@@ -91,6 +91,12 @@ func (b *builder) newExpr(value Expr) *Expr {
 // and integer range loops. Unsupported syntax is reported explicitly so the
 // experimental backend never silently changes program meaning.
 func Build(ast *ahoy.ASTNode, sourceFile string, packageASTs ...*ahoy.ASTNode) (*Program, error) {
+	return BuildWithCache(ast, sourceFile, nil, packageASTs...)
+}
+
+// BuildWithCache lowers a program, reusing cached function bodies when their
+// source file and the program-wide declarations are unchanged.
+func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, packageASTs ...*ahoy.ASTNode) (*Program, error) {
 	if ast == nil {
 		return nil, &Error{Pos: Position{File: sourceFile}, Msg: "cannot lower a nil AST"}
 	}
@@ -222,6 +228,10 @@ func Build(ast *ahoy.ASTNode, sourceFile string, packageASTs ...*ahoy.ASTNode) (
 	if err := b.collectFunctions(all); err != nil {
 		return nil, err
 	}
+	declFingerprint := ""
+	if cache != nil {
+		declFingerprint = programDeclFingerprint(b.program)
+	}
 	for _, child := range all.Children {
 		if child.Type == ahoy.NODE_PROGRAM_DECLARATION || child.Type == ahoy.NODE_STRUCT_DECLARATION ||
 			child.Type == ahoy.NODE_ENUM_DECLARATION || child.Type == ahoy.NODE_SUM_DECLARATION ||
@@ -235,12 +245,33 @@ func Build(ast *ahoy.ASTNode, sourceFile string, packageASTs ...*ahoy.ASTNode) (
 		if child.Type != ahoy.NODE_FUNCTION || !ok {
 			return nil, b.unsupported(child, "top-level declaration")
 		}
+		cacheKey := ""
+		if cache != nil {
+			file := child.File
+			if file == "" {
+				file = sourceFile
+			}
+			cacheKey = functionLowerKey(fn, file, declFingerprint)
+		}
+		if cacheKey != "" {
+			if cached, hit := cache.Lookup(cacheKey); hit {
+				fn.Body = cached.Body
+				b.program.Functions = append(b.program.Functions, fn)
+				continue
+			}
+		}
 		body, err := b.lowerFunction(fn, child)
 		if err != nil {
 			return nil, err
 		}
 		fn.Body = body
+		if cacheKey != "" {
+			cache.Store(cacheKey, fn)
+		}
 		b.program.Functions = append(b.program.Functions, fn)
+	}
+	if flusher, ok := cache.(interface{ Flush() }); ok {
+		flusher.Flush()
 	}
 	b.program.Main = b.funcs["main"]
 	if b.program.Main == nil {
