@@ -594,8 +594,16 @@ func (p *Parser) consumeSignatureBodyMarker(context string) {
 		p.recordWarningAtLine(fmt.Sprintf("':' after %s is deprecated; use 'do' instead (e.g. %s)", context, example), tok.Line, tok.Column)
 		return
 	}
-	// Keep the existing error behaviour for genuinely unexpected tokens.
-	p.expect(TOKEN_ASSIGN)
+	// Genuinely unexpected token: report the canonical marker, not the
+	// deprecated `:` that `expect` would name.
+	current := p.current()
+	msg := fmt.Sprintf("Expected 'do', got %s at line %d:%d", tokenTypeName(current.Type), current.Line, current.Column)
+	if p.LintMode {
+		p.recordError(msg)
+		p.advance()
+		return
+	}
+	panic(msg)
 }
 
 // isDictVar reports whether name is known to be a dict (variableTypes or

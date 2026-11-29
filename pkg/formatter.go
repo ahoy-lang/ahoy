@@ -915,9 +915,22 @@ func stripEmptyBodyMarker(lines []*fLine) []*fLine {
 		if !strings.HasSuffix(text, " do") {
 			continue
 		}
-		if line.selfClosing || (i+1 < len(lines) && lines[i+1].closer) {
-			lines[i].text = strings.TrimSuffix(text, " do")
+		if !line.selfClosing && !(i+1 < len(lines) && lines[i+1].closer) {
+			continue
 		}
+		// Only void (explicit or implicit) bodies may drop the marker. A
+		// declared return type promises values, so keep `do` as a visible
+		// signal that the empty body is a stub.
+		end := len(text) - len(" do")
+		bar := strings.LastIndexByte(text[:end], '|')
+		if bar < 0 || bar >= end {
+			continue
+		}
+		ret := strings.TrimSpace(text[bar+1 : end])
+		if ret != "" && ret != "void" {
+			continue
+		}
+		lines[i].text = strings.TrimSuffix(text, " do")
 	}
 	return lines
 }

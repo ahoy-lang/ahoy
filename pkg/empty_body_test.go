@@ -30,7 +30,7 @@ $
 }
 
 func TestFormatterRemovesDoFromEmptyBody(t *testing.T) {
-	in := "@ f || void do $\n@ g || void do\n$\n@ h || void do\n  print(\"hi\")\n$\n"
+	in := "@ f || void do $\n@ g || void do\n$\n@ h || void do\n  print(\"hi\")\n$\n@ stub || int do $\n"
 	got := FormatSource(in)
 	if !strings.Contains(got, "@ f || void $") {
 		t.Errorf("one-line empty body kept do:\n%s", got)
@@ -40,6 +40,9 @@ func TestFormatterRemovesDoFromEmptyBody(t *testing.T) {
 	}
 	if !strings.Contains(got, "@ h || void do") {
 		t.Errorf("non-empty body lost do:\n%s", got)
+	}
+	if !strings.Contains(got, "@ stub || int do $") {
+		t.Errorf("non-void stub lost do:\n%s", got)
 	}
 	if again := FormatSource(got); again != got {
 		t.Errorf("formatting is not idempotent:\n%s\nsecond:\n%s", got, again)
