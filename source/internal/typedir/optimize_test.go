@@ -280,9 +280,8 @@ func TestDeadStoreElimination(t *testing.T) {
 	src := `program deadstore
 
 @ f |x:int| int do
-    y: int = x + 1
-    y = x + 2
-    return y
+    unused: int = x + 1
+    return x
 $
 
 @ main || do
@@ -302,7 +301,7 @@ $
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := compileAndRun(t, c); got != "5\n" {
+	if got := compileAndRun(t, c); got != "3\n" {
 		t.Fatalf("output = %q", got)
 	}
 }

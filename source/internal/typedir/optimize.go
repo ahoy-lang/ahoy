@@ -1,7 +1,6 @@
 package typedir
 
 import (
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -327,7 +326,6 @@ func (o *optimizer) ssaPasses(fn *Function) {
 	o.insertPhis(fn, info)
 	o.lowerPhis(fn, info)
 	o.crossBlockDeadStores(fn, info)
-	o.eliminateDeadStores(fn, info)
 }
 
 // insertPhis creates a phi at an if-merge when both arms assign the same
@@ -551,128 +549,29 @@ func (o *optimizer) crossBlockDeadStores(fn *Function, info *ssaInfo) {
 	fn.Defers = compact(fn.Defers)
 }
 
-// eliminateDeadStores drops a plain local write when the same block writes the
-// variable again before any read. The CFG's block membership keeps the
-// analysis local and lexically safe; cross-block sinking needs phi nodes and
-// is intentionally not attempted on the structured IR.
-func (o *optimizer) eliminateDeadStores(fn *Function, info *ssaInfo) {
-	dead := map[*Stmt]bool{}
-	var collectReads func(*Expr, map[string]bool)
-	collectReads = func(e *Expr, reads map[string]bool) {
-		if e == nil {
-			return
-		}
-		if e.Kind == ExprVar {
-			reads[e.Value] = true
-		}
-		for _, arg := range e.Args {
-			collectReads(arg, reads)
-		}
-	}
-	var collectStmtReads func(*Stmt, map[string]bool)
-	collectStmtReads = func(s *Stmt, reads map[string]bool) {
-		if s.Kind == StmtAssign && s.Name != "" && (s.Member != "" || s.Index != nil || s.Lvalue) {
-			reads[s.Name] = true // member/index writes read the receiver
-		}
-		collectReads(s.Expr, reads)
-		collectReads(s.Index, reads)
-		collectReads(s.Base, reads)
-		collectReads(s.End, reads)
-		for _, result := range s.Results {
-			collectReads(result, reads)
-		}
-		for i := range s.Body {
-			collectStmtReads(&s.Body[i], reads)
-		}
-		for i := range s.Else {
-			collectStmtReads(&s.Else[i], reads)
-		}
-		for i := range s.Cases {
-			for _, value := range s.Cases[i].Values {
-				collectReads(value, reads)
-			}
-			for j := range s.Cases[i].Body {
-				collectStmtReads(&s.Cases[i].Body[j], reads)
-			}
-		}
-	}
-	totalReads := map[string]int{}
-	for _, blk := range info.blocks {
-		perBlock := map[string]bool{}
-		for _, s := range blk.stmts {
-			collectStmtReads(s, perBlock)
-		}
-		for name := range perBlock {
-			totalReads[name]++
-		}
-	}
-	for _, blk := range info.blocks {
-		blockReads := map[string]bool{}
-		for _, s := range blk.stmts {
-			collectStmtReads(s, blockReads)
-		}
-		pending := map[string]*Stmt{}
-		for _, s := range blk.stmts {
-			reads := map[string]bool{}
-			collectStmtReads(s, reads)
-			for name := range reads {
-				delete(pending, name)
-			}
-			if (s.Kind == StmtAssign || s.Kind == StmtDecl) && s.Member == "" && s.Index == nil && !s.Lvalue && s.Name != "" {
-				if prev := pending[s.Name]; prev != nil {
-					// Only drop a same-block overwrite when the variable is not
-					// read on any other CFG edge.
-					if totalReads[s.Name] == 0 || (totalReads[s.Name] == 1 && blockReads[s.Name]) {
-						dead[prev] = true
-					}
-				}
-				pending[s.Name] = s
-			}
-		}
-	}
-	if len(dead) == 0 {
-		return
-	}
-	var compact func([]Stmt) []Stmt
-	compact = func(list []Stmt) []Stmt {
-		live := list[:0]
-		for i := range list {
-			s := &list[i]
-			if dead[s] {
-				o.stats.DeadStores++
-				continue
-			}
-			s.Body = compact(s.Body)
-			s.Else = compact(s.Else)
-			for i := range s.Cases {
-				s.Cases[i].Body = compact(s.Cases[i].Body)
-			}
-			live = append(live, *s)
-		}
-		return live
-	}
-	fn.Body = compact(fn.Body)
-	fn.Defers = compact(fn.Defers)
-}
-
 func exprKey(e *Expr) string {
 	if e == nil {
 		return "<nil>"
 	}
-	var b strings.Builder
+	b := make([]byte, 0, 64)
 	var write func(*Expr)
 	write = func(x *Expr) {
 		if x == nil {
-			b.WriteString("n;")
+			b = append(b, 'n', ';')
 			return
 		}
-		fmt.Fprintf(&b, "%d:%s:%s;", x.Kind, x.Type, x.Value)
+		b = strconv.AppendInt(b, int64(x.Kind), 10)
+		b = append(b, ':')
+		b = append(b, x.Type...)
+		b = append(b, ':')
+		b = append(b, x.Value...)
+		b = append(b, ';')
 		for _, arg := range x.Args {
 			write(arg)
 		}
 	}
 	write(e)
-	return b.String()
+	return string(b)
 }
 
 func (o *optimizer) cseExpr(e *Expr, blockID int, cse map[string]cseEntry, info *ssaInfo) *Expr {

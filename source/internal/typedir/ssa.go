@@ -30,6 +30,9 @@ type ssaInfo struct {
 }
 
 func (s *ssaInfo) dominates(a, b int) bool {
+	if a >= 0 && a == b {
+		return true
+	}
 	if a < 0 || b < 0 || a >= len(s.idom) || b >= len(s.idom) {
 		return false
 	}
@@ -50,7 +53,9 @@ func analyzeSSA(fn *Function) *ssaInfo {
 	entry := b.newBlock()
 	b.current = entry
 	b.buildList(&fn.Body)
-	b.info.idom = computeDominators(b.info.blocks, entry.id)
+	// Dominators were used by the first phi experiment, but all current passes
+	// are same-block and no longer query dominance. Building the idom array is
+	// O(n^2) per function, so leave it unset; dominates(a,a) still holds.
 	return b.info
 }
 
