@@ -21,7 +21,8 @@ const imports = { env: {
   print_i32: (v) => lines.push(String(v)),
   print_f64: (v) => lines.push(String(v)),
   print_bool: (v) => lines.push(v ? "true" : "false"),
-  print_str: (ptr, len) => lines.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len)))
+  print_str: (ptr, len) => lines.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len))),
+  ahoy_crash: (ptr, len) => { throw new Error("WASM crash: " + new TextDecoder().decode(new Uint8Array(inst.exports.memory.buffer, ptr, len))); }
 }};
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod, imports);

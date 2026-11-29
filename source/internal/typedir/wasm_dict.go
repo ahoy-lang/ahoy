@@ -20,7 +20,7 @@ func (g *wasmGen) registerDicts(dicts []Type) {
 	if g.dictKeys == nil {
 		g.dictKeys = map[Type][]string{}
 	}
-	base := uint32(4 + len(g.program.Functions) + len(g.arrayTypes)*len(wasmArrayOps))
+	base := uint32(5 + len(g.program.Functions) + len(g.arrayTypes)*len(wasmArrayOps))
 	for i, t := range dicts {
 		g.dictOps[t] = map[string]uint32{}
 		for j, op := range wasmDictOps {

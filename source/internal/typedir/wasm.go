@@ -34,6 +34,7 @@ func EmitWASM(program *Program) ([]byte, error) {
 	g.stringData["["] = 0
 	g.stringData[", "] = 1
 	g.stringData["]\n"] = 3
+	g.stringData["array bounds violation"] = 5
 	g.collectStrings(program)
 	analysis := analyzeProgram(program)
 	g.registerArrays(analysis.arrays)
@@ -44,12 +45,15 @@ func EmitWASM(program *Program) ([]byte, error) {
 			return nil, &Error{Pos: fn.Position, Msg: "WASM backend does not support external functions"}
 		}
 		g.funcByName[fn.Name] = fn
-		g.funcIndex[fn.Name] = uint32(i + 4)
+		// Five host imports (print_i32/f64/bool/str and ahoy_crash) occupy
+		// the first function indices.
+		g.funcIndex[fn.Name] = uint32(i + 5)
 	}
 	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32}, results: nil})          // print_i32
 	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmF64}, results: nil})          // print_f64
 	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32}, results: nil})          // print_bool
 	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32, wasmI32}, results: nil}) // print_str(ptr, len)
+	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: []wasmValType{wasmI32, wasmI32}, results: nil}) // ahoy_crash(ptr, len)
 
 	var bodies [][]byte
 	for _, fn := range program.Functions {
@@ -132,7 +136,7 @@ type wasmGen struct {
 }
 
 func (g *wasmGen) collectStrings(program *Program) {
-	offset := uint32(5) // after "[", ", " and "]\n"
+	offset := uint32(len("array bounds violation") + 6) // after punctuation and crash text
 	add := func(e *Expr) {
 		if e != nil && e.Kind == ExprLiteral && e.Type == TypeString {
 			if _, ok := g.stringData[e.Value]; !ok {
@@ -657,14 +661,36 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 		if err != nil {
 			return 0, &Error{Pos: e.Position, Msg: err.Error()}
 		}
+		base := g.tempLocal()
+		index := g.tempLocal()
 		if _, err := g.expr(e.Args[0]); err != nil {
 			return 0, err
 		}
+		g.localSet(base)
 		if _, err := g.expr(e.Args[1]); err != nil {
 			return 0, err
 		}
+		g.localSet(index)
+		// If index >= length, report the Ahoy location through the host and
+		// trap, matching the C11 backend's bounds failure.
+		g.localGet(index)
+		g.localGet(base)
+		g.i32Load(0)
+		g.op(0x48) // i32.lt_s
+		g.op(0x45) // eqz
+		g.op(0x04)
+		g.op(0x40)
+		g.op(0x41)
+		g.i32(int32(g.stringData["array bounds violation"]))
+		g.op(0x41)
+		g.i32(int32(len("array bounds violation")))
+		g.callOp(4) // ahoy_crash
+		g.op(0x00)  // unreachable
+		g.op(0x0b)
+		g.localGet(base)
+		g.localGet(index)
 		g.callOp(op)
-		return wasmI32, nil
+		return wasmType(e.Type)
 	case ExprLen:
 		op, err := g.arrayOp(e.Args[0].Type, "len")
 		if err != nil {
@@ -1113,8 +1139,8 @@ func (g *wasmGen) assemble(bodies [][]byte) []byte {
 
 	// Import section: three host print helpers.
 	var imports []byte
-	imports = append(imports, encodeU32(4)...)
-	for i, name := range []string{"print_i32", "print_f64", "print_bool", "print_str"} {
+	imports = append(imports, encodeU32(5)...)
+	for i, name := range []string{"print_i32", "print_f64", "print_bool", "print_str", "ahoy_crash"} {
 		imports = append(imports, wasmString("env")...)
 		imports = append(imports, wasmString(name)...)
 		imports = append(imports, 0x00, byte(i))

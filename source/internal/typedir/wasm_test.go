@@ -16,7 +16,8 @@ const imports = { env: {
   print_i32: (v) => out.push(String(v)),
   print_f64: (v) => out.push(String(v)),
   print_bool: (v) => out.push(v ? "true" : "false"),
-  print_str: (ptr, len) => out.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len)))
+  print_str: (ptr, len) => out.push(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len))),
+  ahoy_crash: (ptr, len) => { throw new Error("WASM crash: " + new TextDecoder().decode(new Uint8Array(inst.exports.memory.buffer, ptr, len))); }
 }};
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod, imports);
@@ -88,6 +89,28 @@ $
 	want := "42\n43\n0\n1\n2\n1\ntrue\nwasm strings\n"
 	if got != want {
 		t.Fatalf("WASM output %q, want %q", got, want)
+	}
+}
+
+func TestWASMBackendBoundsCrash(t *testing.T) {
+	src := `program wasm_oob
+@ main || do
+    xs: array[int] = [1]
+    print(xs[4])
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	module, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runWASM(t, module)
+	if err == nil || !strings.Contains(out+err.Error(), "array bounds violation") {
+		t.Fatalf("expected WASM bounds crash, got %q (%v)", out, err)
 	}
 }
 

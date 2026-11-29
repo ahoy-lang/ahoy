@@ -17,7 +17,7 @@ func (g *wasmGen) registerArrays(arrays []Type) {
 	if g.arrayOps == nil {
 		g.arrayOps = map[Type]map[string]uint32{}
 	}
-	base := uint32(4 + len(g.program.Functions))
+	base := uint32(5 + len(g.program.Functions))
 	for i, arr := range arrays {
 		g.arrayOps[arr] = map[string]uint32{}
 		for j, op := range wasmArrayOps {
