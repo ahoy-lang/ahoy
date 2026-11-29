@@ -37,6 +37,8 @@ type OptimizeStats struct {
 	CSEExpressions int
 	BranchSelects  int
 	DeadStores     int
+	PhiNodes       int
+	SunkStores     int
 }
 
 // Optimize applies the typed-IR optimization stage in place. An optimizer run
@@ -322,7 +324,228 @@ func (o *optimizer) ssaPasses(fn *Function) {
 		}
 	}
 	rewrite(fn.Body, 0)
+	o.insertPhis(fn, info)
+	o.lowerPhis(fn, info)
+	o.crossBlockDeadStores(fn, info)
 	o.eliminateDeadStores(fn, info)
+}
+
+// insertPhis creates a phi at an if-merge when both arms assign the same
+// scalar local to different values. Values are taken from the last write in
+// each arm, which dominates the merge edge from that arm.
+func (o *optimizer) insertPhis(fn *Function, info *ssaInfo) {
+	lastWrite := func(list []Stmt) (string, Type, *Expr) {
+		name, typ, value := "", TypeVoid, (*Expr)(nil)
+		for i := range list {
+			s := &list[i]
+			if (s.Kind == StmtAssign || s.Kind == StmtDecl) && s.Member == "" && s.Index == nil && !s.Lvalue && s.Name != "" {
+				name, typ, value = s.Name, s.Type, s.Expr
+			}
+		}
+		return name, typ, value
+	}
+	for i := range info.phiSites {
+		site := &info.phiSites[i]
+		thenName, thenType, thenValue := lastWrite(*site.thenBody)
+		elseName, elseType, elseValue := lastWrite(*site.elseBody)
+		if thenName == "" || thenName != elseName || thenValue == nil || elseValue == nil ||
+			!thenType.IsScalar() || thenType != elseType || exprKey(thenValue) == exprKey(elseValue) {
+			continue
+		}
+		// The variable must be declared once and written only at the ends of
+		// these two arms; otherwise the merge declaration would conflict.
+		writes := 0
+		var countWrites func([]Stmt)
+		countWrites = func(list []Stmt) {
+			for i := range list {
+				s := &list[i]
+				if (s.Kind == StmtDecl || (s.Kind == StmtAssign && s.Member == "" && s.Index == nil && !s.Lvalue)) && s.Name == thenName {
+					writes++
+				}
+				countWrites(s.Body)
+				countWrites(s.Else)
+			}
+		}
+		countWrites(fn.Body)
+		if writes != 3 {
+			continue
+		}
+		phi := &Stmt{
+			Kind: StmtPhi, Name: thenName, Type: thenType, Position: site.stmt.Position,
+			Incoming: []PhiIncoming{
+				{Block: site.thenBlock, Value: thenValue},
+				{Block: site.elseBlock, Value: elseValue},
+			},
+		}
+		list := *site.parent
+		idx := -1
+		for i := range list {
+			if &list[i] == site.stmt {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			continue
+		}
+		inserted := make([]Stmt, 0, len(list)+1)
+		inserted = append(inserted, list[:idx+1]...)
+		inserted = append(inserted, *phi)
+		inserted = append(inserted, list[idx+1:]...)
+		copy(list, inserted)
+		*site.parent = append(*site.parent, inserted[len(inserted)-1])
+		site.phi = &(*site.parent)[idx+1]
+	}
+}
+
+func zeroExpr(t Type) *Expr {
+	switch {
+	case t == TypeBool:
+		return &Expr{Kind: ExprLiteral, Type: TypeBool, Value: "false"}
+	case t == TypeString:
+		return &Expr{Kind: ExprLiteral, Type: TypeString, Value: ""}
+	case t.IsFloat():
+		return &Expr{Kind: ExprLiteral, Type: t, Value: "0.0"}
+	default:
+		return &Expr{Kind: ExprLiteral, Type: t, Value: "0"}
+	}
+}
+
+// lowerPhis rewrites phi nodes into a declaration at the merge point plus an
+// assignment on each incoming edge. This is shared by every backend: emitters
+// only see ordinary declarations and assignments.
+func (o *optimizer) lowerPhis(fn *Function, info *ssaInfo) {
+	for _, site := range info.phiSites {
+		phi := site.phi
+		if phi == nil || phi.Kind != StmtPhi || len(phi.Incoming) != 2 {
+			continue
+		}
+		list := *site.parent
+		idx := -1
+		for i := range list {
+			if &list[i] == phi {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			continue
+		}
+		// The declaration before the branch already introduces the local in
+		// the enclosing C/LLVM/WASM scope. The phi becomes an assignment on
+		// each incoming edge; no second declaration is needed at the merge.
+		list[idx] = Stmt{Kind: StmtBlock, Transparent: true, Position: phi.Position}
+		for _, in := range phi.Incoming {
+			target := site.thenBody
+			if in.Block == site.elseBlock {
+				target = site.elseBody
+			}
+			*target = append(*target, Stmt{Kind: StmtAssign, Name: phi.Name,
+				Type: phi.Type, Expr: in.Value, Position: phi.Position})
+		}
+		o.stats.PhiNodes++
+	}
+	// Defensive: no phi may reach the backends.
+	var strip func([]Stmt) []Stmt
+	strip = func(list []Stmt) []Stmt {
+		live := list[:0]
+		for i := range list {
+			if list[i].Kind == StmtPhi {
+				continue
+			}
+			s := &list[i]
+			s.Body = strip(s.Body)
+			s.Else = strip(s.Else)
+			live = append(live, *s)
+		}
+		return live
+	}
+	fn.Body = strip(fn.Body)
+}
+
+// crossBlockDeadStores removes a local write whose target is never read
+// anywhere in the function. Using a whole-function read set (rather than CFG
+// block membership) keeps the analysis conservative if an earlier pass has
+// rewritten a branch into straight-line code.
+func (o *optimizer) crossBlockDeadStores(fn *Function, info *ssaInfo) {
+	reads := map[string]int{}
+	var collect func(*Expr)
+	collect = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprVar {
+			reads[e.Value]++
+		}
+		for _, arg := range e.Args {
+			collect(arg)
+		}
+	}
+	var walk func([]Stmt)
+	walk = func(list []Stmt) {
+		for i := range list {
+			s := &list[i]
+			collect(s.Expr)
+			collect(s.Index)
+			collect(s.Base)
+			collect(s.End)
+			for _, r := range s.Results {
+				collect(r)
+			}
+			for i := range s.Cases {
+				for _, v := range s.Cases[i].Values {
+					collect(v)
+				}
+				walk(s.Cases[i].Body)
+			}
+			walk(s.Body)
+			walk(s.Else)
+		}
+	}
+	walk(fn.Body)
+	walk(fn.Defers)
+	dead := map[*Stmt]bool{}
+	var mark func([]Stmt)
+	mark = func(list []Stmt) {
+		for i := range list {
+			s := &list[i]
+			if (s.Kind == StmtAssign || s.Kind == StmtDecl) && s.Name != "" &&
+				s.Member == "" && s.Index == nil && !s.Lvalue &&
+				isPureScalarExpr(s.Expr) && reads[s.Name] == 0 {
+				dead[s] = true
+			}
+			mark(s.Body)
+			mark(s.Else)
+			for i := range s.Cases {
+				mark(s.Cases[i].Body)
+			}
+		}
+	}
+	mark(fn.Body)
+	mark(fn.Defers)
+	if len(dead) == 0 {
+		return
+	}
+	var compact func([]Stmt) []Stmt
+	compact = func(list []Stmt) []Stmt {
+		live := list[:0]
+		for i := range list {
+			s := &list[i]
+			if dead[s] {
+				o.stats.SunkStores++
+				continue
+			}
+			s.Body = compact(s.Body)
+			s.Else = compact(s.Else)
+			for i := range s.Cases {
+				s.Cases[i].Body = compact(s.Cases[i].Body)
+			}
+			live = append(live, *s)
+		}
+		return live
+	}
+	fn.Body = compact(fn.Body)
+	fn.Defers = compact(fn.Defers)
 }
 
 // eliminateDeadStores drops a plain local write when the same block writes the

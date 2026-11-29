@@ -1,12 +1,9 @@
 package typedir
 
 // This file builds a control-flow graph and dominator tree for a structured
-// typed-IR function. The optimizer's earlier single-assignment view was enough
-// for copy propagation, but expression-level optimizations (CSE, store sinking)
-// need to know which definitions and expressions dominate a program point.
-//
-// The graph is static and built once per function per optimization run. No IR
-// node is rewritten here: backends keep consuming the same structured IR.
+// typed-IR function. The SSA pass uses it for phi insertion, common-expression
+// reuse and store sinking. The graph is static and built once per function per
+// optimization run.
 
 type ssaBlock struct {
 	id    int
@@ -15,9 +12,21 @@ type ssaBlock struct {
 	succs []int
 }
 
+type phiSite struct {
+	stmt       *Stmt
+	parent     *[]Stmt
+	thenBody   *[]Stmt
+	elseBody   *[]Stmt
+	thenBlock  int
+	elseBlock  int
+	mergeBlock int
+	phi        *Stmt
+}
+
 type ssaInfo struct {
-	blocks []*ssaBlock
-	idom   []int // immediate dominator index; entry dominates itself
+	blocks   []*ssaBlock
+	idom     []int // immediate dominator index; entry dominates itself
+	phiSites []phiSite
 }
 
 func (s *ssaInfo) dominates(a, b int) bool {
@@ -35,13 +44,12 @@ func (s *ssaInfo) dominates(a, b int) bool {
 }
 
 // analyzeSSA builds a CFG from structured statements. Each branching construct
-// gets its own blocks with an explicit merge block, so straight-line segments
-// inside a branch remain single basic blocks for CSE.
+// gets its own blocks with an explicit merge block.
 func analyzeSSA(fn *Function) *ssaInfo {
 	b := &ssaBuilder{info: &ssaInfo{}}
 	entry := b.newBlock()
 	b.current = entry
-	b.buildList(fn.Body)
+	b.buildList(&fn.Body)
 	b.info.idom = computeDominators(b.info.blocks, entry.id)
 	return b.info
 }
@@ -62,23 +70,27 @@ func (b *ssaBuilder) link(from, to *ssaBlock) {
 	to.preds = append(to.preds, from.id)
 }
 
-func (b *ssaBuilder) buildList(list []Stmt) {
-	for i := range list {
-		b.buildStmt(&list[i])
+func (b *ssaBuilder) buildList(list *[]Stmt) {
+	for i := range *list {
+		b.buildStmt(&(*list)[i], list)
 	}
 }
 
-func (b *ssaBuilder) buildStmt(s *Stmt) {
+func (b *ssaBuilder) buildStmt(s *Stmt, parent *[]Stmt) {
 	switch s.Kind {
 	case StmtIf:
 		thenBlock, elseBlock, merge := b.newBlock(), b.newBlock(), b.newBlock()
 		b.link(b.current, thenBlock)
 		b.link(b.current, elseBlock)
+		b.info.phiSites = append(b.info.phiSites, phiSite{
+			stmt: s, parent: parent, thenBody: &s.Body, elseBody: &s.Else,
+			thenBlock: thenBlock.id, elseBlock: elseBlock.id, mergeBlock: merge.id,
+		})
 		b.current = thenBlock
-		b.buildList(s.Body)
+		b.buildList(&s.Body)
 		b.link(b.current, merge)
 		b.current = elseBlock
-		b.buildList(s.Else)
+		b.buildList(&s.Else)
 		b.link(b.current, merge)
 		b.current = merge
 	case StmtWhile, StmtForRange, StmtForIn, StmtForInDict:
@@ -87,8 +99,7 @@ func (b *ssaBuilder) buildStmt(s *Stmt) {
 		b.link(header, body)
 		b.link(header, exit)
 		b.current = body
-		b.buildList(s.Body)
-		// A loop back-edge and explicit break/continue all target header/exit.
+		b.buildList(&s.Body)
 		b.link(b.current, header)
 		b.current = exit
 	case StmtSwitch:
@@ -97,18 +108,17 @@ func (b *ssaBuilder) buildStmt(s *Stmt) {
 			arm := b.newBlock()
 			b.link(b.current, arm)
 			b.current = arm
-			b.buildList(s.Cases[i].Body)
+			b.buildList(&s.Cases[i].Body)
 			b.link(b.current, merge)
 			b.current = merge
 		}
 	case StmtBlock:
 		// An explicit block is a lexical scope in the emitted C, so give it
-		// separate CFG blocks. This prevents same-block analyses from reusing
-		// or destroying a declaration that is not visible after the block.
+		// separate CFG blocks.
 		inner, merge := b.newBlock(), b.newBlock()
 		b.link(b.current, inner)
 		b.current = inner
-		b.buildList(s.Body)
+		b.buildList(&s.Body)
 		b.link(b.current, merge)
 		b.current = merge
 	default:

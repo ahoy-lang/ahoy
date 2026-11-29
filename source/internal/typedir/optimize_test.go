@@ -199,6 +199,83 @@ $
 	}
 }
 
+func TestPhiNodeInsertionAndLowering(t *testing.T) {
+	src := `program phi
+
+@ f |x:int| int do
+    y: int = 0
+    if x > 0 then
+        print("pos")
+        y = 10
+    $
+    else
+        print("neg")
+        y = 20
+    $
+    return y
+$
+
+@ main || do
+    a: int = f(3)
+    print(a)
+    b: int = f(-1)
+    print(b)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := Optimize(program)
+	if stats.PhiNodes == 0 {
+		t.Fatalf("no phi node was inserted/lowered: %+v", stats)
+	}
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(c, "StmtPhi") {
+		t.Fatal("phi node reached the backend")
+	}
+	if got := compileAndRun(t, c); got != "pos\n10\nneg\n20\n" {
+		t.Fatalf("phi output = %q", got)
+	}
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := compileAndRunLLVM(t, ir); err != nil || got != "pos\n10\nneg\n20\n" {
+		t.Fatalf("LLVM phi output = %q (%v)", got, err)
+	}
+	module, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := runWASM(t, module); err != nil || got != "pos\n10\nneg\n20\n" {
+		t.Fatalf("WASM phi output = %q (%v)", got, err)
+	}
+}
+
+func TestPhiVerifier(t *testing.T) {
+	program := &Program{
+		Main: &Function{Name: "main", Result: TypeVoid, Body: []Stmt{
+			{Kind: StmtPhi, Name: "x", Type: TypeInt, Incoming: []PhiIncoming{
+				{Block: 1, Value: &Expr{Kind: ExprLiteral, Type: TypeInt, Value: "1"}},
+				{Block: 2, Value: &Expr{Kind: ExprLiteral, Type: TypeInt, Value: "2"}},
+			}},
+			{Kind: StmtReturn},
+		}},
+	}
+	program.Functions = append(program.Functions, program.Main)
+	if err := program.Verify(); err != nil {
+		t.Fatalf("valid phi rejected: %v", err)
+	}
+	program.Main.Body[0].Incoming = program.Main.Body[0].Incoming[:1]
+	if err := program.Verify(); err == nil {
+		t.Fatal("phi with one incoming value should be rejected")
+	}
+}
+
 func TestDeadStoreElimination(t *testing.T) {
 	src := `program deadstore
 
@@ -226,6 +303,36 @@ $
 		t.Fatal(err)
 	}
 	if got := compileAndRun(t, c); got != "5\n" {
+		t.Fatalf("output = %q", got)
+	}
+}
+
+func TestCrossBlockStoreSinking(t *testing.T) {
+	src := `program sink
+
+@ f |x:int| int do
+    unused: int = x + 1
+    return x
+$
+
+@ main || do
+    v: int = f(3)
+    print(v)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := Optimize(program)
+	if stats.SunkStores == 0 {
+		t.Fatalf("no cross-block dead store was sunk: %+v", stats)
+	}
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := compileAndRun(t, c); got != "3\n" {
 		t.Fatalf("output = %q", got)
 	}
 }

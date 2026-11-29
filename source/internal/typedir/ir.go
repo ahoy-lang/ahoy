@@ -476,6 +476,17 @@ const (
 // variable owned by an outstanding spawned task.
 const StmtJoin StmtKind = StmtKind(255)
 
+// StmtPhi is a CFG phi node: it selects a value from the predecessor block
+// that reached this point. Phi nodes are inserted by the SSA pass and lowered
+// to ordinary declarations/assignments before any backend emits code.
+const StmtPhi StmtKind = StmtKind(254)
+
+// PhiIncoming associates a value with a predecessor basic-block id.
+type PhiIncoming struct {
+	Block int
+	Value *Expr
+}
+
 // Expr is a typed expression. Every expression has exactly one result type.
 // Literal values and operator/callee names are stored in Value.
 type Expr struct {
@@ -556,6 +567,7 @@ type Stmt struct {
 	Body        []Stmt
 	Else        []Stmt
 	Cases       []SwitchCase
+	Incoming    []PhiIncoming // StmtPhi
 	Position    Position
 }
 
@@ -809,6 +821,18 @@ func verifyStmts(stmts []Stmt, loopDepth int) error {
 		case StmtExpr:
 			if s.Expr == nil {
 				return &Error{Pos: s.Position, Msg: "empty expression statement"}
+			}
+		case StmtPhi:
+			if s.Name == "" || !s.Type.IsValueType() || len(s.Incoming) < 2 {
+				return &Error{Pos: s.Position, Msg: "invalid phi node"}
+			}
+			for _, in := range s.Incoming {
+				if in.Value == nil || !compatible(s.Type, in.Value.Type) {
+					return &Error{Pos: s.Position, Msg: "phi incoming type mismatch"}
+				}
+				if err := verifyExpr(in.Value); err != nil {
+					return err
+				}
 			}
 		case StmtJoin:
 			// implicit wait; no operands
