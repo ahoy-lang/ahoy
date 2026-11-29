@@ -136,8 +136,16 @@ func TestIncrementalCodegenBudget(t *testing.T) {
 	dir := t.TempDir()
 	mainPath := writeIncrementalFixture(t, dir)
 	cacheDir := filepath.Join(dir, "cache")
-	lower := &countedLowerCache{DiskLowerCache: typedir.NewDiskLowerCache(filepath.Join(cacheDir, "lower"))}
-	emit := &countedEmitterCache{DiskEmitterCache: typedir.NewDiskEmitterCache(filepath.Join(cacheDir, "emit"))}
+	// Fresh instances for each build: a real incremental compile is a new
+	// process, so reusing the same objects here would hide a broken Flush.
+	newCaches := func() (*countedLowerCache, *countedEmitterCache) {
+		return &countedLowerCache{
+			DiskLowerCache: typedir.NewDiskLowerCache(filepath.Join(cacheDir, "lower")),
+		}, &countedEmitterCache{
+			DiskEmitterCache: typedir.NewDiskEmitterCache(filepath.Join(cacheDir, "emit")),
+		}
+	}
+	lower, emit := newCaches()
 
 	typedir.SetDefines([]string{"DEMO_SHOT"})
 	ast, packageASTs := loadIncrementalInputs(t, mainPath)
@@ -153,8 +161,7 @@ func TestIncrementalCodegenBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	ast, packageASTs = loadIncrementalInputs(t, mainPath)
-	lower.hits, lower.stores = 0, 0
-	emit.hits, emit.stores = 0, 0
+	lower, emit = newCaches() // must reload everything from disk
 
 	start := time.Now()
 	got := incrementalCodegen(t, ast, mainPath, packageASTs, lower, emit)
