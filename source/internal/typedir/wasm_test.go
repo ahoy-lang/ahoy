@@ -91,6 +91,34 @@ $
 	}
 }
 
+func TestWASMBackendStringVariables(t *testing.T) {
+	src := `program wasm_strings
+
+@ main || do
+    s: string = "hello"
+    print(s)
+    t: string = s + " world"
+    print(t)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	module, err := EmitWASM(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := runWASM(t, module)
+	if err != nil {
+		t.Fatalf("node failed: %v (%q)", err, got)
+	}
+	if got != "hello\nhello world\n" {
+		t.Fatalf("WASM string output = %q", got)
+	}
+}
+
 func TestWASMBackendStructs(t *testing.T) {
 	src := `program wasm_structs
 

@@ -364,6 +364,11 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 	for i := 0; i < arrayTemps; i++ {
 		g.locals = append(g.locals, wasmI32)
 	}
+	// Scratch locals for string values, print and concatenation. Locals are
+	// zero-initialized and cost nothing unless used.
+	for i := 0; i < 16; i++ {
+		g.locals = append(g.locals, wasmI32)
+	}
 	ftIndex := len(g.moduleTypes)
 	g.moduleTypes = append(g.moduleTypes, wasmFuncType{params: params, results: nil})
 	if fn.Result != TypeVoid {
@@ -473,6 +478,8 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 	switch e.Kind {
 	case ExprLiteral:
 		switch e.Type {
+		case TypeString:
+			return g.stringValue(e.Value)
 		case TypeBool:
 			v := int32(0)
 			if e.Value == "true" {
@@ -676,6 +683,9 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 }
 
 func (g *wasmGen) binary(e *Expr) (wasmValType, error) {
+	if e.Value == "+" && e.Args[0].Type == TypeString {
+		return g.stringConcat(e.Args[0], e.Args[1])
+	}
 	left, err := g.expr(e.Args[0])
 	if err != nil {
 		return 0, err
@@ -789,17 +799,24 @@ func (g *wasmGen) call(e *Expr) (wasmValType, error) {
 				g.callOp(op)
 				continue
 			}
-			if arg.Kind == ExprLiteral && arg.Type == TypeString {
-				offset, ok := g.stringData[arg.Value]
-				if !ok {
-					return 0, g.unsupported(e.Position, "string literal")
+			if arg.Type == TypeString {
+				if arg.Kind == ExprLiteral {
+					offset, ok := g.stringData[arg.Value]
+					if !ok {
+						return 0, g.unsupported(e.Position, "string literal")
+					}
+					g.op(0x41)
+					g.i32(int32(offset))
+					g.op(0x41)
+					g.i32(int32(len(arg.Value)))
+					g.op(0x10)
+					g.u32(3)
+					continue
 				}
-				g.op(0x41)
-				g.i32(int32(offset))
-				g.op(0x41)
-				g.i32(int32(len(arg.Value)))
-				g.op(0x10)
-				g.u32(3)
+				if _, err := g.expr(arg); err != nil {
+					return 0, err
+				}
+				g.printString()
 				continue
 			}
 			t, err := g.expr(arg)
