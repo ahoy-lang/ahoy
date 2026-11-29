@@ -171,7 +171,43 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 	for _, name := range importedFuncNames {
 		b.importedFuncs[name] = true
 	}
-	b.collectInterproceduralAliases(all)
+	skeletonOK := false
+	if sk, ok := cache.(skeletonCache); ok {
+		key := astDeclFingerprint(all) + "|" + definesFingerprint()
+		if saved, hit := sk.LookupSkeleton(key); hit {
+			if saved.Aliases == nil {
+				saved.Aliases = map[string]string{}
+			}
+			if saved.ReturnPaths == nil {
+				saved.ReturnPaths = map[string]string{}
+			}
+			if saved.CalleeAliases == nil {
+				saved.CalleeAliases = map[string][][2]string{}
+			}
+			if saved.FuncParams == nil {
+				saved.FuncParams = map[string][]string{}
+			}
+			if saved.ImportedFuncs == nil {
+				saved.ImportedFuncs = map[string]bool{}
+			}
+			b.aliases = saved.Aliases
+			b.returnPaths = saved.ReturnPaths
+			b.calleeAliases = saved.CalleeAliases
+			b.funcParams = saved.FuncParams
+			b.importedFuncs = saved.ImportedFuncs
+			skeletonOK = true
+		}
+	}
+	if !skeletonOK {
+		b.collectInterproceduralAliases(all)
+		if sk, ok := cache.(skeletonCache); ok {
+			sk.StoreSkeleton(astDeclFingerprint(all)+"|"+definesFingerprint(), &lowerSkeleton{
+				Aliases: b.aliases, ReturnPaths: b.returnPaths,
+				CalleeAliases: b.calleeAliases, FuncParams: b.funcParams,
+				ImportedFuncs: b.importedFuncs,
+			})
+		}
+	}
 	for _, child := range all.Children {
 		if child.Type == ahoy.NODE_CONSTANT_DECLARATION {
 			name := strings.TrimSuffix(strings.TrimSpace(child.Value), "::")

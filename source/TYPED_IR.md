@@ -332,16 +332,16 @@ editor edit reuses **1678 of 2008** function bodies. Measured codegen with the
 cache enabled vs disabled:
 
 ```text
-enabled:  553.6 ms cold, 533.0 ms one-file edit
-disabled: 545.3 ms cold, 536.3 ms one-file edit
+with pre-scan skeleton cache: 506.2 ms cold, 496.4 ms one-file edit
+without body/skeleton caches: 553.5 ms cold, 511.7 ms one-file edit
 ```
 
-So the cache avoids most body lowering but nets only a few milliseconds:
-whole-program pre-scans cost about 23 ms, and gob/IO for the cache offsets the
-saving. Caching pre-scan state would not recover the remaining ~470 ms — the
-dominant cost is elsewhere — so the body cache is kept for correctness and
-unit-level reuse, not as an editor-level speedup. The measurable incremental
-gains remain the per-function C emission cache and the object-file cache.
+The body cache reuses 1678 of 2008 functions on a one-file edit. The added
+pre-scan skeleton cache (keyed by declaration-level AST facts) skips
+interprocedural alias analysis when only bodies change; together they reduce
+codegen by roughly 15 ms on the editor edit. The remaining cost is dominated by
+emission and whole-program declaration setup, so the larger incremental wins
+remain the per-function C emission cache and the object-file cache.
 
 ## Performance gates
 

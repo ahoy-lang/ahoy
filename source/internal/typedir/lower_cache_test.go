@@ -9,9 +9,26 @@ import (
 )
 
 type countingLowerCache struct {
-	entries map[string]*Function
-	stores  int
-	hits    int
+	entries      map[string]*Function
+	skeletons    map[string]*lowerSkeleton
+	stores       int
+	hits         int
+	skeletonHits int
+}
+
+func (c *countingLowerCache) LookupSkeleton(key string) (*lowerSkeleton, bool) {
+	s, ok := c.skeletons[key]
+	if ok {
+		c.skeletonHits++
+	}
+	return s, ok
+}
+
+func (c *countingLowerCache) StoreSkeleton(key string, s *lowerSkeleton) {
+	if c.skeletons == nil {
+		c.skeletons = map[string]*lowerSkeleton{}
+	}
+	c.skeletons[key] = s
 }
 
 func newCountingLowerCache() *countingLowerCache {
@@ -107,6 +124,35 @@ $
 				t.Fatalf("helper was not re-lowered: %+v", lit)
 			}
 		}
+	}
+}
+
+func TestPreScanSkeletonCache(t *testing.T) {
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.ahoy")
+	helperPath := filepath.Join(dir, "helper.ahoy")
+	if err := os.WriteFile(mainPath, []byte("program p\n@ main || do\n v: int = helper()\n print(v)\n$\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helperPath, []byte("program p\n@ helper || int do\n return 41\n$\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainAST := parseWithFile(t, "program p\n@ main || do\n v: int = helper()\n print(v)\n$\n", mainPath)
+	helperAST := parseWithFile(t, "program p\n@ helper || int do\n return 41\n$\n", helperPath)
+	combined := &ahoy.ASTNode{Children: append(mainAST.Children, helperAST.Children[1:]...)}
+
+	cache := newCountingLowerCache()
+	if _, err := BuildWithCache(combined, mainPath, cache); err != nil {
+		t.Fatal(err)
+	}
+	if cache.skeletonHits != 0 || len(cache.skeletons) != 1 {
+		t.Fatalf("cold pre-scan cache = %+v", cache)
+	}
+	if _, err := BuildWithCache(combined, mainPath, cache); err != nil {
+		t.Fatal(err)
+	}
+	if cache.skeletonHits != 1 {
+		t.Fatalf("pre-scan skeleton was not reused: %+v", cache)
 	}
 }
 
