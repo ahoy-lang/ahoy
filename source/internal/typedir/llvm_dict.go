@@ -25,7 +25,7 @@ func (g *llvmGen) emitDictRuntime(dicts []Type) {
 	sort.Slice(sorted, func(i, j int) bool { return string(sorted[i]) < string(sorted[j]) })
 	for _, typ := range sorted {
 		_, value := typ.DictParts()
-		if !value.IsInteger() && value != TypeString && !value.IsFloat() {
+		if _, err := llvmType(value); err != nil {
 			continue
 		}
 		g.emitDictSupport(typ)

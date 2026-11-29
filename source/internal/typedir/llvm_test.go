@@ -255,6 +255,36 @@ $
 	}
 }
 
+func TestLLVMBackendBoolDict(t *testing.T) {
+	src := `program llvm_booldict
+
+@ main || do
+    d: dict[string, bool] = {"a": true}
+    print(d["a"])
+    d["a"] = false
+    print(d["a"])
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil || got != want {
+		t.Fatalf("LLVM bool dict output %q (%v), C11 %q", got, err, want)
+	}
+}
+
 func TestLLVMBackendDebugMetadata(t *testing.T) {
 	src := `program llvm_dbg
 
