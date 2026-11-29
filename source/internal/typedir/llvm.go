@@ -1,0 +1,1162 @@
+package typedir
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// EmitLLVMIR lowers a verified, optimized typed-IR program into textual LLVM
+// IR for the scalar subset. It is a second backend over the same IR as EmitC11:
+// lowering, optimization and verification are shared and untouched.
+//
+// Unsupported constructs fail explicitly with source positions rather than
+// being silently miscompiled. clang can turn the result into a native binary:
+//
+//	clang -O0 program.ll -o program -lm
+func EmitLLVMIR(program *Program) (string, error) {
+	if err := program.Verify(); err != nil {
+		return "", err
+	}
+	g := &llvmGen{
+		program:    program,
+		strings:    map[string]string{},
+		funcNames:  map[string]string{},
+		funcResult: map[string]Type{},
+		funcParams: map[string][]Type{},
+		vars:       []map[string]llvmVar{{}},
+	}
+	for _, fn := range program.Functions {
+		name := sanitizeIdent(fn.Name)
+		if fn == program.Main {
+			// Reserve @main for the C ABI entry wrapper.
+			name = "ahoy_user_main"
+		}
+		g.funcNames[fn.Name] = name
+		g.funcResult[fn.Name] = fn.Result
+		for _, param := range fn.Params {
+			g.funcParams[fn.Name] = append(g.funcParams[fn.Name], param.Type)
+		}
+	}
+	g.collect()
+	g.header()
+	if err := g.declarations(); err != nil {
+		return "", err
+	}
+	for _, fn := range program.Functions {
+		if fn.External {
+			continue
+		}
+		if err := g.function(fn); err != nil {
+			return "", err
+		}
+	}
+	g.emit("define i32 @main() {")
+	g.markLabel("entry")
+	mainResult := "void"
+	if program.Main.Result != TypeVoid {
+		mainResult = llvmMustType(program.Main.Result)
+	}
+	if mainResult == "void" {
+		g.emit("call void @%s()", g.funcNames[program.Main.Name])
+	} else {
+		g.emit("call %s @%s()", mainResult, g.funcNames[program.Main.Name])
+	}
+	g.emit("ret i32 0")
+	g.emit("}")
+	return g.out.String(), nil
+}
+
+type llvmVar struct {
+	name   string
+	typ    Type
+	direct bool // function parameter: an SSA value, not an alloca pointer
+}
+
+type llvmLoop struct {
+	breakLabel    string
+	continueLabel string
+}
+
+type llvmGen struct {
+	out           strings.Builder
+	program       *Program
+	nextTemp      int
+	nextLabel     int
+	nextString    int
+	strings       map[string]string // raw string -> global name
+	funcNames     map[string]string
+	funcResult    map[string]Type
+	funcParams    map[string][]Type
+	vars          []map[string]llvmVar
+	loops         []llvmLoop
+	currentResult Type
+	term          bool // current block already has a terminator
+}
+
+func (g *llvmGen) emit(format string, args ...any) {
+	fmt.Fprintf(&g.out, format+"\n", args...)
+}
+
+func (g *llvmGen) unsupported(pos Position, what string) error {
+	return &Error{Pos: pos, Msg: fmt.Sprintf("LLVM IR backend does not support %s", what)}
+}
+
+func (g *llvmGen) temp(prefix string) string {
+	g.nextTemp++
+	return fmt.Sprintf("%%%s%d", prefix, g.nextTemp)
+}
+
+func (g *llvmGen) label(prefix string) string {
+	g.nextLabel++
+	return fmt.Sprintf("%s%d", prefix, g.nextLabel)
+}
+
+func (g *llvmGen) markLabel(name string) {
+	g.emit("%s:", name)
+	g.term = false
+}
+
+func (g *llvmGen) br(target string) {
+	g.emit("br label %%%s", target)
+	g.term = true
+}
+
+func (g *llvmGen) brCond(cond, yes, no string) {
+	g.emit("br i1 %s, label %%%s, label %%%s", cond, yes, no)
+	g.term = true
+}
+
+func (g *llvmGen) pushScope() {
+	g.vars = append(g.vars, map[string]llvmVar{})
+}
+
+func (g *llvmGen) popScope() {
+	g.vars = g.vars[:len(g.vars)-1]
+}
+
+func (g *llvmGen) bind(name string, v llvmVar) {
+	g.vars[len(g.vars)-1][name] = v
+}
+
+func (g *llvmGen) lookup(name string) (llvmVar, bool) {
+	for i := len(g.vars) - 1; i >= 0; i-- {
+		if v, ok := g.vars[i][name]; ok {
+			return v, true
+		}
+	}
+	return llvmVar{}, false
+}
+
+// collect walks the whole program once so every string global can be emitted
+// at module scope before function definitions.
+func (g *llvmGen) collect() {
+	var walkExpr func(*Expr)
+	walkExpr = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprLiteral && e.Type == TypeString {
+			if _, ok := g.strings[e.Value]; !ok {
+				g.strings[e.Value] = ""
+			}
+		}
+		for _, arg := range e.Args {
+			walkExpr(arg)
+		}
+	}
+	var walkStmts func([]Stmt)
+	walkStmts = func(list []Stmt) {
+		for i := range list {
+			s := &list[i]
+			walkExpr(s.Expr)
+			walkExpr(s.Index)
+			walkExpr(s.Base)
+			walkExpr(s.End)
+			for _, result := range s.Results {
+				walkExpr(result)
+			}
+			for i := range s.Cases {
+				for _, value := range s.Cases[i].Values {
+					walkExpr(value)
+				}
+				walkStmts(s.Cases[i].Body)
+			}
+			walkStmts(s.Body)
+			walkStmts(s.Else)
+		}
+	}
+	for _, fn := range g.program.Functions {
+		for _, param := range fn.Params {
+			walkExpr(param.Default)
+		}
+		walkStmts(fn.Body)
+		walkStmts(fn.Defers)
+	}
+	for _, lambda := range g.program.Lambdas {
+		walkExpr(lambda.Body)
+	}
+	for _, sw := range g.program.SwitchExprs {
+		for _, captured := range sw.Captured {
+			walkExpr(captured.Default)
+		}
+		for i := range sw.Cases {
+			for _, value := range sw.Cases[i].Values {
+				walkExpr(value)
+			}
+			walkExpr(sw.Cases[i].Body)
+		}
+	}
+	for _, global := range g.program.Globals {
+		walkExpr(global.Init)
+	}
+	for _, static := range g.program.Statics {
+		walkExpr(static.Init)
+	}
+	for _, def := range g.program.Structs {
+		for _, field := range def.Fields {
+			walkExpr(field.Default)
+		}
+	}
+}
+
+func llvmEscape(value string) string {
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch c {
+		case '"':
+			b.WriteString("\\22")
+		case '\\':
+			b.WriteString("\\5C")
+		case '\n':
+			b.WriteString("\\0A")
+		case '\r':
+			b.WriteString("\\0D")
+		case '\t':
+			b.WriteString("\\09")
+		default:
+			if c >= 0x20 && c <= 0x7e {
+				b.WriteByte(c)
+			} else {
+				fmt.Fprintf(&b, "\\%02X", c)
+			}
+		}
+	}
+	return b.String()
+}
+
+func llvmGlobalText(name, text string) string {
+	body := llvmEscape(text) + "\\00"
+	return fmt.Sprintf("@%s = private unnamed_addr constant [%d x i8] c\"%s\", align 1",
+		name, len(text)+1, body)
+}
+
+func (g *llvmGen) header() {
+	g.emit("; Generated by Ahoy typed-IR backend (LLVM IR). Do not edit.")
+	values := make([]string, 0, len(g.strings))
+	for value := range g.strings {
+		values = append(values, value)
+	}
+	sort.Strings(values)
+	for _, value := range values {
+		g.nextString++
+		g.strings[value] = fmt.Sprintf("str%d", g.nextString)
+		g.emit("%s", llvmGlobalText(g.strings[value], value))
+	}
+	g.emit("%s", llvmGlobalText("fmt_i32", "%d\n"))
+	g.emit("%s", llvmGlobalText("fmt_i64", "%lld\n"))
+	g.emit("%s", llvmGlobalText("fmt_f64", "%.6g\n"))
+	g.emit("%s", llvmGlobalText("fmt_str", "%s\n"))
+	g.emit("%s", llvmGlobalText("fmt_bool", "%d\n"))
+	g.emit("declare i32 @printf(ptr, ...)")
+	g.emit("declare i32 @strcmp(ptr, ptr)")
+	g.emit("")
+}
+
+func llvmType(t Type) (string, error) {
+	switch t {
+	case TypeVoid:
+		return "void", nil
+	case TypeInt, TypeI32, TypeU32:
+		return "i32", nil
+	case TypeI8, TypeU8, TypeChar:
+		return "i8", nil
+	case TypeI16, TypeU16:
+		return "i16", nil
+	case TypeI64, TypeU64:
+		return "i64", nil
+	case TypeBool:
+		return "i1", nil
+	case TypeFloat, TypeDouble, TypeF64:
+		return "double", nil
+	case TypeF32:
+		return "float", nil
+	case TypeString:
+		return "ptr", nil
+	default:
+		return "", fmt.Errorf("LLVM IR backend does not support type %s", t)
+	}
+}
+
+func llvmAlign(t Type) int {
+	switch t {
+	case TypeI8, TypeU8, TypeChar, TypeBool:
+		return 1
+	case TypeI16, TypeU16:
+		return 2
+	case TypeI64, TypeU64, TypeFloat, TypeDouble, TypeF64:
+		return 8
+	default:
+		return 4
+	}
+}
+
+// convert inserts the LLVM cast corresponding to Ahoy's implicit numeric and
+// boolean conversions (the IR verifier permits these between compatible
+// scalar types).
+func (g *llvmGen) convert(value string, from, to Type) (string, error) {
+	if from == to || from == TypeVoid || to == TypeVoid {
+		return value, nil
+	}
+	fromLT, err := llvmType(from)
+	if err != nil {
+		return value, nil
+	}
+	toLT, err := llvmType(to)
+	if err != nil || fromLT == toLT {
+		return value, nil
+	}
+	out := g.temp("cast")
+	switch {
+	case from == TypeBool && to.IsInteger():
+		g.emit("%s = zext i1 %s to %s", out, value, toLT)
+	case from.IsInteger() && to == TypeBool:
+		g.emit("%s = icmp ne %s %s, 0", out, fromLT, value)
+	case from.IsInteger() && to.IsInteger():
+		if intBits(from) < intBits(to) {
+			op := "sext"
+			if isUnsigned(from) || from == TypeChar {
+				op = "zext"
+			}
+			g.emit("%s = %s %s %s to %s", out, op, fromLT, value, toLT)
+		} else {
+			g.emit("%s = trunc %s %s to %s", out, fromLT, value, toLT)
+		}
+	case from.IsInteger() && to.IsFloat():
+		op := "sitofp"
+		if isUnsigned(from) {
+			op = "uitofp"
+		}
+		g.emit("%s = %s %s %s to %s", out, op, fromLT, value, toLT)
+	case from.IsFloat() && to.IsInteger():
+		op := "fptosi"
+		if isUnsigned(to) {
+			op = "fptoui"
+		}
+		g.emit("%s = %s %s %s to %s", out, op, fromLT, value, toLT)
+	case from.IsFloat() && to.IsFloat():
+		op := "fpext"
+		if from != TypeF32 && to == TypeF32 {
+			op = "fptrunc"
+		}
+		g.emit("%s = %s %s %s to %s", out, op, fromLT, value, toLT)
+	default:
+		return value, nil
+	}
+	return out, nil
+}
+
+func llvmZero(t Type) string {
+	switch {
+	case t == TypeBool:
+		return "0"
+	case t.IsFloat():
+		return "0.0"
+	case t == TypeString:
+		return "null"
+	default:
+		return "0"
+	}
+}
+
+func (g *llvmGen) declarations() error {
+	for _, fn := range g.program.Functions {
+		if !fn.External {
+			continue
+		}
+		result, err := llvmType(fn.Result)
+		if err != nil {
+			return &Error{Pos: fn.Position, Msg: err.Error()}
+		}
+		params := make([]string, 0, len(fn.Params))
+		for i, param := range fn.Params {
+			lt, err := llvmType(param.Type)
+			if err != nil {
+				return &Error{Pos: param.Position, Msg: err.Error()}
+			}
+			params = append(params, fmt.Sprintf("%s %%p%d", lt, i))
+		}
+		g.emit("declare %s @%s(%s)", result, g.funcNames[fn.Name], strings.Join(params, ", "))
+	}
+	g.emit("")
+	return nil
+}
+
+func (g *llvmGen) function(fn *Function) error {
+	result, err := llvmType(fn.Result)
+	if err != nil {
+		return &Error{Pos: fn.Position, Msg: err.Error()}
+	}
+	if len(fn.Defers) > 0 {
+		return g.unsupported(fn.Position, "defer statements")
+	}
+	params := make([]string, 0, len(fn.Params))
+	g.currentResult = fn.Result
+	g.pushScope()
+	for i, param := range fn.Params {
+		lt, err := llvmType(param.Type)
+		if err != nil {
+			return &Error{Pos: param.Position, Msg: err.Error()}
+		}
+		params = append(params, fmt.Sprintf("%s %%p%d", lt, i))
+		g.bind(param.Name, llvmVar{name: fmt.Sprintf("p%d", i), typ: param.Type, direct: true})
+	}
+	g.emit("define %s @%s(%s) {", result, g.funcNames[fn.Name], strings.Join(params, ", "))
+	g.markLabel("entry")
+	if err := g.stmts(fn.Body); err != nil {
+		return err
+	}
+	if !g.term {
+		if fn.Result == TypeVoid {
+			g.emit("ret void")
+		} else {
+			g.emit("ret %s %s", result, llvmZero(fn.Result))
+		}
+	}
+	g.emit("}")
+	g.popScope()
+	return nil
+}
+
+func (g *llvmGen) stmts(list []Stmt) error {
+	for i := range list {
+		if err := g.stmt(&list[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *llvmGen) alloca(name string, typ Type) (string, error) {
+	lt, err := llvmType(typ)
+	if err != nil {
+		return "", err
+	}
+	local := sanitizeIdent(name)
+	if local == "" {
+		local = "v"
+	}
+	local = g.temp(local)[1:]
+	g.emit("%s = alloca %s, align %d", "%"+local, lt, llvmAlign(typ))
+	return local, nil
+}
+
+func (g *llvmGen) store(local string, typ Type, value string) {
+	lt, _ := llvmType(typ)
+	g.emit("store %s %s, ptr %%%s, align %d", lt, value, local, llvmAlign(typ))
+}
+
+func (g *llvmGen) load(v llvmVar) string {
+	lt, _ := llvmType(v.typ)
+	out := g.temp("v")
+	g.emit("%s = load %s, ptr %%%s, align %d", out, lt, v.name, llvmAlign(v.typ))
+	return out
+}
+
+func (g *llvmGen) stmt(s *Stmt) error {
+	switch s.Kind {
+	case StmtDecl:
+		local, err := g.alloca(s.Name, s.Type)
+		if err != nil {
+			return &Error{Pos: s.Position, Msg: err.Error()}
+		}
+		g.bind(s.Name, llvmVar{name: local, typ: s.Type})
+		if s.Expr != nil {
+			value, err := g.expr(s.Expr)
+			if err != nil {
+				return err
+			}
+			value, err = g.convert(value, s.Expr.Type, s.Type)
+			if err != nil {
+				return err
+			}
+			g.store(local, s.Type, value)
+		}
+		return nil
+	case StmtAssign:
+		if s.Member != "" || s.Index != nil || s.Lvalue {
+			return g.unsupported(s.Position, "member, index and lvalue assignments")
+		}
+		v, ok := g.lookup(s.Name)
+		if !ok {
+			return &Error{Pos: s.Position, Msg: fmt.Sprintf("LLVM backend: unknown assignment target %q", s.Name)}
+		}
+		value, err := g.expr(s.Expr)
+		if err != nil {
+			return err
+		}
+		value, err = g.convert(value, s.Expr.Type, v.typ)
+		if err != nil {
+			return err
+		}
+		g.store(v.name, v.typ, value)
+		return nil
+	case StmtExpr:
+		if s.Expr == nil {
+			return nil
+		}
+		_, err := g.expr(s.Expr)
+		return err
+	case StmtReturn:
+		if len(s.Results) > 0 {
+			return g.unsupported(s.Position, "multiple return values")
+		}
+		if s.Expr == nil {
+			g.emit("ret void")
+		} else {
+			value, err := g.expr(s.Expr)
+			if err != nil {
+				return err
+			}
+			value, err = g.convert(value, s.Expr.Type, g.currentResult)
+			if err != nil {
+				return err
+			}
+			lt := llvmMustType(g.currentResult)
+			g.emit("ret %s %s", lt, value)
+		}
+		g.term = true
+		return nil
+	case StmtBlock:
+		g.pushScope()
+		err := g.stmts(s.Body)
+		g.popScope()
+		return err
+	case StmtIf:
+		cond, err := g.asI1(s.Expr)
+		if err != nil {
+			return err
+		}
+		thenLabel, elseLabel, merge := g.label("then"), g.label("else"), g.label("ifend")
+		g.brCond(cond, thenLabel, elseLabel)
+		g.markLabel(thenLabel)
+		g.pushScope()
+		if err := g.stmts(s.Body); err != nil {
+			return err
+		}
+		g.popScope()
+		if !g.term {
+			g.br(merge)
+		}
+		g.markLabel(elseLabel)
+		g.pushScope()
+		if err := g.stmts(s.Else); err != nil {
+			return err
+		}
+		g.popScope()
+		if !g.term {
+			g.br(merge)
+		}
+		g.markLabel(merge)
+		return nil
+	case StmtWhile:
+		condLabel, bodyLabel, merge := g.label("whilecond"), g.label("whilebody"), g.label("whileend")
+		g.br(condLabel)
+		g.markLabel(condLabel)
+		cond, err := g.asI1(s.Expr)
+		if err != nil {
+			return err
+		}
+		g.brCond(cond, bodyLabel, merge)
+		g.markLabel(bodyLabel)
+		g.loops = append(g.loops, llvmLoop{breakLabel: merge, continueLabel: condLabel})
+		g.pushScope()
+		err = g.stmts(s.Body)
+		g.popScope()
+		g.loops = g.loops[:len(g.loops)-1]
+		if err != nil {
+			return err
+		}
+		if !g.term {
+			g.br(condLabel)
+		}
+		g.markLabel(merge)
+		return nil
+	case StmtForRange:
+		return g.forRange(s)
+	case StmtBreak, StmtContinue:
+		if len(g.loops) == 0 {
+			return g.unsupported(s.Position, "loop control outside a loop")
+		}
+		loop := g.loops[len(g.loops)-1]
+		if s.Kind == StmtBreak {
+			g.br(loop.breakLabel)
+		} else {
+			g.br(loop.continueLabel)
+		}
+		return nil
+	case StmtSwitch:
+		return g.switchStmt(s)
+	case StmtDefer, StmtJoin, StmtTupleAssign, StmtForIn, StmtForInDict:
+		return g.unsupported(s.Position, fmt.Sprintf("statement kind %d", s.Kind))
+	default:
+		return g.unsupported(s.Position, fmt.Sprintf("statement kind %d", s.Kind))
+	}
+}
+
+func (g *llvmGen) forRange(s *Stmt) error {
+	lt, err := llvmType(s.Type)
+	if err != nil {
+		return &Error{Pos: s.Position, Msg: err.Error()}
+	}
+	local, err := g.alloca(s.Name, s.Type)
+	if err != nil {
+		return &Error{Pos: s.Position, Msg: err.Error()}
+	}
+	start, err := g.expr(s.Expr)
+	if err != nil {
+		return err
+	}
+	g.store(local, s.Type, start)
+	condLabel, bodyLabel, incLabel, merge := g.label("forcond"), g.label("forbody"), g.label("forinc"), g.label("forend")
+	g.br(condLabel)
+	g.markLabel(condLabel)
+	current := g.load(llvmVar{name: local, typ: s.Type})
+	end, err := g.expr(s.End)
+	if err != nil {
+		return err
+	}
+	cmp := g.temp("cmp")
+	op := "icmp slt"
+	if isUnsigned(s.Type) {
+		op = "icmp ult"
+	} else if s.Type.IsFloat() {
+		op = "fcmp olt"
+	}
+	g.emit("%s = %s %s %s, %s", cmp, op, lt, current, end)
+	g.brCond(cmp, bodyLabel, merge)
+	g.markLabel(bodyLabel)
+	g.loops = append(g.loops, llvmLoop{breakLabel: merge, continueLabel: incLabel})
+	g.pushScope()
+	g.bind(s.Name, llvmVar{name: local, typ: s.Type})
+	err = g.stmts(s.Body)
+	g.popScope()
+	g.loops = g.loops[:len(g.loops)-1]
+	if err != nil {
+		return err
+	}
+	if !g.term {
+		g.br(incLabel)
+	}
+	g.markLabel(incLabel)
+	next := g.temp("next")
+	one := "1"
+	if s.Type.IsFloat() {
+		one = "1.0"
+	}
+	opName := "add"
+	if s.Type.IsFloat() {
+		opName = "fadd"
+	}
+	g.emit("%s = %s %s %s, %s", next, opName, lt, current, one)
+	g.store(local, s.Type, next)
+	g.br(condLabel)
+	g.markLabel(merge)
+	return nil
+}
+
+func (g *llvmGen) switchStmt(s *Stmt) error {
+	subject, err := g.expr(s.Expr)
+	if err != nil {
+		return err
+	}
+	subType, err := llvmType(s.Expr.Type)
+	if err != nil {
+		return &Error{Pos: s.Position, Msg: err.Error()}
+	}
+	merge := g.label("switchend")
+	labels := make([]string, len(s.Cases))
+	for i := range labels {
+		labels[i] = g.label("swcase")
+	}
+	defaultLabel := merge
+	hasDefault := false
+	for i, arm := range s.Cases {
+		if arm.Default {
+			defaultLabel = labels[i]
+			hasDefault = true
+		}
+	}
+	// One comparison block per case value gives a deterministic, side-effect
+	// preserving evaluation order and handles multiple values per arm.
+	valueCount := 0
+	for _, arm := range s.Cases {
+		if !arm.Default {
+			valueCount += len(arm.Values)
+		}
+	}
+	checks := make([]string, valueCount)
+	for i := range checks {
+		checks[i] = g.label("swcheck")
+	}
+	start := merge
+	if valueCount > 0 {
+		start = checks[0]
+	} else if hasDefault {
+		start = defaultLabel
+	}
+	g.br(start)
+	checkIndex := 0
+	for i, arm := range s.Cases {
+		if arm.Default {
+			continue
+		}
+		for _, value := range arm.Values {
+			g.markLabel(checks[checkIndex])
+			v, err := g.expr(value)
+			if err != nil {
+				return err
+			}
+			cmp := g.temp("swcmp")
+			if value.Type == TypeString {
+				g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", cmp, subject, v)
+				g.emit("%s = icmp eq i32 %s, 0", cmp, cmp)
+			} else {
+				g.emit("%s = icmp eq %s %s, %s", cmp, subType, subject, v)
+			}
+			nextCheck := merge
+			if checkIndex+1 < valueCount {
+				nextCheck = checks[checkIndex+1]
+			} else if hasDefault {
+				nextCheck = defaultLabel
+			}
+			g.brCond(cmp, labels[i], nextCheck)
+			checkIndex++
+		}
+	}
+	for i, arm := range s.Cases {
+		g.markLabel(labels[i])
+		g.loops = append(g.loops, llvmLoop{breakLabel: merge, continueLabel: merge})
+		g.pushScope()
+		err := g.stmts(arm.Body)
+		g.popScope()
+		g.loops = g.loops[:len(g.loops)-1]
+		if err != nil {
+			return err
+		}
+		if !g.term {
+			g.br(merge)
+		}
+	}
+	g.markLabel(merge)
+	return nil
+}
+
+func (g *llvmGen) asI1(e *Expr) (string, error) {
+	value, err := g.expr(e)
+	if err != nil {
+		return "", err
+	}
+	if e.Type == TypeBool {
+		return value, nil
+	}
+	out := g.temp("truth")
+	switch {
+	case e.Type.IsInteger():
+		g.emit("%s = icmp ne %s %s, 0", out, llvmMustType(e.Type), value)
+	case e.Type.IsFloat():
+		g.emit("%s = fcmp one %s %s, 0.0", out, llvmMustType(e.Type), value)
+	case e.Type == TypeString:
+		g.emit("%s = icmp ne ptr %s, null", out, value)
+	default:
+		return "", g.unsupported(e.Position, "condition type "+string(e.Type))
+	}
+	return out, nil
+}
+
+func llvmMustType(t Type) string {
+	lt, err := llvmType(t)
+	if err != nil {
+		return "i32"
+	}
+	return lt
+}
+
+func (g *llvmGen) expr(e *Expr) (string, error) {
+	if e == nil {
+		return "", &Error{Msg: "LLVM backend received nil expression"}
+	}
+	switch e.Kind {
+	case ExprLiteral:
+		return g.literal(e)
+	case ExprVar:
+		v, ok := g.lookup(e.Value)
+		if !ok {
+			return "", &Error{Pos: e.Position, Msg: fmt.Sprintf("LLVM backend: unknown variable %q", e.Value)}
+		}
+		if v.direct {
+			return "%" + v.name, nil
+		}
+		return g.load(v), nil
+	case ExprUnary:
+		return g.unary(e)
+	case ExprBinary:
+		return g.binary(e)
+	case ExprTernary:
+		return g.ternary(e)
+	case ExprCall:
+		return g.call(e)
+	default:
+		return "", g.unsupported(e.Position, fmt.Sprintf("expression kind %d", e.Kind))
+	}
+}
+
+func (g *llvmGen) literal(e *Expr) (string, error) {
+	switch e.Type {
+	case TypeBool:
+		if e.Value == "true" {
+			return "1", nil
+		}
+		return "0", nil
+	case TypeString:
+		name, ok := g.strings[e.Value]
+		if !ok {
+			return "", &Error{Pos: e.Position, Msg: "LLVM backend: missing string constant"}
+		}
+		return "@" + name, nil
+	case TypeChar:
+		if len(e.Value) == 0 {
+			return "0", nil
+		}
+		return strconv.Itoa(int(e.Value[0])), nil
+	case TypeFloat, TypeDouble, TypeF32, TypeF64:
+		f, err := strconv.ParseFloat(e.Value, 64)
+		if err != nil {
+			return "", &Error{Pos: e.Position, Msg: "LLVM backend: invalid float literal " + e.Value}
+		}
+		text := strconv.FormatFloat(f, 'g', -1, 64)
+		if !strings.ContainsAny(text, ".eE") {
+			text += ".0"
+		}
+		return text, nil
+	default:
+		if _, err := llvmType(e.Type); err != nil {
+			return "", &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		return e.Value, nil
+	}
+}
+
+func (g *llvmGen) unary(e *Expr) (string, error) {
+	value, err := g.expr(e.Args[0])
+	if err != nil {
+		return "", err
+	}
+	lt := llvmMustType(e.Type)
+	out := g.temp("u")
+	switch e.Value {
+	case "not":
+		g.emit("%s = xor i1 %s, true", out, value)
+	case "+":
+		return value, nil
+	case "-":
+		if e.Type.IsFloat() {
+			g.emit("%s = fsub %s 0.0, %s", out, lt, value)
+		} else {
+			g.emit("%s = sub %s 0, %s", out, lt, value)
+		}
+	case "bnot":
+		g.emit("%s = xor %s %s, -1", out, lt, value)
+	default:
+		return "", g.unsupported(e.Position, "unary operator "+e.Value)
+	}
+	return out, nil
+}
+
+func (g *llvmGen) binary(e *Expr) (string, error) {
+	left, err := g.expr(e.Args[0])
+	if err != nil {
+		return "", err
+	}
+	switch e.Value {
+	case "and", "or":
+		return g.shortCircuit(e, left)
+	}
+	right, err := g.expr(e.Args[1])
+	if err != nil {
+		return "", err
+	}
+	out := g.temp("b")
+	operand := e.Args[0].Type
+	lt := llvmMustType(operand)
+	if operand == TypeString && (e.Value == "is" || e.Value == "is not" || e.Value == "==" || e.Value == "!=") {
+		cmp := g.temp("strcmp")
+		g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", cmp, left, right)
+		g.emit("%s = icmp eq i32 %s, 0", out, cmp)
+		if e.Value == "is not" || e.Value == "!=" {
+			g.emit("%s = xor i1 %s, true", out, out)
+		}
+		return out, nil
+	}
+	if e.Type == TypeBool {
+		switch e.Value {
+		case "is", "==":
+			g.emit("%s = icmp eq %s %s, %s", out, lt, left, right)
+			return out, nil
+		case "is not", "!=":
+			g.emit("%s = icmp ne %s %s, %s", out, lt, left, right)
+			return out, nil
+		}
+	}
+	switch e.Value {
+	case "+", "-", "*", "/", "%", "band", "bor", "bxor", "shl", "shr":
+		op, err := llvmArithOp(e.Value, operand)
+		if err != nil {
+			return "", &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		resultType := llvmMustType(e.Type)
+		g.emit("%s = %s %s %s, %s", out, op, resultType, left, right)
+		return out, nil
+	case "<", "<=", ">", ">=", "is", "is not", "==", "!=":
+		op, err := llvmCompareOp(e.Value, operand)
+		if err != nil {
+			return "", &Error{Pos: e.Position, Msg: err.Error()}
+		}
+		g.emit("%s = %s %s %s, %s", out, op, lt, left, right)
+		return out, nil
+	default:
+		return "", g.unsupported(e.Position, "binary operator "+e.Value)
+	}
+}
+
+func llvmArithOp(op string, t Type) (string, error) {
+	if t.IsFloat() {
+		switch op {
+		case "+":
+			return "fadd", nil
+		case "-":
+			return "fsub", nil
+		case "*":
+			return "fmul", nil
+		case "/":
+			return "fdiv", nil
+		}
+		return "", fmt.Errorf("operator %s needs integer operands", op)
+	}
+	switch op {
+	case "+":
+		return "add", nil
+	case "-":
+		return "sub", nil
+	case "*":
+		return "mul", nil
+	case "/":
+		if isUnsigned(t) {
+			return "udiv", nil
+		}
+		return "sdiv", nil
+	case "%":
+		if isUnsigned(t) {
+			return "urem", nil
+		}
+		return "srem", nil
+	case "band":
+		return "and", nil
+	case "bor":
+		return "or", nil
+	case "bxor":
+		return "xor", nil
+	case "shl":
+		return "shl", nil
+	case "shr":
+		if isUnsigned(t) {
+			return "lshr", nil
+		}
+		return "ashr", nil
+	}
+	return "", fmt.Errorf("unsupported arithmetic operator %s", op)
+}
+
+func llvmCompareOp(op string, t Type) (string, error) {
+	if t.IsFloat() {
+		switch op {
+		case "is", "==":
+			return "fcmp oeq", nil
+		case "is not", "!=":
+			return "fcmp one", nil
+		case "<":
+			return "fcmp olt", nil
+		case "<=":
+			return "fcmp ole", nil
+		case ">":
+			return "fcmp ogt", nil
+		case ">=":
+			return "fcmp oge", nil
+		}
+		return "", fmt.Errorf("unsupported comparison %s", op)
+	}
+	signed := !isUnsigned(t)
+	switch op {
+	case "is", "==":
+		return "icmp eq", nil
+	case "is not", "!=":
+		return "icmp ne", nil
+	case "<":
+		if signed {
+			return "icmp slt", nil
+		}
+		return "icmp ult", nil
+	case "<=":
+		if signed {
+			return "icmp sle", nil
+		}
+		return "icmp ule", nil
+	case ">":
+		if signed {
+			return "icmp sgt", nil
+		}
+		return "icmp ugt", nil
+	case ">=":
+		if signed {
+			return "icmp sge", nil
+		}
+		return "icmp uge", nil
+	}
+	return "", fmt.Errorf("unsupported comparison %s", op)
+}
+
+func (g *llvmGen) shortCircuit(e *Expr, left string) (string, error) {
+	rhsLabel, shortLabel, merge := g.label("scrhs"), g.label("scshort"), g.label("scend")
+	if e.Value == "and" {
+		g.brCond(left, rhsLabel, shortLabel)
+	} else {
+		g.brCond(left, shortLabel, rhsLabel)
+	}
+	g.markLabel(rhsLabel)
+	right, err := g.expr(e.Args[1])
+	if err != nil {
+		return "", err
+	}
+	g.br(merge)
+	g.markLabel(shortLabel)
+	g.br(merge)
+	g.markLabel(merge)
+	out := g.temp("sc")
+	shortValue := "false"
+	if e.Value == "or" {
+		shortValue = "true"
+	}
+	g.emit("%s = phi i1 [ %s, %%%s ], [ %s, %%%s ]", out, right, rhsLabel, shortValue, shortLabel)
+	return out, nil
+}
+
+func (g *llvmGen) ternary(e *Expr) (string, error) {
+	cond, err := g.asI1(e.Args[0])
+	if err != nil {
+		return "", err
+	}
+	thenLabel, elseLabel, merge := g.label("truet"), g.label("false"), g.label("tend")
+	g.brCond(cond, thenLabel, elseLabel)
+	g.markLabel(thenLabel)
+	yes, err := g.expr(e.Args[1])
+	if err != nil {
+		return "", err
+	}
+	g.br(merge)
+	g.markLabel(elseLabel)
+	no, err := g.expr(e.Args[2])
+	if err != nil {
+		return "", err
+	}
+	g.br(merge)
+	g.markLabel(merge)
+	out := g.temp("tern")
+	lt := llvmMustType(e.Type)
+	g.emit("%s = phi %s [ %s, %%%s ], [ %s, %%%s ]", out, lt, yes, thenLabel, no, elseLabel)
+	return out, nil
+}
+
+func (g *llvmGen) call(e *Expr) (string, error) {
+	if e.Value == "print" || e.Value == "ahoy" {
+		for _, arg := range e.Args {
+			value, err := g.expr(arg)
+			if err != nil {
+				return "", err
+			}
+			g.printArg(arg, value)
+		}
+		return "", nil
+	}
+	name, ok := g.funcNames[e.Value]
+	if !ok {
+		return "", g.unsupported(e.Position, "call to "+e.Value)
+	}
+	args := make([]string, 0, len(e.Args))
+	params := g.funcParams[e.Value]
+	for i, arg := range e.Args {
+		value, err := g.expr(arg)
+		if err != nil {
+			return "", err
+		}
+		argType := arg.Type
+		if i < len(params) {
+			value, err = g.convert(value, arg.Type, params[i])
+			if err != nil {
+				return "", err
+			}
+			argType = params[i]
+		}
+		lt := llvmMustType(argType)
+		args = append(args, lt+" "+value)
+	}
+	result, _ := llvmType(e.Type)
+	if e.Type == TypeVoid {
+		g.emit("call void @%s(%s)", name, strings.Join(args, ", "))
+		return "", nil
+	}
+	out := g.temp("call")
+	g.emit("%s = call %s @%s(%s)", out, result, name, strings.Join(args, ", "))
+	return out, nil
+}
+
+func (g *llvmGen) printArg(arg *Expr, value string) {
+	format := "fmt_i32"
+	lt := "i32"
+	switch {
+	case arg.Type.IsFloat():
+		format = "fmt_f64"
+		lt = llvmMustType(arg.Type)
+	case arg.Type == TypeString:
+		format = "fmt_str"
+		lt = "ptr"
+	case arg.Type == TypeI64 || arg.Type == TypeU64:
+		format = "fmt_i64"
+		lt = "i64"
+	case arg.Type == TypeBool:
+		extended := g.temp("bool")
+		g.emit("%s = zext i1 %s to i32", extended, value)
+		value = extended
+	case arg.Type.IsInteger() && arg.Type != TypeInt:
+		// C varargs promote narrow integers to int.
+		extended := g.temp("ext")
+		op := "zext"
+		if !isUnsigned(arg.Type) && arg.Type != TypeChar {
+			op = "sext"
+		}
+		g.emit("%s = %s %s %s to i32", extended, op, llvmMustType(arg.Type), value)
+		value = extended
+	}
+	g.emit("call i32 (ptr, ...) @printf(ptr @%s, %s %s)", format, lt, value)
+}

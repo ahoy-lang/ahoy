@@ -19,6 +19,8 @@ import (
 
 	"ahoy"
 
+	"ahoy/source/internal/typedir"
+
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -1691,6 +1693,7 @@ func main() {
 	coldReloadFlag := flag.Bool("coldreload", false, "Enable cold reload (auto-recompile and restart on file changes) - development only")
 	singleTUFlag := flag.Bool("single-tu", false, "Force single-translation-unit codegen (legacy fallback)")
 	typedIRFlag := flag.Bool("typed-ir", false, "Use the experimental typed-IR -> portable C11 backend (legacy codegen remains the default)")
+	typedIRBackendFlag := flag.String("typed-ir-backend", "c11", "Typed IR emitter: c11 (default) or llvm-ir (scalar subset, needs clang)")
 	outputNameFlag := flag.String("o", "", "Override output executable name (default: input file basename)")
 	outputDirFlag := flag.String("output-dir", "", "Directory for generated C/header files (default: output)")
 	arenaRoutingFlag := flag.String("arena-routing", "off", "Arena routing level: off|temps|locals|all")
@@ -1815,6 +1818,13 @@ func main() {
 	if *typedIRFlag && (*hotReloadFlag || *coldReloadFlag || *seaFlag) {
 		fmt.Println("Error: -typed-ir cannot be combined with -hotreload, -coldreload, or -sea")
 		fmt.Println("The typed-IR backend currently targets portable C11 compiled by TCC/GCC/Clang.")
+		os.Exit(1)
+	}
+	if !*typedIRFlag && *typedIRBackendFlag != "c11" {
+		fmt.Fprintln(os.Stderr, "Note: -typed-ir-backend only applies with -typed-ir; ignoring it for this build")
+	}
+	if _, err := typedir.BackendByName(*typedIRBackendFlag); err != nil && *typedIRFlag {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 
@@ -2099,8 +2109,12 @@ func main() {
 		Profile:      *profCompFlag,
 		TypedIR:      *typedIRFlag,
 	}
-	if code, handled := runFastCachedBuild(fastFlags); handled {
-		os.Exit(code)
+	// The LLVM backend writes LLVM IR rather than the C files tracked by the
+	// executable cache, so it must not consume a cached legacy/typed C build.
+	if !(*typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag)) {
+		if code, handled := runFastCachedBuild(fastFlags); handled {
+			os.Exit(code)
+		}
 	}
 
 	// Initialize package manager. Per-package validation is off on this path:
@@ -2286,6 +2300,22 @@ func main() {
 	var files map[string]string
 	codegenCached := false
 	SpawnUsed = false // reset per compile; cache hits are scanned below
+	if *typedIRFlag && isLLVMIRBackendName(*typedIRBackendFlag) {
+		genPackages := collectPackages(pkg, imports)
+		packageASTs := []*ahoy.ASTNode{}
+		for _, imported := range genPackages {
+			for _, importedFile := range imported.Files {
+				if importedFile.AST != nil {
+					packageASTs = append(packageASTs, importedFile.AST)
+				}
+			}
+		}
+		if err := runTypedIRLLVMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "Typed IR LLVM backend error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *typedIRFlag {
 		// Separate backend path with its own generated-C cache identity. The
 		// fingerprint covers every source/header and -D define; typed IR is
@@ -3422,6 +3452,7 @@ func showHelp() {
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
+	fmt.Println("  -typed-ir-backend <name>  Typed IR emitter: c11 (default) or llvm-ir (scalar subset)")
 	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")
 	fmt.Println("  -emit-c-out <path>  -emit-c output path (default - = stdout)")
 	fmt.Println("  -emit-manifest <path>  Write the -emit-c build manifest JSON")

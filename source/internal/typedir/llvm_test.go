@@ -1,0 +1,135 @@
+package typedir
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func compileAndRunLLVM(t *testing.T, ir string) (string, error) {
+	t.Helper()
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip("clang not available")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "program.ll")
+	exe := filepath.Join(dir, "program")
+	if err := os.WriteFile(source, []byte(ir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(clang, "-O0", source, "-o", exe, "-lm")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("clang failed: %v\n%s\nIR:\n%s", err, out, ir)
+	}
+	run := exec.Command(exe)
+	out, err := run.CombinedOutput()
+	return string(out), err
+}
+
+// TestLLVMBackendParityWithC11 compiles the same optimized typed IR through
+// the LLVM IR backend and the C11 backend and compares observable output.
+func TestLLVMBackendParityWithC11(t *testing.T) {
+	src := `program llvm_parity
+
+@ add |a:int, b:int| int do
+    return a + b
+$
+
+@ classify |x:int| string do
+    if x < 0 then
+        return "negative"
+    $
+    elif x is 0 then
+        return "zero"
+    $
+    else
+        return "positive"
+    $
+$
+
+@ main || do
+    total: int = 0
+    loop i: 0 to 5 do
+        total = add(total, i)
+    $
+    print(total)
+    print(classify(-2))
+    print(classify(0))
+    print(classify(3))
+    flag: bool = total > 5 and true
+    if flag then
+        print("yes")
+    $
+    else
+        print("no")
+    $
+    value: int = flag ?? 42 : 7
+    print(value)
+    print(1.5)
+    print(true)
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	c, err := EmitC11(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compileAndRun(t, c)
+	ir, err := EmitLLVMIR(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := compileAndRunLLVM(t, ir)
+	if err != nil {
+		t.Fatalf("LLVM program failed: %v (%q)", err, got)
+	}
+	if got != want {
+		t.Fatalf("LLVM output %q, C11 output %q", got, want)
+	}
+}
+
+// TestLLVMBackendRejectsUnsupportedIR checks that features outside the LLVM
+// scalar subset fail explicitly instead of being silently miscompiled.
+func TestLLVMBackendRejectsUnsupportedIR(t *testing.T) {
+	src := `program llvm_unsupported
+
+@ main || do
+    xs: array[int] = [1, 2, 3]
+    print(xs.length())
+$
+`
+	program, err := lowerForTest(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Optimize(program)
+	if _, err := EmitLLVMIR(program); err == nil {
+		t.Fatal("expected an explicit LLVM backend error for arrays")
+	} else if !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBackendRegistry(t *testing.T) {
+	for _, name := range []string{"c11", "llvm-ir", "llvm"} {
+		backend, err := BackendByName(name)
+		if err != nil || backend == nil {
+			t.Fatalf("BackendByName(%q): %v", name, err)
+		}
+	}
+	if _, err := BackendByName("nope"); err == nil {
+		t.Fatal("unknown backend name should fail")
+	}
+	c11, _ := BackendByName("c11")
+	llvm, _ := BackendByName("llvm-ir")
+	if c11.Name() != "c11" || llvm.Name() != "llvm-ir" {
+		t.Fatalf("unexpected backend names: %q %q", c11.Name(), llvm.Name())
+	}
+}

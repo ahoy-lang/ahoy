@@ -21,6 +21,9 @@ ahoy -f program.ahoy -typed-ir -emit-c -emit-c-out program.c
 
 # Optimized release build
 ahoy -f program.ahoy -typed-ir -release -r
+
+# Second backend: emit textual LLVM IR and run it with clang
+ahoy -f program.ahoy -typed-ir -typed-ir-backend=llvm-ir -r
 ```
 
 `-typed-ir` currently cannot be combined with `-sea`, `-hotreload`, or
@@ -29,6 +32,27 @@ ASTs and validation, generated C, and successfully linked executables. Cache
 keys include the backend, every source/header content hash, `-D` defines,
 codegen flags, and compiler identity, so legacy and typed-IR artifacts cannot
 be served to each other.
+
+## Optimization stage and pluggable backends
+
+Between lowering and emission the pipeline runs `typedir.Optimize`: a
+single-assignment local analysis (the SSA subset of the structured IR) feeds
+conservative constant folding, scalar copy propagation, and dead-code
+elimination. It never folds a trapping operation, never reorders evaluation,
+and drops only pure expression statements and statically unreachable branches.
+Generated C remains deterministic.
+
+Emitters implement a small `Backend` interface (`Name`, `Emit`) over the same
+lowered, optimized and verified `Program`:
+
+- `c11` — the default portable C11 emitter.
+- `llvm-ir` — textual LLVM IR for the scalar subset (integers, floats, bools,
+  strings, locals, calls, branches, loops, switch, and short-circuit logic).
+  Unsupported IR constructs fail with a source-positioned error. With `-r` the
+  compiler emits `<program>.ll`, builds it with `clang -O0`, and runs it.
+
+Adding another backend requires no lowering changes: implement `Backend` and
+register its name in `internal/typedir/backend.go`.
 
 ## Why choose typed IR
 
