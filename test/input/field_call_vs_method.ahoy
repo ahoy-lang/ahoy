@@ -9,7 +9,7 @@ program field_call_vs_method
 ? and fields that hold function values (ready, process, physics, draw), so
 ? every call through those fields was reported as a missing method.
 
-@ twice |x:int| int:
+@ twice |x:int| int do
 	return x * 2
 $
 
@@ -18,11 +18,11 @@ struct Handler:
 	name: string
 $
 
-@ (h Handler) shout |text:string| string:
+@ (h Handler) shout |text:string| string do
 	return text + "!"
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	h: Handler = Handler{cb: &twice, name: "h".dupe()}

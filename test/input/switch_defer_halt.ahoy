@@ -4,7 +4,7 @@ program switch_defer_halt
 ? over their block end, so halt/next flush them first (exactly once — every
 ? other path skips the flush and uses the block end as before).
 
-@ main ||:
+@ main || do
 	expected: []
 	loop i:0 to 4 do
 		tmp: "v" + "!"

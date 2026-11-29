@@ -1,6 +1,6 @@
 program switch_arms
 
-@ pick |i: int| string:
+@ pick |i:int| string do
   switch i:
     on 0: return "fire"
     on 1: return "smoke"
@@ -10,7 +10,7 @@ program switch_arms
   return ""
 $
 
-@ main ||:
+@ main || do
   a: pick(0)
   print(a)
 $

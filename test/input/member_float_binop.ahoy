@@ -9,7 +9,7 @@ struct Pt:
 	y: float
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	a: Pt = Pt{x: 0.7, y: 2.0}
 	b: Pt = Pt{x: 3.0, y: 4.0}

@@ -9,24 +9,24 @@ expected.push("15");
 
 
 
-name, phone: multiple("Alice", 1234567890)
+name, phone := multiple("Alice", 1234567890)
 print(name,phone)
 expected.push("Alice 1234567890")
 
-@ multiple |name:string,phone:int| string,int:
+@ multiple |name:string,phone:int| string,int do
 	return name, phone
 $
 
-@ multiple_infer |name:string,phone:any| string,int:
+@ multiple_infer |name:string,phone:any| string,int do
 	return name, phone
 $
 
-name1, phone2 : multiple_infer("Alice", 1234567890)
+name1, phone2 := multiple_infer("Alice", 1234567890)
 print(name1,phone2)
 expected.push("Alice 1234567890")
 
 ? test_generics infer
-@ test_generics |name:any,phone:any,location:generic,postcode:any| string,int,string,int:
+@ test_generics |name:any,phone:any,location:generic,postcode:any| string,int,string,int do
 	return name, phone,location,postcode
 $
 
@@ -36,7 +36,7 @@ expected.push("string int string int");
 
 
 ? test_defer in function
-@ test_defer || void:
+@ test_defer || void do
 	print("no-defer1")
 	defer print("defer1")
 	defer print("defer2")
@@ -53,7 +53,7 @@ expected.push("defer1")
 
 
 
-@ return_typed_dict_and_array || array[int],dict<string,int>:
+@ return_typed_dict_and_array || array[int],dict<string,int> do
   my_nums:array[int] = [1, 2, 3]
   my_dictionary:dict<string,int> = <"a": 1, "b": 2>
   print("Data processed")
@@ -67,14 +67,14 @@ expected.push("Data processed")
 expected.push("[1, 2, 3]")
 expected.push("[1, 2, 3] {\"a\": 1, \"b\": 2}")
 
-@ test_dictionary||dict<string,int>,dict<string,int>:
+@ test_dictionary ||dict<string,int>,dict<string,int> do
 	test_dict :dict<string,int> = <"a": 1, "b": 2>;
 	test_dict2:dict<string,int> = <"c": 3, "d": 4>;
 	return test_dict,test_dict2
 $
 ? Test typed parameters
-@ test_typed_params |arr:array[string], count:int|dict<string,int>,dict<string,int>:
-	new_dict,new_dict2: test_dictionary();
+@ test_typed_params |arr:array[string], count:int|dict<string,int>,dict<string,int> do
+	new_dict, new_dict2 := test_dictionary();
 	? defer free|new_dict|
 	? defer free|new_dict2|
 	? print|new_dict,new_dict2|
@@ -91,11 +91,11 @@ array_test:array[string]= ["hello", "world"]
 expected.push("hello")
 expected.push("world")
 expected.push(42)
-testi, testi2: test_typed_params(array_test, 42)
+testi, testi2 := test_typed_params(array_test, 42)
 print(testi,testi2)
 expected.push("{\"a\": 1, \"b\": 2} {\"c\": 3, \"d\": 4}")
 
-@ example_function |x:int,y:int,z:int| void:
+@ example_function |x:int,y:int,z:int| void do
 	print(x,y,z)
 $
 expected.push("10 20 30")
@@ -109,12 +109,12 @@ z:30
 screen_height:1080
 screen_width:1920
 ? test param name same and arg name same so should become named argument
-@ implicit_named_args |screen_height:int,screen_width:int,expected:array| void:
+@ implicit_named_args |screen_height:int,screen_width:int,expected:array| void do
 	print(screen_height, screen_width)
 	msg: f"1080 1920"
 	expected.push(msg)
 $
-@ explicit_named_args |screen_height:int,screen_width:int,expected:array| void:
+@ explicit_named_args |screen_height:int,screen_width:int,expected:array| void do
 	print(screen_height, screen_width)
 	msg: f"1080 1920"
 	expected.push(msg)

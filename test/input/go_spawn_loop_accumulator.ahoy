@@ -4,11 +4,11 @@ program go_spawn_loop_accumulator
 ? block-end join completes each iteration before the next one starts.
 ? The internal readers/writer graph also orders any overlap that survives.
 
-@ add_to |a:array[int], v:int| void:
+@ add_to |a:array[int], v:int| void do
 	a[0] = a[0] + v
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

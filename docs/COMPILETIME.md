@@ -11,7 +11,7 @@ at compile time instead:
 MAX::int= 4
 SMALL::int= 2
 
-@ main ||:
+@ main || do
 	when MAX > 3 then
 		print("big")
 	$ else
@@ -47,7 +47,7 @@ runtime. They work in `when` conditions and in ordinary expressions:
 Example — a count that can never drift from the enum it describes:
 
 ```ahoy
-@ audio_bus_count || int:
+@ audio_bus_count || int do
 	return member_count(AudioBus)
 $
 ```
@@ -85,7 +85,7 @@ sum Message:
 	QUIT
 $
 
-@ describe :: |m: Message| string:
+@ describe |m: Message| string do
 	switch m.kind:
 		on .TEXT: return m.text
 		on .DATA: return f"data[{m.count}]"

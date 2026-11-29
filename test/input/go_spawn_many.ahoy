@@ -3,13 +3,13 @@ program go_spawn_many
 ? Eight independent tasks, eight owned output arrays. This stresses the
 ? queue, ownership claims and the join path without any shared writes.
 
-@ fill |a:array[int], base:int| void:
+@ fill |a:array[int], base:int| void do
 	loop i:0 to 16 do
 		a[i] = base + i
 	$
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a0: array[int] = []

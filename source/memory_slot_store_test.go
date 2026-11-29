@@ -17,7 +17,7 @@ import (
 func slotProbeC(t *testing.T) string {
 	t.Helper()
 	src := `program p
-@ main ||:
+@ main || do
 	arr: array[string] = ["", ""]
 	if true then
 		s: "hello_" + "world"
@@ -64,7 +64,7 @@ func TestDictEntryStoreDuplicatesHeapString(t *testing.T) {
 // exit. Scope exit deep-frees all AHOY_TYPE_STRING slots.
 func TestArrayElementStoreOfLiteralStaysRaw(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	arr: array[string] = ["", ""]
 	arr[0] = "static"
 	print(arr[0])

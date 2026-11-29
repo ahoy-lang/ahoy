@@ -4,12 +4,12 @@ program param_reassign
 ? the local (C by-value semantics — the caller never sees it). This used
 ? to emit a fresh C declaration that collided with the parameter.
 
-@ bump |n:int| int:
+@ bump |n:int| int do
 	n = n + 1
 	return n
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	expected.push("5")
 	expected.push("6")

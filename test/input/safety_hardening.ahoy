@@ -3,7 +3,7 @@ program safety_hardening
 ? Phase 5: hardening - bounds are runtime-checked, div-by-zero is an error,
 ? buffer sizes must be sane, null deref warns.
 
-@ main ||:
+@ main || do
 	expected: []
 	arr: [10, 20, 30]
 	print(arr[1])

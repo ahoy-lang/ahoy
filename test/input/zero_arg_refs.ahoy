@@ -5,12 +5,12 @@ program zero_arg_refs
 ? `&tick()`, and a reference thunk was generated with a trailing comma in
 ? its parameter list (`void* __env, )`).
 
-@ tick || int:
+@ tick || int do
 	return 7
 $
-@ nothing || void:
+@ nothing || void do
 $
-@ read_out |f:fn||->int| int:
+@ read_out |f:fn||->int| int do
 	return f()
 $
 
@@ -19,7 +19,7 @@ struct Callbacks:
 	on_idle: fn||->void
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	cb: Callbacks{on_tick: &tick, on_idle: &nothing}

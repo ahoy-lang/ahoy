@@ -5,7 +5,7 @@ program leak_array_literal_string
 ? ephemeral values transfer). Previously literal f-string elements were
 ? duplicated again without freeing the original, leaking two per iteration.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	total: 0

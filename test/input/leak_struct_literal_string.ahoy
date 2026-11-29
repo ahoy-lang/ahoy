@@ -9,7 +9,7 @@ struct Card:
 	text: string = ""
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	total: 0

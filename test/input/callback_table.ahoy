@@ -4,17 +4,17 @@ program callback_table_test
 ? fills it in and engine code only talks to the contract, so the backend is
 ? swapped by passing a different value.
 
-@ raylib_clear |r:int, g:int, b:int| int:
+@ raylib_clear |r:int, g:int, b:int| int do
 	return 100 + r + g + b
 $
-@ raylib_draw |x:int, y:int| int:
+@ raylib_draw |x:int, y:int| int do
 	return 200 + x + y
 $
 
-@ sdl_clear |r:int, g:int, b:int| int:
+@ sdl_clear |r:int, g:int, b:int| int do
 	return 300 + r + g + b
 $
-@ sdl_draw |x:int, y:int| int:
+@ sdl_draw |x:int, y:int| int do
 	return 400 + x + y
 $
 
@@ -24,15 +24,15 @@ struct Renderer:
 	name:  string
 $
 
-@ raylib_backend || Renderer:
+@ raylib_backend || Renderer do
 	return Renderer{clear: &raylib_clear, draw: &raylib_draw, name: "raylib"}
 $
 
-@ sdl_backend || Renderer:
+@ sdl_backend || Renderer do
 	return Renderer{clear: &sdl_clear, draw: &sdl_draw, name: "sdl"}
 $
 
-@ render_frame |r:Renderer, expected:array| void:
+@ render_frame |r:Renderer, expected:array| void do
 	print(r.name)
 	expected.push(r.name)
 
@@ -45,7 +45,7 @@ $
 	expected.push(drawn)
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	raylib: raylib_backend()

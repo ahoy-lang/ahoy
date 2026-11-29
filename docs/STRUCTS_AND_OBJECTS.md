@@ -58,7 +58,7 @@ A field may declare a default value. Constructing the type with `{}` applies
 every default; an object literal may override only the fields it names.
 
 ```ahoy
-@ noop || void:
+@ noop || void do
 $
 
 struct Registry:

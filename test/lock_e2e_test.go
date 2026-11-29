@@ -34,8 +34,8 @@ func TestRegistryLockWorkflowEndToEnd(t *testing.T) {
 		}
 	}
 	write(filepath.Join(pkgDir, "ahoy.toml"), "[package]\nname = \"util\"\nversion = \"1.2.0\"\n")
-	write(filepath.Join(pkgDir, "util.ahoy"), "program util\n@ util || int:\n\treturn 1\n$\n")
-	write(filepath.Join(dir, "main.ahoy"), "program app\n@ main ||:\n\tprint(\"app\")\n$\n")
+	write(filepath.Join(pkgDir, "util.ahoy"), "program util\n@ util || int do\n\treturn 1\n$\n")
+	write(filepath.Join(dir, "main.ahoy"), "program app\n@ main || do\n\tprint(\"app\")\n$\n")
 	write(filepath.Join(dir, "ahoy.toml"), "[package]\nname = \"app\"\nedition = \"2026-11\"\nsources = [\"main.ahoy\"]\n\n[dependencies]\nutil = \"registry:util@^1.2.0\"\n\n[registry]\nroot = \""+regDir+"\"\n")
 
 	out, err := runAhoyInDir(t, dir, "-f", "main.ahoy", "-lock")
@@ -54,7 +54,7 @@ func TestRegistryLockWorkflowEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build with registry lock failed: %v\n%s", err, out)
 	}
-	write(filepath.Join(pkgDir, "util.ahoy"), "program util\n@ util || int:\n\treturn 2\n$\n")
+	write(filepath.Join(pkgDir, "util.ahoy"), "program util\n@ util || int do\n\treturn 2\n$\n")
 	out, err = runAhoyInDir(t, dir, "-f", "main.ahoy")
 	if err == nil || !strings.Contains(out, "stale") {
 		t.Fatalf("mutated registry package should fail: %v\n%s", err, out)
@@ -73,10 +73,10 @@ func TestLockWorkflowEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(filepath.Join(dir, "main.ahoy"), "program app\n@ main ||:\n\tprint(\"app\")\n$\n")
+	write(filepath.Join(dir, "main.ahoy"), "program app\n@ main || do\n\tprint(\"app\")\n$\n")
 	write(filepath.Join(dir, "ahoy.toml"), "[package]\nname = \"app\"\nedition = \"2026-11\"\nsources = [\"main.ahoy\"]\n\n[dependencies]\nmathlib = \"vendor@^0.2.0\"\n")
 	write(filepath.Join(depDir, "ahoy.toml"), "[package]\nname = \"mathlib\"\nversion = \"0.2.0\"\n")
-	write(filepath.Join(depDir, "util.ahoy"), "program mathlib\n@ util || int:\n\treturn 1\n$\n")
+	write(filepath.Join(depDir, "util.ahoy"), "program mathlib\n@ util || int do\n\treturn 1\n$\n")
 
 	// Fresh install: -lock creates a lock and a normal build accepts it.
 	out, err := runAhoyInDir(t, dir, "-f", "main.ahoy", "-lock")
@@ -96,7 +96,7 @@ func TestLockWorkflowEndToEnd(t *testing.T) {
 	}
 
 	// Stale lock: changing dependency content must invalidate the build.
-	write(filepath.Join(depDir, "util.ahoy"), "program mathlib\n@ util || int:\n\treturn 2\n$\n")
+	write(filepath.Join(depDir, "util.ahoy"), "program mathlib\n@ util || int do\n\treturn 2\n$\n")
 	out, err = runAhoyInDir(t, dir, "-f", "main.ahoy")
 	if err == nil || !strings.Contains(out, "stale") {
 		t.Fatalf("stale lock should fail: %v\n%s", err, out)

@@ -1,10 +1,10 @@
 program call_in_expression
 
-@ double_it ::|x:int| int:
+@ double_it |x:int| int do
 	return x * 2
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	v: 3

@@ -2287,9 +2287,34 @@ func main() {
 	codegenCached := false
 	SpawnUsed = false // reset per compile; cache hits are scanned below
 	if *typedIRFlag {
-		// Separate backend path. Do not read or write legacy generated-C cache
-		// entries: the output shape and cache identity are different.
-		headerCode, files, err = generateTypedIRC(ast, sourceFile)
+		// Separate backend path with its own generated-C cache identity. The
+		// fingerprint covers every source/header and -D define; typed IR is
+		// included explicitly so legacy C can never satisfy this lookup.
+		setTypedIRDefines(defines)
+		genPackages := collectPackages(pkg, imports)
+		packageASTs := []*ahoy.ASTNode{}
+		for _, imported := range genPackages {
+			for _, importedFile := range imported.Files {
+				if importedFile.AST != nil {
+					packageASTs = append(packageASTs, importedFile.AST)
+				}
+			}
+		}
+		if *incFlag {
+			genProgram := codegenCacheProgramName(pkg.Name, absPath, *targetFlag)
+			genKey := typedIRCodegenCacheKey(genPackages, sourceFile, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
+			if cachedHeader, cachedFiles, ok := loadCodegenCache(genProgram, genKey); ok {
+				headerCode, files = cachedHeader, cachedFiles
+				codegenCached = true
+			} else {
+				headerCode, files, err = generateTypedIRC(ast, sourceFile, packageASTs)
+				if err == nil {
+					saveCodegenCache(genProgram, genKey, headerCode, files)
+				}
+			}
+		} else {
+			headerCode, files, err = generateTypedIRC(ast, sourceFile, packageASTs)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Typed IR error: %v\n", err)
 			os.Exit(1)

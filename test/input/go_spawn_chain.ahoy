@@ -4,20 +4,20 @@ program go_spawn_chain
 ? readers/writer graph: first sets 1, second adds 10, third reads +100.
 ? The result is deterministic and race-free without any user lock.
 
-@ first |a:array[int]| void:
+@ first |a:array[int]| void do
 	sleep(1)
 	a[0] = 1
 $
 
-@ second |a:array[int]| void:
+@ second |a:array[int]| void do
 	a[0] = a[0] + 10
 $
 
-@ third |a:array[int], out:array[int]| void:
+@ third |a:array[int], out:array[int]| void do
 	out[0] = a[0] + 100
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

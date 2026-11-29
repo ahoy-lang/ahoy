@@ -10,7 +10,7 @@ struct S:
   flag: bool = true
 $
 
-@ cb || void:
+@ cb || void do
 $
 
 struct WithFn:
@@ -18,7 +18,7 @@ struct WithFn:
   n: int = 1
 $
 
-@ main ||:
+@ main || do
   expected: []
 
   s: S = S{}

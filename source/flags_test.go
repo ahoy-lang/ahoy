@@ -13,7 +13,7 @@ import (
 func TestFlagsStdlibGeneratesAndRuns(t *testing.T) {
 	src := `program flags
 
-@ main ||:
+@ main || do
 	flags.str("input", "default.txt", "input file")
 	flags.integer("count", 2, "how many")
 	flags.boolean("verbose", false, "verbose output")

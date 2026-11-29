@@ -514,11 +514,11 @@ timeout 2400 xvfb-run -a valgrind --leak-check=full --show-leak-kinds=definite,i
 ```ahoy
 program p
 
-@ make || string:
+@ make || string do
     return "x" + "y"
 $
 
-@ main ||:
+@ main || do
     s: make||
     print|s|
 $
@@ -531,7 +531,7 @@ Observed: 3 bytes leaked per call.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     s: string = "x"
     loop i:0 to 1000 do
         s = "a" + "b"
@@ -547,7 +547,7 @@ Observed: 3,000 bytes / 1,000 blocks definitely lost.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     arr: array[string] = [""]
     loop i:0 to 1000 do
         s: "v" + "w"
@@ -564,7 +564,7 @@ Observed: 3,000 bytes / 1,000 blocks definitely lost.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     total: float = 0.0
     loop i:0 to 1000 do
         a: array[float] = [1.5, 2.5, 3.5]
@@ -581,7 +581,7 @@ Observed: 24,000 bytes / 3,000 boxes lost, with or without arena routing.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     total: int = 0
     loop i:0 to 1000 do
         a: array[int] = [1, 2, 3]
@@ -599,7 +599,7 @@ Run with `-arena-routing=all`: SIGSEGV at `ahoy_arena_sprintf(..., "%s", i)`.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     a: array[int] = []
     a.fill|7, 5|
     print|a.length|
@@ -613,7 +613,7 @@ Run with `-arena-routing=all`: `realloc(): invalid pointer` abort.
 ```ahoy
 program p
 
-@ work |n:int| int:
+@ work |n:int| int do
     total: 0
     loop i:0 to n do
         s: string = f"entity-{i}"
@@ -622,7 +622,7 @@ program p
     return total
 $
 
-@ main ||:
+@ main || do
     t: int = work|100000|
     print|"total=", t|
 $
@@ -639,7 +639,7 @@ struct Card:
     text: string = ""
 $
 
-@ main ||:
+@ main || do
     total: int = 0
     loop i:0 to 1000 do
         c: Card{text: f"v-{i}"}
@@ -656,7 +656,7 @@ Observed: 11,780 bytes / 2,000 blocks lost.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     total: int = 0
     loop i:0 to 1000 do
         d: dict = <"k": f"v-{i}">
@@ -673,7 +673,7 @@ Observed: 5,890 bytes / 1,000 blocks lost.
 ```ahoy
 program p
 
-@ main ||:
+@ main || do
     total: int = 0
     loop i:0 to 1000 do
         a: array[string] = [f"a-{i}", f"b-{i}"]

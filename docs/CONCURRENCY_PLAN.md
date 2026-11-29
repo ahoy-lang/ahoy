@@ -8,11 +8,11 @@ feature; the compiler, runtime and tests implement it).
 Give Ahoy Go-style concurrency with one keyword:
 
 ```ahoy
-@ load_tile |x:int, y:int, out:array[int]| void:
+@ load_tile |x:int, y:int, out:array[int]| void do
     out[x] = worker_value(x, y)
 $
 
-@ load_all || void:
+@ load_all || void do
     a: array[int] = ...
     b: array[int] = ...
     ahoy load_tile(0, 0, a)      ? runs on a worker

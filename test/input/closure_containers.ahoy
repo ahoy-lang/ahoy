@@ -10,7 +10,7 @@ struct Handler:
 	run: fn|int|->int
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	xs: array[int] = [10, 20, 30]

@@ -3,22 +3,22 @@ program go_spawn_result_string
 ? Task results can be owned strings. The consumer reads the returned
 ? pointer only after the producer finishes; scope exit frees it once.
 
-@ spin |ms:int| void:
+@ spin |ms:int| void do
 	start: clock_ms()
 	deadline: start + float(ms)
 	loop while clock_ms() < deadline do
 	$
 $
-@ greet || string:
+@ greet || string do
 	spin(500)
 	return "hello"
 $
 
-@ measure |s:string, out:array[int]| void:
+@ measure |s:string, out:array[int]| void do
 	out[0] = len(s)
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	out: array[int] = []

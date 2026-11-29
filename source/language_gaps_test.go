@@ -14,18 +14,18 @@ import (
 func TestStaticHeapStateEmitsInitOnceAndBorrowedAccessor(t *testing.T) {
 	src := `program p
 
-@ registry || array[string]:
+@ registry || array[string] do
 	static xs: array[string] = []
 	return xs
 $
 
-@ use_registry || int:
+@ use_registry || int do
 	r: registry()
 	r.push("x")
 	return r.length
 $
 
-@ main ||:
+@ main || do
 	n: use_registry()
 	print(n)
 $
@@ -48,7 +48,7 @@ $
 func TestBuilderBytesAndExecBuiltinsEmit(t *testing.T) {
 	src := `program p
 
-@ main ||:
+@ main || do
 	sb: int = sb_new()
 	sb_add(sb, "x")
 	sb_add_int(sb, 1)
@@ -100,7 +100,7 @@ names: array[string] = []
 greeting: string = "hi"
 scores: dict<string,int> = {"a": 1}
 
-@ bump || int:
+@ bump || int do
 	counter = counter + 1
 	greeting = greeting + "!"
 	names.push("x")
@@ -108,7 +108,7 @@ scores: dict<string,int> = {"a": 1}
 	return counter
 $
 
-@ main ||:
+@ main || do
 	n: bump()
 	print(n, greeting, names.length, scores["b"])
 $
@@ -138,7 +138,7 @@ $
 // Byte/string round-trip builtins keep pak-style binary work in Ahoy.
 func TestBytesToStringBuiltinsEmit(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	b: array[int] = string_to_bytes("hi")
 	s: string = bytes_to_string(b)
 	print(s)

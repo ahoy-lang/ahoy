@@ -4,7 +4,7 @@ program dict_typed_values
 ? The untyped putter tagged every value as a string, so reading an int
 ? back formatted it as a char* and crashed.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	scores: dict<string,int> = <"a": 1>

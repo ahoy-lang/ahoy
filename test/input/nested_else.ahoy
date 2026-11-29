@@ -8,7 +8,7 @@ program nested_else
 ? then went wrong by one, so the program failed to parse with "Expected
 ? '$' to close function".
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? the else is at the outer level, so it belongs to the outer if

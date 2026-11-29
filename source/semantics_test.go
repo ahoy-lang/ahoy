@@ -60,7 +60,7 @@ enum Color:
 	RED
 $
 LIMIT::int= 10
-@ helper ::|a:int| int:
+@ helper |a:int| int do
 	return a
 $
 `
@@ -78,7 +78,7 @@ $
 
 func TestUndefinedFunctionIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	undefined_func(1, 2)
 $
 `)
@@ -87,11 +87,11 @@ $
 
 func TestFunctionDeclaredLaterIsNotReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	r: helper(1)
 	print(r)
 $
-@ helper ::|a:int| int:
+@ helper |a:int| int do
 	return a
 $
 `)
@@ -102,14 +102,14 @@ func TestBuiltinsAndCastsAreNotReported(t *testing.T) {
 	// Note: a `string(..)` cast immediately after `name:` is ambiguous with a
 	// typed declaration (`name: string`), so it is not used here.
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	items: [1, 2, 3]
 	ahoy ("hi")
 	n: len(items)
 	i: int("5")
 	f: float("1.5")
 	items.push(4)
-	items.map(x: x * 2)
+	items.map(x do x * 2)
 	print(n, i, f)
 $
 `)
@@ -118,10 +118,10 @@ $
 
 func TestArgumentCountIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ add ::|a:int, b:int| int:
+@ add |a:int, b:int| int do
 	return a + b
 $
-@ main ||:
+@ main || do
 	r: add(1)
 $
 `)
@@ -130,10 +130,10 @@ $
 
 func TestArgumentCountHonoursDefaults(t *testing.T) {
 	const prog = `program p
-@ greet ::|name:string, greeting:string="Hi"| void:
+@ greet |name:string, greeting:string="Hi"| void do
 	print(name)
 $
-@ main ||:
+@ main || do
 %s
 $
 `
@@ -149,10 +149,10 @@ $
 
 func TestUnknownNamedArgumentIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ greet ::|name:string| void:
+@ greet |name:string| void do
 	print(name)
 $
-@ main ||:
+@ main || do
 	greet(nope: "x")
 $
 `)
@@ -161,10 +161,10 @@ $
 
 func TestKnownNamedArgumentIsNotReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ greet ::|name:string, greeting:string="Hi"| void:
+@ greet |name:string, greeting:string="Hi"| void do
 	print(name)
 $
-@ main ||:
+@ main || do
 	greet(greeting: "yo")
 $
 `)
@@ -173,10 +173,10 @@ $
 
 func TestMissingRequiredParameterWithNamedArgsIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ greet |name:string, greeting:string="Hi"| void:
+@ greet |name:string, greeting:string="Hi"| void do
 	print(name)
 $
-@ main ||:
+@ main || do
 	greet(greeting: "yo")
 $
 `)
@@ -185,10 +185,10 @@ $
 
 func TestDuplicateNamedArgumentIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ pair |a:int, b:int| void:
+@ pair |a:int, b:int| void do
 	print(a, b)
 $
-@ main ||:
+@ main || do
 	pair(a: 1, a: 2)
 $
 `)
@@ -197,10 +197,10 @@ $
 
 func TestOrdinaryArgumentTypeMismatchIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ take |x:int| int:
+@ take |x:int| int do
 	return x
 $
-@ main ||:
+@ main || do
 	s: string = "hello"
 	n: int = take(s)
 $
@@ -210,10 +210,10 @@ $
 
 func TestNamedAndPositionalArgumentsFillRemainingParameters(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ pair |a:int, b:int| void:
+@ pair |a:int, b:int| void do
 	print(a, b)
 $
-@ main ||:
+@ main || do
 	pair(2, b: 3)
 $
 `)
@@ -224,7 +224,7 @@ $
 
 func TestUndefinedVariableIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	print(nope)
 $
 `)
@@ -234,10 +234,10 @@ $
 func TestDeclaredNamesAreNotReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
 LIMIT::int= 3
-@ helper ::|a:int| int:
+@ helper |a:int| int do
 	return a
 $
-@ main ||:
+@ main || do
 	items: [1, 2, 3]
 	total: 0
 	loop n in items do
@@ -254,7 +254,7 @@ $
 
 func TestBlockScopedVariableIsReportedAfterBlock(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	if true then
 		inner: 5
 	$
@@ -266,7 +266,7 @@ $
 
 func TestLoopVariableIsReportedAfterLoop(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	items: [1, 2]
 	loop n in items do
 		print(n)
@@ -286,7 +286,7 @@ func TestStringArithmeticIsReported(t *testing.T) {
 		`	a: [1] + [2]`,
 	}
 	for _, stmt := range cases {
-		msgs := diagnosticsFor("program p\n@ main ||:\n" + stmt + "\n\tprint(a)\n$\n")
+		msgs := diagnosticsFor("program p\n@ main || do\n" + stmt + "\n\tprint(a)\n$\n")
 		wantError(t, msgs, "cannot be applied to")
 	}
 }
@@ -301,7 +301,7 @@ func TestNumericArithmeticIsNotReported(t *testing.T) {
 		`	a: 7 % 2`,
 	}
 	for _, stmt := range cases {
-		msgs := diagnosticsFor("program p\n@ main ||:\n" + stmt + "\n\tprint(a)\n$\n")
+		msgs := diagnosticsFor("program p\n@ main || do\n" + stmt + "\n\tprint(a)\n$\n")
 		wantNoError(t, msgs, "cannot be applied to")
 	}
 }
@@ -310,7 +310,7 @@ func TestNumericArithmeticIsNotReported(t *testing.T) {
 // multi-file program is checked with its siblings' declarations in scope.
 func TestProgramNamesResolveAcrossFiles(t *testing.T) {
 	const mainSrc = `program p
-@ main ||:
+@ main || do
 	r: helper(1)
 	print(r)
 $
@@ -332,7 +332,7 @@ func allDiagnosticsFor(src string) []ahoy.ParseError {
 
 func TestIsNotIsAccepted(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	x: 1
 	y: 2
 	if x is not y then print("ne") $
@@ -345,7 +345,7 @@ $
 
 func TestNotIsIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	x: 1
 	y: 2
 	if x not is y then print("ne") $
@@ -356,7 +356,7 @@ $
 
 func TestInferReturnTypeIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ calc ::|x:int| infer:
+@ calc |x:int| infer do
 	return x
 $
 `)
@@ -365,10 +365,10 @@ $
 
 func TestNestedCallArgumentIsReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ g ::|n:int| int:
+@ g |n:int| int do
 	return n
 $
-@ main ||:
+@ main || do
 	a: g(g(1))
 	print(a)
 $
@@ -380,10 +380,10 @@ $
 // argument even though the parser builds a NODE_CALL for them.
 func TestCastArgumentIsNotReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ take ::|n:int| void:
+@ take |n:int| void do
 	print(n)
 $
-@ main ||:
+@ main || do
 	v: 3
 	pct: 0.5
 	take(int(float(v) * pct))
@@ -397,10 +397,10 @@ $
 // reference them.
 func TestMainConstantIsVisibleInFunctions(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ helper ::|| int:
+@ helper || int do
 	return OFFSET + 1
 $
-@ main ||:
+@ main || do
 	OFFSET: int = 4
 	print|helper()
 $
@@ -418,10 +418,10 @@ func TestCallInExpressionParsesWithoutPanic(t *testing.T) {
 		}
 	}()
 	ast := ahoy.ParseWithPath(ahoy.Tokenize(`program p
-@ g ::|n:int| int:
+@ g |n:int| int do
 	return n
 $
-@ main ||:
+@ main || do
 	v: 3
 	a: g(v) + 1
 	if g(v) > 2 then print(a) $
@@ -434,10 +434,10 @@ $
 
 func TestPartialMultiReturnIsWarned(t *testing.T) {
 	errs := allDiagnosticsFor(`program p
-@ pair ::|n:int| int,string:
+@ pair |n:int| int,string do
 	return n, "s"
 $
-@ main ||:
+@ main || do
 	a: pair(1)
 	print(a)
 $
@@ -457,11 +457,11 @@ $
 
 func TestFullMultiReturnIsNotWarned(t *testing.T) {
 	errs := allDiagnosticsFor(`program p
-@ pair ::|n:int| int,string:
+@ pair |n:int| int,string do
 	return n, "s"
 $
-@ main ||:
-	a, b : pair(1)
+@ main || do
+	a, b := pair(1)
 	print(a, b)
 $
 `)
@@ -476,7 +476,7 @@ $
 // must not report `i` as undeclared.
 func TestLoopVariableIsInScopeInCondition(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	loop i:0 while i < 5 do
 		print(i)
 	$
@@ -495,7 +495,7 @@ func TestBitwiseOnIntegersIsNotReported(t *testing.T) {
 		`	a: 16 shr 2`,
 	}
 	for _, stmt := range cases {
-		msgs := diagnosticsFor("program p\n@ main ||:\n" + stmt + "\n\tprint(a)\n$\n")
+		msgs := diagnosticsFor("program p\n@ main || do\n" + stmt + "\n\tprint(a)\n$\n")
 		wantNoError(t, msgs, "requires integers")
 	}
 }
@@ -507,17 +507,17 @@ func TestBitwiseOnNonIntegerIsReported(t *testing.T) {
 		`	a: bnot 1.5`,
 	}
 	for _, stmt := range cases {
-		msgs := diagnosticsFor("program p\n@ main ||:\n" + stmt + "\n\tprint(a)\n$\n")
+		msgs := diagnosticsFor("program p\n@ main || do\n" + stmt + "\n\tprint(a)\n$\n")
 		wantError(t, msgs, "requires")
 	}
 }
 
 func TestFunctionTypedVariableIsCallable(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ double_it |x:int| int:
+@ double_it |x:int| int do
 	return x * 2
 $
-@ main ||:
+@ main || do
 	f: fn|int|->int = &double_it
 	r: f(3)
 	print(r)
@@ -528,13 +528,13 @@ $
 
 func TestFunctionValueParameterIsCallable(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ double_it |x:int| int:
+@ double_it |x:int| int do
 	return x * 2
 $
-@ apply |f:fn|int|->int, v:int| int:
+@ apply |f:fn|int|->int, v:int| int do
 	return f(v)
 $
-@ main ||:
+@ main || do
 	r: apply(&double_it, 3)
 	print(r)
 $
@@ -544,9 +544,9 @@ $
 
 func TestLambdaCaptureIsResolved(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	base: 10
-	f: fn|int|->int = (x:int): x + base
+	f: fn|int|->int = (x:int) do x + base
 	r: f(1)
 	print(r)
 $
@@ -564,11 +564,11 @@ func TestLintSeesDirectoryImports(t *testing.T) {
 	if err := os.Mkdir(engineDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	engineSrc := "program eng\n@ engine_fn |x:int| int:\n\treturn x\n$\n"
+	engineSrc := "program eng\n@ engine_fn |x:int| int do\n\treturn x\n$\n"
 	if err := os.WriteFile(engineDir+"/engine.ahoy", []byte(engineSrc), 0644); err != nil {
 		t.Fatal(err)
 	}
-	mainSrc := "program p\nimport \"./engine\"\n@ main ||:\n\tr: engine_fn(1)\n\tprint(r)\n$\n"
+	mainSrc := "program p\nimport \"./engine\"\n@ main || do\n\tr: engine_fn(1)\n\tprint(r)\n$\n"
 	mainPath := dir + "/main.ahoy"
 	if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
 		t.Fatal(err)
@@ -623,11 +623,11 @@ func TestLintStillCatchesUndefinedAcrossImports(t *testing.T) {
 	if err := os.Mkdir(engineDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	engineSrc := "program eng\n@ engine_fn |x:int| int:\n\treturn x\n$\n"
+	engineSrc := "program eng\n@ engine_fn |x:int| int do\n\treturn x\n$\n"
 	if err := os.WriteFile(engineDir+"/engine.ahoy", []byte(engineSrc), 0644); err != nil {
 		t.Fatal(err)
 	}
-	mainSrc := "program p\nimport \"./engine\"\n@ main ||:\n\tr: missing_fn_xyz(1)\n\tprint(r)\n$\n"
+	mainSrc := "program p\nimport \"./engine\"\n@ main || do\n\tr: missing_fn_xyz(1)\n\tprint(r)\n$\n"
 	mainPath := dir + "/main.ahoy"
 	if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
 		t.Fatal(err)
@@ -679,23 +679,23 @@ const methodsPrelude = `struct Point:
 	y: float
 $
 
-@ Point.make |x:float, y:float| Point:
+@ Point.make |x:float, y:float| Point do
 	return Point{x: x, y: y}
 $
 
-@ (p Point) move |dx:float, dy:float| Point:
+@ (p Point) move |dx:float, dy:float| Point do
 	p.x = p.x + dx
 	p.y = p.y + dy
 	return p
 $
 
-@ (p Point) sum || float:
+@ (p Point) sum || float do
 	return p.x + p.y
 $
 `
 
 func TestUserMethodsValid(t *testing.T) {
-	src := methodsPrelude + `@ main || void:
+	src := methodsPrelude + `@ main || void do
 	p: Point.make(1.0, 2.0)
 	q: p.move(3.0, 4.0)
 	s: q.sum()
@@ -707,7 +707,7 @@ $
 }
 
 func TestUserMethodsUnknown(t *testing.T) {
-	src := methodsPrelude + `@ main || void:
+	src := methodsPrelude + `@ main || void do
 	p: Point{x: 1.0, y: 2.0}
 	q: p.nudge(3.0)
 	print(q)
@@ -717,7 +717,7 @@ $
 }
 
 func TestUserMethodsArity(t *testing.T) {
-	src := methodsPrelude + `@ main || void:
+	src := methodsPrelude + `@ main || void do
 	p: Point{x: 1.0, y: 2.0}
 	q: p.move(3.0)
 	print(q)
@@ -727,7 +727,7 @@ $
 }
 
 func TestUserMethodsAssociatedUnknown(t *testing.T) {
-	src := methodsPrelude + `@ main || void:
+	src := methodsPrelude + `@ main || void do
 	p: Point.x(1.0)
 	print(p)
 $
@@ -736,11 +736,11 @@ $
 }
 
 func TestUserMethodsDuplicate(t *testing.T) {
-	src := methodsPrelude + `@ (p Point) move |dx:float| Point:
+	src := methodsPrelude + `@ (p Point) move |dx:float| Point do
 	return p
 $
 
-@ main || void:
+@ main || void do
 	print("hi")
 $
 `
@@ -752,11 +752,11 @@ func TestUserMethodsUnknownReceiver(t *testing.T) {
 	x: float
 $
 
-@ (p Nope) foo || int:
+@ (p Nope) foo || int do
 	return 1
 $
 
-@ main || void:
+@ main || void do
 	print("hi")
 $
 `
@@ -764,12 +764,12 @@ $
 }
 
 func TestUserMethodsDynamicReceiverStaysPermissive(t *testing.T) {
-	src := `@ f |x| int:
+	src := `@ f |x| int do
 	q: x.nudge(3.0)
 	return 1
 $
 
-@ main || void:
+@ main || void do
 	print("hi")
 $
 `
@@ -779,7 +779,7 @@ $
 func TestUserMethodsAcrossFiles(t *testing.T) {
 	engineSrc := "program eng\n" + methodsPrelude
 	mainSrc := `program eng
-@ main || void:
+@ main || void do
 	p: Point{x: 1.0, y: 2.0}
 	q: p.move(3.0, 4.0)
 	print(q)
@@ -793,7 +793,7 @@ $
 	wantNoError(t, fatalMessages(errs), "expects")
 
 	badSrc := `program eng
-@ main || void:
+@ main || void do
 	p: Point{x: 1.0, y: 2.0}
 	q: p.nudge(3.0)
 	print(q)
@@ -810,17 +810,17 @@ const fnrefPrelude = `struct Renderer:
 	name: string
 $
 
-@ raylib_clear |r:int, g:int, b:int| int:
+@ raylib_clear |r:int, g:int, b:int| int do
 	return 100
 $
 
-@ sdl_draw |x:int| int:
+@ sdl_draw |x:int| int do
 	return 400
 $
 `
 
 func TestFnRefMismatchInLiteral(t *testing.T) {
-	src := fnrefPrelude + `@ main || void:
+	src := fnrefPrelude + `@ main || void do
 	s: Renderer{clear: &raylib_clear, draw: &sdl_draw, name: "sdl"}
 	print(s.name)
 $
@@ -838,11 +838,11 @@ $
 }
 
 func TestFnRefMatchInLiteral(t *testing.T) {
-	src := fnrefPrelude + `@ sdl_draw2 |x:int, y:int| int:
+	src := fnrefPrelude + `@ sdl_draw2 |x:int, y:int| int do
 	return x + y
 $
 
-@ main || void:
+@ main || void do
 	s: Renderer{clear: &raylib_clear, draw: &sdl_draw2, name: "sdl"}
 	print(s.name)
 $
@@ -851,7 +851,7 @@ $
 }
 
 func TestFnRefMissingField(t *testing.T) {
-	src := fnrefPrelude + `@ main || void:
+	src := fnrefPrelude + `@ main || void do
 	r: Renderer{clear: &raylib_clear, name: "raylib"}
 	print(r.name)
 $
@@ -862,11 +862,11 @@ $
 func TestLiteralUnknownFieldInferred(t *testing.T) {
 	// Unknown fields are rejected in inferred literals too (returns,
 	// elements, arguments), not just explicitly annotated declarations.
-	src := fnrefPrelude + `@ make || Renderer:
+	src := fnrefPrelude + `@ make || Renderer do
 	return Renderer{clear: &raylib_clear, name: "x", badfield: 1}
 $
 
-@ main || void:
+@ main || void do
 	r: make()
 	print(r.name)
 $
@@ -875,15 +875,15 @@ $
 }
 
 func TestFnRefArgMismatch(t *testing.T) {
-	src := `@ takes_cb |cb:fn|int,int|->int| int:
+	src := `@ takes_cb |cb:fn|int,int|->int| int do
 	return cb(1, 2)
 $
 
-@ one_arg |x:int| int:
+@ one_arg |x:int| int do
 	return x
 $
 
-@ main || void:
+@ main || void do
 	y: takes_cb(&one_arg)
 	print(y)
 $
@@ -901,16 +901,16 @@ $
 }
 
 func TestFnRefNeedsMoreArgs(t *testing.T) {
-	src := `@ takes_cb |cb:fn|int,int|->int| int:
+	src := `@ takes_cb |cb:fn|int,int|->int| int do
 	return cb(1, 2)
 $
 
-@ main || void:
+@ main || void do
 	y: takes_cb(&needs_two)
 	print(y)
 $
 
-@ needs_two |a:int, b:int, c:int| int:
+@ needs_two |a:int, b:int, c:int| int do
 	return a + b + c
 $
 `
@@ -918,15 +918,15 @@ $
 }
 
 func TestFnRefReturnMismatch(t *testing.T) {
-	src := `@ takes_cb |cb:fn|int|->int| int:
+	src := `@ takes_cb |cb:fn|int|->int| int do
 	return cb(1)
 $
 
-@ no_ret |x:int| void:
+@ no_ret |x:int| void do
 	print(x)
 $
 
-@ main || void:
+@ main || void do
 	y: takes_cb(&no_ret)
 	print(y)
 $
@@ -936,7 +936,7 @@ $
 
 // If-chains are valid code: no switch suggestion (removed warning).
 func TestRepeatedIfSuggestsSwitch(t *testing.T) {
-	src := `@ shape_name |shape:int| string:
+	src := `@ shape_name |shape:int| string do
 	if shape is 1 then
 		return "circle"
 	$
@@ -957,7 +957,7 @@ $
 }
 
 func TestRepeatedIfShortChainSilent(t *testing.T) {
-	src := `@ f |a:int| string:
+	src := `@ f |a:int| string do
 	if a is 1 then
 		return "one"
 	$
@@ -975,7 +975,7 @@ $
 }
 
 func TestRepeatedIfMixedSilent(t *testing.T) {
-	src := `@ f |a:int, b:int| string:
+	src := `@ f |a:int, b:int| string do
 	if a is 1 then
 		return "one"
 	$
@@ -1003,11 +1003,11 @@ $
 // Tuple targets take their types from the callee's explicit return list;
 // no :(bool, string) annotation is needed on the assignment.
 func TestTupleUnpackUsesDeclaredReturnTypes(t *testing.T) {
-	src := `@ pair || bool, string:
+	src := `@ pair || bool, string do
 	return true, "x"
 $
 
-@ main || void:
+@ main || void do
 	ok, label := pair()
 	if ok then
 		up: label.upper()
@@ -1021,7 +1021,7 @@ $
 }
 
 func TestSwitchCaseKeywordSuggestsOn(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	x: 1
 	switch x:
 		case 1:
@@ -1037,7 +1037,7 @@ $
 }
 
 func TestSwitchOnKeywordStillParses(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	x: 1
 	switch x:
 		on 1:
@@ -1053,7 +1053,7 @@ $
 }
 
 func TestStoreWarnPushHeap(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	outer: []
 	loop i:0 to 10 do
 		inner: [i]
@@ -1074,7 +1074,7 @@ $
 // -strict: an explicit annotation contradicting an array read (n: int =
 // strs[i]) warns; flowing inference stays silent.
 func TestStrictArrayElemMismatch(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	strs: ["a", "b"]
 	n: int = strs[0]
 	print(n)
@@ -1092,7 +1092,7 @@ $
 }
 
 func TestStrictArrayElemMatchSilent(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	strs: ["a", "b"]
 	s: string = strs[0]
 	u: strs[1]
@@ -1108,7 +1108,7 @@ $
 
 // -strict: integer division by a literal zero warns (float stays silent).
 func TestStrictDivByZero(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	x: 10
 	y: x / 0
 	print(y)
@@ -1126,7 +1126,7 @@ $
 }
 
 func TestStrictDivByZeroFloatSilent(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	x: 10.0
 	y: x / 0.0
 	print(y)
@@ -1140,7 +1140,7 @@ $
 }
 
 func TestStoreNoWarnPushPrimitives(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	outer: []
 	loop i:0 to 10 do
 		outer.push(i)
@@ -1164,7 +1164,7 @@ func TestStoreWarnFieldHeap(t *testing.T) {
 	count: int
 $
 
-@ main || void:
+@ main || void do
 	n: Card{text: "", count: 0}
 	n.text = n.text + "!"
 	print(n.text)
@@ -1186,7 +1186,7 @@ func TestStoreNoWarnFieldLiteral(t *testing.T) {
 	count: int
 $
 
-@ main || void:
+@ main || void do
 	n: Card{text: "", count: 0}
 	n.text = "hello"
 	n.count = 5
@@ -1202,7 +1202,7 @@ $
 
 func TestGuardGuardMustDiverge(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	guard true else print("oops")
 	print("after")
 $
@@ -1212,7 +1212,7 @@ $
 
 func TestIfPassGuardMustDiverge(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	if true pass else print("oops")
 	print("after")
 $
@@ -1222,7 +1222,7 @@ $
 
 func TestGuardGuardReturnIsClean(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ f ::|v:int| int:
+@ f |v:int| int do
 	guard v >= 0 else return -1 $
 	return v * 2
 $
@@ -1232,7 +1232,7 @@ $
 
 func TestGuardTakesNoThen(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	guard true then print("x")
 $
 `)
@@ -1241,7 +1241,7 @@ $
 
 func TestGuardTakesNoElif(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	guard true elif true then print("x") else print("y") $
 $
 `)
@@ -1250,7 +1250,7 @@ $
 
 func TestGuardNeedsElse(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	guard true $
 $
 `)
@@ -1259,10 +1259,10 @@ $
 
 func TestGuardConditionCannotDeclare(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ get_user ::|v:int| int:
+@ get_user |v:int| int do
 	return v
 $
-@ main ||:
+@ main || do
 	guard (user := get_user(1)) is not 0 else return $
 	print("kept")
 $
@@ -1272,10 +1272,10 @@ $
 
 func TestGuardConditionCannotAssignType(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ get_user ::|v:int| int:
+@ get_user |v:int| int do
 	return v
 $
-@ main ||:
+@ main || do
 	guard user:int = get_user(1) else return $
 	print("kept")
 $
@@ -1285,10 +1285,10 @@ $
 
 func TestIfConditionCannotDeclare(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ get_user ::|v:int| int:
+@ get_user |v:int| int do
 	return v
 $
-@ main ||:
+@ main || do
 	if (user := get_user(1)) is not 0 then print("kept")
 	$
 $
@@ -1298,10 +1298,10 @@ $
 
 func TestIfConditionSlicesAndCallsAreClean(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ greet ::|name:string, greeting:string="Hi"| void:
+@ greet |name:string, greeting:string="Hi"| void do
 	print(name)
 $
-@ main ||:
+@ main || do
 	s: "hello"
 	if s[0:2] is "he" then print("he")
 	$
@@ -1313,7 +1313,7 @@ $
 
 func TestGuardAssignInElseBodyIsGuardError(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	v: 9.0
 	guard v >= 8.0 else v = 8.0 $
 	print(v)
@@ -1347,7 +1347,7 @@ func TestWordOperatorsWereRemoved(t *testing.T) {
 		{"a lesser_than_or_equal b", "`lesser_than_or_equal` was removed; write `<=` instead"},
 	}
 	for _, c := range cases {
-		src := "program p\n@ f :: |a:int, b:int| int:\n\treturn " + c.expr + "\n$\n"
+		src := "program p\n@ f :: |a:int, b:int| int do\n\treturn " + c.expr + "\n$\n"
 		msgs := diagnosticsFor(src)
 		wantError(t, msgs, c.want)
 	}
@@ -1367,11 +1367,11 @@ struct Thing:
 	run: fn|int| -> int
 $
 
-@ thing_new |n:string| Thing:
+@ thing_new |n:string| Thing do
 	return Thing{name: n, run: &thing_none}
 $
 
-@ thing_none |x:int| int:
+@ thing_none |x:int| int do
 	return x
 $
 `), 0644); err != nil {
@@ -1379,7 +1379,7 @@ $
 	}
 	if err := os.WriteFile(dir+"/methods.ahoy", []byte(`program p
 
-@ (t Thing) rename |n:string| Thing:
+@ (t Thing) rename |n:string| Thing do
 	t.name = n
 	return t
 $
@@ -1388,7 +1388,7 @@ $
 	}
 	if err := os.WriteFile(dir+"/use.ahoy", []byte(`program p
 
-@ use_thing || int:
+@ use_thing || int do
 	t: Thing = thing_new("a")
 	t = t.rename("b")
 	return t.run(1)

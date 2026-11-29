@@ -4,7 +4,7 @@ program go_spawn_count
 ? current implicit group. The task cannot finish before the first read, and
 ? ahoy_wait(ms) is a bounded join (it succeeds well before the deadline here).
 
-@ slow_square |n:int| int:
+@ slow_square |n:int| int do
 	start: clock_ms()
 	deadline: start + 300.0
 	loop while clock_ms() < deadline do
@@ -12,7 +12,7 @@ program go_spawn_count
 	return n * n
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	r: ahoy slow_square(9)

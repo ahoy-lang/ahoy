@@ -37,7 +37,7 @@ func runFeatureProgram(t *testing.T, name, src string) string {
 func TestNonOwningViewSlices(t *testing.T) {
 	out := runFeatureProgram(t, "view_slices", `program view_slices
 
-@ sum_view |v:view[int]| int:
+@ sum_view |v:view[int]| int do
     total: 0
     n: v.length()
     loop i:0 to n do
@@ -46,7 +46,7 @@ func TestNonOwningViewSlices(t *testing.T) {
     return total
 $
 
-@ main ||:
+@ main || do
     xs: array[int] = [10, 20, 30, 40, 50]
     v: view[int] = xs.view(1, 4)
     n: v.length()
@@ -85,7 +85,7 @@ struct:soa Named:
     hp: int
 $
 
-@ main ||:
+@ main || do
     ps: Particle = Particle.new()
     ps.push(1.0, 2.0, 0.5, 0.25)
     ps.push(3.0, 4.0, -0.5, 0.75)
@@ -135,7 +135,7 @@ func TestContractsGenerateCallbackTable(t *testing.T) {
 	out := runFeatureProgram(t, "contracts", `program contracts
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
     number || int
 $
 
@@ -143,14 +143,14 @@ struct English:
     prefix: string
 $
 
-@ (self English) greet |name: string| string:
+@ (self English) greet |name:string| string do
     return self.prefix + name
 $
-@ (self English) number || int:
+@ (self English) number || int do
     return 42
 $
 
-@ main ||:
+@ main || do
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)
     s: g.greet("bob")
@@ -190,11 +190,11 @@ struct Holder:
     v: view[int]
 $
 
-@ first_two |xs:array[int]| view[int]:
+@ first_two |xs:array[int]| view[int] do
     return xs.view(0, 2)
 $
 
-@ main ||:
+@ main || do
     xs: array[int] = [10, 20, 30]
     h: Holder = Holder{v: xs.view(0, 2)}
     h.v[0] = 77
@@ -223,7 +223,7 @@ struct:soa P:
     x: float
 $
 
-@ main ||:
+@ main || do
     p: P = P.new()
     p.x.push(7.0)
     v: view[float] = p.x.view(0, 1)
@@ -251,7 +251,7 @@ struct:soa P:
     y: int
 $
 
-@ main ||:
+@ main || do
     p: P = P.new()
     p.x.push(1.5)
     p.x.push(2.5)
@@ -283,7 +283,7 @@ struct:soa Body:
     mass: float
 $
 
-@ main ||:
+@ main || do
     b: Body = Body.new()
     b.push("alpha", Point{x: 1.0, y: 2.0}, 10, 1.5)
     b.push("beta", Point{x: 3.0, y: 4.0}, 20, 2.5)
@@ -334,7 +334,7 @@ struct:soa Body:
     mass: float
 $
 
-@ main ||:
+@ main || do
     b: Body = Body.new()
     b.push("alpha", Point{x: 1.0, y: 2.0}, 10, 1.5)
     b.push("beta", Point{x: 3.0, y: 4.0}, 20, 2.5)
@@ -393,14 +393,14 @@ struct:soa Particle:
     name: string
 $
 
-@ make ||:
+@ make || do
     p: Particle = Particle.new()
     p.push(1.5, "hi")
     p.push(2.5, "there")
     print(p.name[1])
 $
 
-@ main ||:
+@ main || do
     make()
     loop i:0 to 2 do
         q: Particle = Particle.new()
@@ -443,7 +443,7 @@ struct:soa P:
     y: int
 $
 
-@ main ||:
+@ main || do
     p: P = P{}
     n0: p.length()
     print(n0)
@@ -478,20 +478,20 @@ struct B:
     n: int
 $
 
-@ (self A) value || int:
+@ (self A) value || int do
     return self.n
 $
-@ (self B) value || int:
+@ (self B) value || int do
     return self.n * 10
 $
-@ (self A) ping || void:
+@ (self A) ping || void do
     print("A")
 $
-@ (self B) ping || void:
+@ (self B) ping || void do
     print("B")
 $
 
-@ main ||:
+@ main || do
     a: A = A{n: 3}
     b: B = B{n: 4}
     ca: C = C.from(&a)
@@ -526,32 +526,32 @@ func TestGroupedParameters(t *testing.T) {
 	out := runFeatureProgram(t, "grouped_params", `program grouped_params
 
 contract Agree:
-    total |(a, b, c): int| int
-    paint |(x, y): float, tint: int| void
+    total |(a, b, c):int| int
+    paint |(x, y):float, tint:int| void
 $
 
 struct Adder:
     bias: int
 $
 
-@ (self Adder) total |(a, b, c): int| int:
+@ (self Adder) total |(a, b, c):int| int do
     return self.bias + a + b + c
 $
 
-@ (self Adder) paint |(x, y): float, tint: int| void:
+@ (self Adder) paint |(x, y):float, tint:int| void do
     print(x + y)
     print(tint)
 $
 
-@ add3 |(a, b, c): int| int:
+@ add3 |(a, b, c):int| int do
     return a + b + c
 $
 
-@ blend |(x, y): float, n: int| float:
+@ blend |(x, y):float, n:int| float do
     return (x + y) * float(n)
 $
 
-@ main ||:
+@ main || do
     s: add3(1, 2, 3)
     print(s)
     b: blend(1.5, 2.5, 3)
@@ -573,11 +573,11 @@ $
 func TestGroupedParametersRejectInsideType(t *testing.T) {
 	out, err := lintFeatureProgram(t, "grouped_params_inside_type", `program grouped_params_inside_type
 
-@ draw |(p0, p1: float), tint: int| void:
+@ draw |(p0, p1:float), tint:int| void do
     print(p0)
 $
 
-@ main ||:
+@ main || do
     draw(0.0, 0.0, 1)
 $
 `)
@@ -592,11 +592,11 @@ $
 func TestGroupedParametersRequireType(t *testing.T) {
 	out, err := lintFeatureProgram(t, "grouped_params_no_type", `program grouped_params_no_type
 
-@ add |(a, b)| int:
+@ add |(a, b)| int do
     return a + b
 $
 
-@ main ||:
+@ main || do
     x: add(1, 2)
     print(x)
 $
@@ -617,7 +617,7 @@ struct:soa P:
     y: int
 $
 
-@ main ||:
+@ main || do
     p: P = P.new()
     p.push(1)
 $
@@ -634,18 +634,18 @@ func TestContractCallArityDiagnostic(t *testing.T) {
 	out, err := lintFeatureProgram(t, "contract_arity", `program contract_arity
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
 $
 
 struct English:
     prefix: string
 $
 
-@ (self English) greet |name: string| string:
+@ (self English) greet |name:string| string do
     return self.prefix + name
 $
 
-@ main ||:
+@ main || do
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)
     s: g.greet()
@@ -664,18 +664,18 @@ func TestContractSignatureMismatchDiagnostic(t *testing.T) {
 	out, err := lintFeatureProgram(t, "contract_mismatch", `program contract_mismatch
 
 contract C:
-    f |x: string| int
+    f |x:string| int
 $
 
 struct S:
     n: int
 $
 
-@ (self S) f |x: int| int:
+@ (self S) f |x:int| int do
     return self.n
 $
 
-@ main ||:
+@ main || do
     s: S = S{n: 1}
     c: C = C.from(s)
     print(s.n)
@@ -693,18 +693,18 @@ func TestContractFromObjectLiteral(t *testing.T) {
 	out := runFeatureProgram(t, "contract_literal", `program contract_literal
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
 $
 
 struct English:
     prefix: string
 $
 
-@ (self English) greet |name: string| string:
+@ (self English) greet |name:string| string do
     return self.prefix + name
 $
 
-@ main ||:
+@ main || do
     g: Greeter = Greeter.from(English{prefix: "hi "})
     s: g.greet("bob")
     print(s)
@@ -730,12 +730,12 @@ contract C:
 $
 `,
 		"methods.ahoy": `program crossfile
-@ (self S) value || int:
+@ (self S) value || int do
     return self.n
 $
 `,
 		"main.ahoy": `program crossfile
-@ main ||:
+@ main || do
     s: S = S{n: 9}
     c: C = C.from(s)
     v: c.value()
@@ -762,7 +762,7 @@ func TestContractMissingMethodIsDiagnostic(t *testing.T) {
 	path := writeFeatureProgram(t, "contract_missing", `program contract_missing
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
     number || int
 $
 
@@ -770,11 +770,11 @@ struct English:
     prefix: string
 $
 
-@ (self English) greet |name: string| string:
+@ (self English) greet |name:string| string do
     return self.prefix + name
 $
 
-@ main ||:
+@ main || do
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)
     print(e.prefix)
@@ -799,11 +799,11 @@ struct Counter:
     n: int
 $
 
-@ (c Counter*) inc || void:
+@ (c Counter*) inc || void do
     c.n = c.n + 1
 $
 
-@ (c Counter*) value || int:
+@ (c Counter*) value || int do
     return c.n
 $
 
@@ -812,7 +812,7 @@ contract Countable:
     value || int
 $
 
-@ main ||:
+@ main || do
     c: Counter = Counter{n: 10}
     c.inc()
     print(c.n)
@@ -832,7 +832,7 @@ func TestContractDefaultMethodAndOverride(t *testing.T) {
 	out := runFeatureProgram(t, "contract_defaults", `program contract_defaults
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
     note || string:
         return "default"
     $
@@ -849,19 +849,19 @@ struct Custom:
     unused: int
 $
 
-@ (self Plain) greet |name: string| string:
+@ (self Plain) greet |name:string| string do
     return name
 $
 
-@ (self Custom) greet |name: string| string:
+@ (self Custom) greet |name:string| string do
     return name
 $
 
-@ (self Custom) note || string:
+@ (self Custom) note || string do
     return "custom"
 $
 
-@ main ||:
+@ main || do
     p: Greeter = Greeter.from(Plain{unused: 0})
     a: p.note()
     b: p.loud()
@@ -883,7 +883,7 @@ func TestContractTableNestedInStructAndSum(t *testing.T) {
 	out := runFeatureProgram(t, "contract_nested_table", `program contract_nested_table
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
 $
 
 struct English:
@@ -895,15 +895,15 @@ struct Holder:
 $
 
 sum MaybeGreeter:
-    SOME|g: Greeter|
+    SOME|g:Greeter|
     NONE
 $
 
-@ (e English) greet |name: string| string:
+@ (e English) greet |name:string| string do
     return e.prefix + name
 $
 
-@ main ||:
+@ main || do
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)
     h: Holder = Holder{g: g}
@@ -924,18 +924,18 @@ func TestContractTableIsVTablePlusEnv(t *testing.T) {
 	path := writeFeatureProgram(t, "contract_vtable", `program contract_vtable
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
 $
 
 struct English:
     prefix: string
 $
 
-@ (e English) greet |name: string| string:
+@ (e English) greet |name:string| string do
     return e.prefix + name
 $
 
-@ main ||:
+@ main || do
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)
     s: g.greet("bob")
@@ -969,13 +969,13 @@ struct S:
 $
 
 sum Msg:
-    TEXT|text: string|
-    DATA|data: array[int], count: int|
-    STRUCT|s: S|
+    TEXT|text:string|
+    DATA|data:array[int], count:int|
+    STRUCT|s:S|
     QUIT
 $
 
-@ main ||:
+@ main || do
     a: Msg = Msg.STRUCT(S{x: 7})
     switch a.kind:
         on .TEXT: print("text")
@@ -999,11 +999,11 @@ func TestSumNarrowingRejectsInactivePayload(t *testing.T) {
 	out, err := lintFeatureProgram(t, "sum_narrowing", `program sum_narrowing
 
 sum Msg:
-    TEXT|text: string|
-    DATA|data: array[int]|
+    TEXT|text:string|
+    DATA|data:array[int]|
 $
 
-@ describe |m: Msg| string:
+@ describe |m:Msg| string do
     switch m.kind:
         on .TEXT: return m.text
         on .DATA: return m.text
@@ -1011,7 +1011,7 @@ $
     return "?"
 $
 
-@ main ||:
+@ main || do
     m: Msg = Msg.TEXT("x")
     s: describe(m)
     print(s)
@@ -1029,12 +1029,12 @@ func TestSumExhaustivenessIsErrorEvenWithDefault(t *testing.T) {
 	out, err := lintFeatureProgram(t, "sum_exhaustive_error", `program sum_exhaustive_error
 
 sum Msg:
-    TEXT|text: string|
-    DATA|data: array[int]|
+    TEXT|text:string|
+    DATA|data:array[int]|
     QUIT
 $
 
-@ describe |m: Msg| string:
+@ describe |m:Msg| string do
     switch m.kind:
         on .TEXT: return m.text
         _: return "other"
@@ -1042,7 +1042,7 @@ $
     return "?"
 $
 
-@ main ||:
+@ main || do
     m: Msg = Msg.QUIT()
     s: describe(m)
     print(s)
@@ -1060,12 +1060,12 @@ func TestExhaustiveSwitchExpressionWithoutDefault(t *testing.T) {
 	out := runFeatureProgram(t, "exhaustive_switch_expr", `program exhaustive_switch_expr
 
 sum Msg:
-    TEXT|text: string|
-    DATA|data: array[int]|
+    TEXT|text:string|
+    DATA|data:array[int]|
     QUIT
 $
 
-@ describe |m: Msg| string:
+@ describe |m:Msg| string do
     s: string = switch m.kind:
         on .TEXT: m.text
         on .DATA: "data"
@@ -1074,7 +1074,7 @@ $
     return s
 $
 
-@ main ||:
+@ main || do
     m: Msg = Msg.TEXT("hello")
     s: describe(m)
     print(s)
@@ -1089,23 +1089,23 @@ func TestContractTableReturnEscapeRejected(t *testing.T) {
 	out, err := lintFeatureProgram(t, "contract_escape", `program contract_escape
 
 contract Greeter:
-    greet |name: string| string
+    greet |name:string| string
 $
 
 struct English:
     prefix: string
 $
 
-@ (e English) greet |name: string| string:
+@ (e English) greet |name:string| string do
     return e.prefix + name
 $
 
-@ make || Greeter:
+@ make || Greeter do
     e: English = English{prefix: "hi "}
     return Greeter.from(e)
 $
 
-@ main ||:
+@ main || do
     g: Greeter = make()
     s: g.greet("bob")
     print(s)
@@ -1123,12 +1123,12 @@ func TestSumPayloadBindings(t *testing.T) {
 	out := runFeatureProgram(t, "sum_bindings", `program sum_bindings
 
 sum Msg:
-    TEXT|text: string|
-    DATA|data: array[int], count: int|
+    TEXT|text:string|
+    DATA|data:array[int], count:int|
     QUIT
 $
 
-@ main ||:
+@ main || do
     m: Msg = Msg.DATA([10, 20, 30], 3)
     switch m.kind:
         on .TEXT(text):
@@ -1160,11 +1160,11 @@ func TestSumBindingArityDiagnostic(t *testing.T) {
 	out, err := lintFeatureProgram(t, "sum_binding_arity", `program sum_binding_arity
 
 sum Msg:
-    DATA|data: array[int], count: int|
+    DATA|data:array[int], count:int|
     QUIT
 $
 
-@ main ||:
+@ main || do
     m: Msg = Msg.DATA([1], 1)
     switch m.kind:
         on .DATA(data):
@@ -1196,7 +1196,7 @@ struct Outer:
     names: dict
 $
 
-@ main ||:
+@ main || do
     o: Outer = Outer{label: "top", inner: Inner{nums: [1, 2]}, xs: [3, 4], names: {"a": "b"}}
     o.destroy()
     print(o.label)
@@ -1215,7 +1215,7 @@ func TestContractComposition(t *testing.T) {
 MAX_WIDTH:: int = 1920
 
 contract Draw:
-    draw_rect |x: float| void
+    draw_rect |x:float| void
 $
 
 contract Window:
@@ -1232,23 +1232,23 @@ struct Backend:
     unused: int
 $
 
-@ (self Backend) draw_rect |x: float| void:
+@ (self Backend) draw_rect |x:float| void do
     print(x)
 $
 
-@ (self Backend) open || void:
+@ (self Backend) open || void do
     print("open")
 $
 
-@ (self Backend) close || void:
+@ (self Backend) close || void do
     print("close")
 $
 
-@ (self Backend) clear || void:
+@ (self Backend) clear || void do
     print("clear")
 $
 
-@ main ||:
+@ main || do
     w: int = MAX_WIDTH
     print(w)
     r: Renderer = Renderer.from(Backend{unused: 0})
@@ -1270,27 +1270,27 @@ func TestContractTypeAliasAndMultiReturn(t *testing.T) {
 contract Store:
     type Item = string
     get || Item
-    pair |x: int| int, Item
+    pair |x:int| int, Item
 $
 
 struct MemoryStore:
     v: string
 $
 
-@ (self MemoryStore*) get || string:
+@ (self MemoryStore*) get || string do
     return self.v
 $
 
-@ (self MemoryStore*) pair |x: int| int, string:
+@ (self MemoryStore*) pair |x:int| int, string do
     return x, self.v
 $
 
-@ main ||:
+@ main || do
     s: MemoryStore = MemoryStore{v: "value"}
     st: Store = Store.from(s)
     v: st.get()
     print(v)
-    a, b: st.pair(7)
+    a, b := st.pair(7)
     print(a)
     print(b)
 $

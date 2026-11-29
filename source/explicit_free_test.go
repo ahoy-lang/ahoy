@@ -14,7 +14,7 @@ import (
 // released exactly once.)
 func TestExplicitFreeDisposesOnce(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	loop i:0 to 2 do
 		s: "a" + "b"
 		if s is not "" then
@@ -41,7 +41,7 @@ $
 // no ownership bookkeeping.
 func TestExplicitFreeUntrackedStaysRaw(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	p: somecall()
 	unsafe:
 		free(p)

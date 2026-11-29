@@ -12,19 +12,19 @@ struct Point:
 $
 
 ? Associated function (constructor): no receiver.
-@ Point.make |x:float, y:float| Point:
+@ Point.make |x:float, y:float| Point do
     return Point{x: x, y: y}
 $
 
 ? Method: the receiver is parameter zero.
-@ (p Point) move |dx:float, dy:float| Point:
+@ (p Point) move |dx:float, dy:float| Point do
     p.x = p.x + dx
     p.y = p.y + dy
     return p
 $
 
 ? Zero-argument method.
-@ (p Point) sum || float:
+@ (p Point) sum || float do
     return p.x + p.y
 $
 

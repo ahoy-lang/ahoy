@@ -21,10 +21,10 @@ struct N:
 	name: string = ""
 	sub: string = ""
 $
-@ pick |flag:bool| string:
+@ pick |flag:bool| string do
 	return "x"
 $
-@ main ||:
+@ main || do
 	nodes: array[N] = []
 	loop i:0 to 3 do
 		cur: nodes[i]
@@ -51,7 +51,7 @@ $
 // overwritten binding leaks.
 func TestOwnedReassignStillTracked(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	s: string = "x"
 	loop i:0 to 5 do
 		s = "a" + "b"

@@ -4,7 +4,7 @@ program buffer_grow
 ? copied over (zero-fill beyond). Same type back for buffer[f32] and
 ? buffer[int]; negative n clamps to empty.
 
-@ main ||:
+@ main || do
 	expected: []
 	b: buffer[f32] = buffer(4)
 	b[0] = 1.5

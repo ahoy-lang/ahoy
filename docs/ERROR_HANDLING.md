@@ -12,7 +12,7 @@ meaning ok**:
 
 ```ahoy
 ? ok content + null, or "" + the reason. Success MUST return null.
-@ load_text_try |path:string| string, string:
+@ load_text_try |path:string| string, string do
     if not ahoy_path_exists|path| then
         return "", "missing file"
     $

@@ -5,7 +5,7 @@ program reassign_array_loop
 ? exit as well as the old one before the assignment, so reads after the
 ? loop (or on later iterations) crashed after enough iterations.
 
-@ main ||:
+@ main || do
 	expected: []
 	current: array[string] = []
 	p: string = "a,b;c,d;e,f"

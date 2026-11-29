@@ -29,7 +29,7 @@ const codegenCacheHeaderFile = "header.h"
 // file, define or flag changing (i.e. a codegen edit). The executable size is
 // also part of the key, but size alone is not a guarantee; this constant is
 // the safety net. Keep it in sync with codegen changes.
-const codegenCacheVersion = "2"
+const codegenCacheVersion = "3"
 
 // codegenCacheProgramName gives each program/source directory/target its own
 // directory, so two projects with the same `program` name cannot evict each
@@ -89,8 +89,25 @@ func codegenCacheKeyDir(program, key string) string {
 // already covers every source file, C header and -D define; the remaining
 // fields are the options that change emitted C without changing the AST.
 func codegenCacheKey(packages []*Package, sourceFile, target string, release, showLeaks, fast bool) string {
+	return codegenCacheKeyForBackend(packages, sourceFile, target, release, showLeaks, fast, false)
+}
+
+// typedIRCodegenCacheKey deliberately uses the same content-addressed cache
+// storage as legacy codegen, but a disjoint identity. A typed-IR translation
+// unit must never be served to the AST-to-C backend (or vice versa).
+func typedIRCodegenCacheKey(packages []*Package, sourceFile, target string, release, showLeaks, fast bool) string {
+	return codegenCacheKeyForBackend(packages, sourceFile, target, release, showLeaks, fast, true)
+}
+
+func codegenCacheKeyForBackend(packages []*Package, sourceFile, target string, release, showLeaks, fast, typedIR bool) string {
 	var b strings.Builder
 	b.WriteString(validationFingerprint(packages, buildDefines))
+	b.WriteString("\x00backend:")
+	if typedIR {
+		b.WriteString("typed-ir")
+	} else {
+		b.WriteString("legacy")
+	}
 	b.WriteString("\x00src:")
 	b.WriteString(sourceFile)
 	b.WriteString("\x00target:")

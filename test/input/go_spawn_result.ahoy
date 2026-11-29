@@ -4,22 +4,22 @@ program go_spawn_result
 ? it through the internal hand-off (the consumer does not copy r at spawn
 ? time). No wait call is needed.
 
-@ spin |ms:int| void:
+@ spin |ms:int| void do
 	start: clock_ms()
 	deadline: start + float(ms)
 	loop while clock_ms() < deadline do
 	$
 $
-@ square |n:int| int:
+@ square |n:int| int do
 	spin(500)
 	return n * n
 $
 
-@ add_one |v:int, out:array[int]| void:
+@ add_one |v:int, out:array[int]| void do
 	out[0] = v + 1
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	out: array[int] = []

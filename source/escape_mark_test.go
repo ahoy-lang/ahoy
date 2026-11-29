@@ -34,11 +34,11 @@ func mainBody(out string) string {
 // the per-frame status-line/inspector drip (183B + 21B + 17B + 12B/frame).
 func TestFreshCopyOperandsNotMarkedEscaping(t *testing.T) {
 	src := `program p
-@ mk || string:
+@ mk || string do
 	return "x" + "y"
 $
 
-@ main ||:
+@ main || do
 	a: string = mk()
 	b: string = mk()
 	c: string = "seed"
@@ -71,11 +71,11 @@ $
 // owner a has to survive scope exit while the alias may still read it.
 func TestPlainAliasStillMarksEscaping(t *testing.T) {
 	src := `program p
-@ mk || string:
+@ mk || string do
 	return "x" + "y"
 $
 
-@ main ||:
+@ main || do
 	a: string = mk()
 	c: string = "seed"
 	c = a
@@ -97,7 +97,7 @@ $
 // frees old, then takes over.
 func TestSelfRefReassignEvaluatesBeforeFree(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	rebuilt: string = ""
 	loop i:0 to 3 do
 		qpiece: string = "x"
@@ -133,7 +133,7 @@ $
 // in the tree panel's subscene label).
 func TestNestedConcatMiddleTempFreed(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	a: string = "n"
 	b: string = "x"
 	c: string = "y"

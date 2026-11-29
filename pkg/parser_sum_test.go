@@ -25,7 +25,7 @@ sum M:
 	A(x: int)
 	A(y: int)
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -42,7 +42,7 @@ $
 sum M:
 	A(y: int)
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -57,7 +57,7 @@ $
 sum M:
 	A(y: int)
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -69,10 +69,10 @@ $
 func TestSumDuplicatePayloadFieldReported(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum M:
-	A|value: string|
-	B|value: int|
+	A|value:string|
+	B|value:int|
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -84,10 +84,10 @@ $
 func TestSumSharedPayloadFieldSameTypeAllowed(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum M:
-	A|value: string|
-	B|value: string|
+	A|value:string|
+	B|value:string|
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -101,9 +101,9 @@ $
 func TestSumDirectRecursivePayloadReported(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum Tree:
-	Node|left: Tree|
+	Node|left:Tree|
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -117,7 +117,7 @@ func TestUnionDeclarationPointsAtSum(t *testing.T) {
 union Number:
 	int, float
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -131,7 +131,7 @@ func TestSumZeroVariantRequiresCallParens(t *testing.T) {
 sum M:
 	A
 $
-@ main ||:
+@ main || do
 	m: M = M.A
 	print(m.kind)
 $
@@ -147,7 +147,7 @@ sum M:
 	A
 	B
 $
-@ main ||:
+@ main || do
 	m: M = M.A()
 	m.kind = MKind.B
 	print(m.kind)
@@ -161,10 +161,10 @@ $
 func TestSumStructLiteralRejected(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum M:
-	A|x: int|
+	A|x:int|
 	B
 $
-@ main ||:
+@ main || do
 	m: M = M{kind: MKind.A, x: 1}
 	print(m.kind)
 $
@@ -177,9 +177,9 @@ $
 func TestSumDuplicateFieldInVariantReported(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum M:
-	A|x: int, x: int|
+	A|x:int, x:int|
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)
@@ -191,9 +191,9 @@ $
 func TestSumReservedKindFieldReported(t *testing.T) {
 	errs := sumLintErrors(`program p
 sum M:
-	A|kind: int|
+	A|kind:int|
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `)

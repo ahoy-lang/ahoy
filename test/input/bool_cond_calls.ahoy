@@ -4,12 +4,12 @@ program bool_cond_calls
 ? compilers misread an indirect external _Bool call tested directly).
 ? Short-circuit and negation must be preserved exactly.
 
-@ flagit |seen:array, v:bool| bool:
+@ flagit |seen:array, v:bool| bool do
 	seen.push(v)
 	return v
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	seen: []
 	if flagit(seen, false) and flagit(seen, true) then

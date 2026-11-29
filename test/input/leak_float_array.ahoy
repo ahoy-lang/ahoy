@@ -5,7 +5,7 @@ program leak_float_array
 ? string slots in owning arrays. Previously plain array[float] freed only
 ? the shell and leaked every box.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	total: float = 0.0

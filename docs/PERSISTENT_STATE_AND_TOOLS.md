@@ -11,12 +11,12 @@ plain C form; anything that is not a C constant (arrays, dicts, structs,
 strings, calls) gets an init-once guard automatically.
 
 ```ahoy
-@ registry || array[string]:
+@ registry || array[string] do
 	static names: array[string] = []
 	return names
 $
 
-@ add_name |name:string| int:
+@ add_name |name:string| int do
 	r: registry()
 	r.push(name)
 	return r.length

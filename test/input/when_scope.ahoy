@@ -6,7 +6,7 @@ program when_scope
 ? was reported as using an undeclared variable.
 ? (Without -D DEBUG the body is not compiled, hence the small output.)
 
-@ main ||:
+@ main || do
 	expected: []
 
 	when DEBUG then

@@ -5,7 +5,7 @@ program fs_stdlib
 ? failed run leaves nothing behind that changes the next run (mkdirp and
 ? write are idempotent; the sub/ listing only ever holds deep/).
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? --- paths (pure string shaping) ---

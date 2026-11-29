@@ -811,7 +811,7 @@ f-string literals have no escape processing today, so every `%` is literal.
 Apply to both `fstring_children.go` and the legacy textual path. Add a test:
 
 ```ahoy
-@ main ||:
+@ main || do
     i: 7
     print|f"100% done {i}"|
 $

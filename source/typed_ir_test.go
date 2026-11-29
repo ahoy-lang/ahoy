@@ -10,17 +10,17 @@ import (
 func TestTypedIRBridgeKeepsLegacyPathSeparate(t *testing.T) {
 	src := `program p
 
-@ twice |x:int| int:
+@ twice |x:int| int do
 	return x * 2
 $
 
-@ main ||:
+@ main || do
 	n: int = twice(21)
 	print(n)
 $
 `
 	ast := ahoy.Parse(ahoy.Tokenize(src))
-	header, files, err := generateTypedIRC(ast, "test.ahoy")
+	header, files, err := generateTypedIRC(ast, "test.ahoy", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,13 +39,13 @@ $
 	}
 }
 
-func TestTypedIRExcludedFromFastRunCache(t *testing.T) {
-	flags := fastRunFlags{Inc: true, Run: true, TypedIR: true}
-	if flags.eligible() {
-		t.Fatal("typed-IR builds must not reuse legacy fast-run executables")
-	}
+func TestTypedIRFastRunCacheIsEligibleAndBackendSeparated(t *testing.T) {
+	typed := fastRunFlags{Inc: true, Run: true, TypedIR: true}
 	legacy := fastRunFlags{Inc: true, Run: true}
-	if !legacy.eligible() {
-		t.Fatal("legacy fast-run cache behavior changed")
+	if !typed.eligible() || !legacy.eligible() {
+		t.Fatal("both backends should support warm executable reuse")
+	}
+	if fastRunCacheKey(typed) == fastRunCacheKey(legacy) {
+		t.Fatal("typed-IR and legacy fast-run cache identities must differ")
 	}
 }

@@ -4,17 +4,17 @@ program go_spawn_per_wait
 ? fast() finishes in ~1s, slow() in ~2s. Reading r must not wait for slow;
 ? reading out afterwards must.
 
-@ slow |out:array[int]| void:
+@ slow |out:array[int]| void do
 	sleep(2)
 	out[0] = 1
 $
 
-@ fast || int:
+@ fast || int do
 	sleep(1)
 	return 7
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	out: array[int] = []

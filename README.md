@@ -72,7 +72,7 @@ A language designed for games.
 - **Default Arguments**: Flexible function parameters, plus shared-type groups like `|(p0, p1, p2): float, tint: int|`
 - **Assert & Defer**: Runtime validation and guaranteed cleanup
 - **Call Syntax**: Function and method calls use `(args)` — `print(name)`, `r.clear(0, 0, 0)`
-- **Definitions Keep Pipes**: Function headers still use `|params|` — `@ render_frame :: |r:Renderer|:`
+- **Definitions Keep Pipes**: Function headers still use `|params|` — `@ render_frame |r:Renderer| do`
 - **Function Types Use Pipes**: A function value type is `fn|params|->ret` — `set_config: fn|int| -> void`
 - **Arrays**: Built-in with `[]` syntax
 - **Objects/Structs**: C-style with `{}` syntax
@@ -210,12 +210,20 @@ counter = 10      ? Reassignment
 ? Multiple assignment with walrus
 result, error := parse_int("42")
 x, y, z := 1, 2, 3
+x, y := y, x                    ? swap two variables
+
+? Types on tuple bindings are optional. The function signature already
+? declares the return types, so `:=` infers them. When you do want types,
+? put them next to the names - individually or as a shared-type group:
+(x, y):float, ok:bool := pick_ray_from_screen(nodes, r, cam_id)
+a:int, b:string := parse_int("42")
 ```
 
 **Key Rules:**
 - Use `:` for declaring new variables
 - Use `=` for updating existing variables  
-- Use `:=` for tuple unpacking or when you want smart declare-or-assign behavior
+- Use `:=` for tuple bindings (declare-or-assign), with optional types on names
+- The old positional form `a, b :(int, int) = f()` still compiles but is deprecated
 - Constants use `::` and cannot be reassigned
 
 ### Print Statements & F-Strings
@@ -366,7 +374,7 @@ $
 
 ```ahoy
 ? Function with default parameters
-@ greet :: |name:string, greeting:string="Hello", punctuation:string="!"| string:
+@ greet |name:string, greeting:string="Hello", punctuation:string="!"| string do
     return f"{greeting} {name}{punctuation}"
 $
 
@@ -376,11 +384,17 @@ msg2: greet("Bob", "Hi")                ? Partial override
 msg3: greet("Charlie", "Hey", "!!!")   ? All explicit
 
 ? Return type keywords
-@ calculate :: |x:int, y:int| int,int:  ? Explicit types; comma-separate multiple returns
+@ calculate |x:int, y:int| int,int do  ? Explicit types; comma-separate multiple returns
     return x * y, x + y
 $
 
-@ log :: |message:string| void:          ? No return value
+? Repeated return types can be abbreviated as N*Type, which expands to N
+? separate return values at compile time
+@ basis || 3*float do
+    return 1.0, 2.0, 3.0
+$
+
+@ log |message:string| void do          ? No return value
     ahoy (message)
 $
 
@@ -390,11 +404,11 @@ Parenthesize parameters that share one type, with the type after the closing
 parenthesis:
 
 ```ahoy
-@ draw |(p0, p1, p2, p3): float, tint: int| void:
+@ draw |(p0, p1, p2, p3): float, tint: int| void do
     ? four float args, then an int
 $
 
-@ sum3 |(a, b, c): int| int:
+@ sum3 |(a, b, c): int| int do
     return a + b + c
 $
 ```
@@ -404,15 +418,15 @@ and receiver methods, which keeps long generated signatures readable. A group
 may carry one scalar base default, per-name defaults, or a combination:
 
 ```ahoy
-@ window |(w, h): int = 0| void:
+@ window |(w, h): int = 0| void do
     ? both default to 0
 $
 
-@ rect |(x = 10, y = 20): int| void:
+@ rect |(x = 10, y = 20): int| void do
     ? x defaults to 10, y defaults to 20
 $
 
-@ panel |(w, h, flags = 0): int = 800| void:
+@ panel |(w, h, flags = 0): int = 800| void do
     ? w and h default to 800; flags defaults to 0
 $
 ```
@@ -438,7 +452,7 @@ struct GtCx:
 $
 ```
 
-@ log2 :: |message:string|:              ? Implicit void
+@ log2 |message:string| do              ? Implicit void
     ahoy (message)
 $
 
@@ -454,22 +468,22 @@ $
 
 ### Function Values
 
-`&name` takes a reference to a function, and a lambda `(x:int): expression` is
+`&name` takes a reference to a function, and a lambda `(x:int) do expression` is
 a value too. A lambda captures the enclosing locals it uses, so a closure can
 keep a value alive after the function that made it returns.
 The `fn|...|->...` annotation is optional — it is inferred when omitted.
 
 ```ahoy
-@ double_it :: |x:int| int:
+@ double_it |x:int| int do
     return x * 2
 $
 
 f: fn|int|->int = &double_it        ? reference to a named function
-g: (x:int): x + 1                   ? stored lambda, type inferred
-h: fn|int|->int = (x:int): x + 1    ? same, explicit (still allowed)
+g: (x:int) do x + 1                   ? stored lambda, type inferred
+h: fn|int|->int = (x:int) do x + 1    ? same, explicit (still allowed)
 
 base: 10
-add_base: (x:int): x + base          ? captures base, type inferred
+add_base: (x:int) do x + base          ? captures base, type inferred
 
 r1: f(3)           ? 6
 r2: g(41)          ? 42
@@ -489,7 +503,7 @@ directly:
 ```ahoy
 import "/path/to/raylib.h"
 
-@ my_log :: |level:int, text:string| void:
+@ my_log |level:int, text:string| void do
     ahoy (f"log: {text}")
 $
 
@@ -502,7 +516,7 @@ function pointer, so it can be called directly and passed to C APIs:
 
 ```ahoy
 ? raylib.h declares: typedef char *(*LoadFileTextCallback)(const char *fileName);
-@ my_load :: |name:string| string:
+@ my_load |name:string| string do
     return "hello from ahoy"
 $
 
@@ -526,15 +540,15 @@ struct Renderer:
     name:  string
 $
 
-@ raylib_clear :: |r:int,g:int,b:int| int:
+@ raylib_clear |r:int,g:int,b:int| int do
     return 100 + r + g + b
 $
 
-@ raylib_backend :: || Renderer:
+@ raylib_backend || Renderer do
     return Renderer{clear: &raylib_clear, draw: &raylib_draw, name: "raylib"}
 $
 
-@ render_frame :: |r:Renderer|:
+@ render_frame |r:Renderer| do
     print(r.name)
     r.clear(0, 0, 0)
     r.draw(10, 20)
@@ -563,13 +577,13 @@ $
 Put `ahoy` in front of a function call to run it on a worker thread:
 
 ```ahoy
-@ fill |out:array[int], base:int| void:
+@ fill |out:array[int], base:int| void do
     loop i:0 to 1000 do
         out[i] = base + i
     $
 $
 
-@ main ||:
+@ main || do
     a: array[int] = []
     b: array[int] = []
     loop i:0 to 1000 do
@@ -631,16 +645,16 @@ shared and ordered by the hand-off graph.
 This is what "internal channels" means in practice:
 
 ```ahoy
-@ produce |a:array[int]| void:
+@ produce |a:array[int]| void do
     sleep(1)
     a[0] = 42
 $
 
-@ consume |a:array[int], out:array[int]| void:
+@ consume |a:array[int], out:array[int]| void do
     out[0] = a[0] + 1
 $
 
-@ main ||:
+@ main || do
     a: array[int] = []
     out: array[int] = []
     a.push(0)
@@ -669,15 +683,15 @@ runs on a worker; the first parent read waits only for the tasks touching
 that result, not for unrelated work:
 
 ```ahoy
-@ square |n:int| int:
+@ square |n:int| int do
     return n * n
 $
 
-@ add_one |v:int, out:array[int]| void:
+@ add_one |v:int, out:array[int]| void do
     out[0] = v + 1
 $
 
-@ main ||:
+@ main || do
     out: array[int] = []
     out.push(0)
 
@@ -749,11 +763,11 @@ line carries the task's state, function name and spawn site.
 the attempt count, and returns whether every chunk eventually succeeded:
 
 ```ahoy
-@ chunk |start:int, end:int| bool:
+@ chunk |start:int, end:int| bool do
     ok: fetch_range(start, end)
     return ok
 
-@ main ||:
+@ main || do
     p: jobs(4)
     done: p.parloop_retry(0, 1000, &chunk, 3)
     print(done)
@@ -808,7 +822,7 @@ at most one argument, and `p.run(fn, a0..a3)` (up to four arguments, with
 anything else is a compile error, not a crash.
 
 ```ahoy
-@ square :: |n:int| int:
+@ square |n:int| int do
     return n * n
 $
 
@@ -831,7 +845,7 @@ polls without consuming, `j.result()` reads a finished result, and
 drain to `handler(job, context)` on the calling thread, then consumes them:
 
 ```ahoy
-@ collect :: |j:job, acc:array| void:
+@ collect |j:job, acc:array| void do
     r: j.result()
     acc.push(r)
 $
@@ -859,13 +873,13 @@ assert count is 10
 assert name is not ""
 
 ? Precondition checking
-@ divide :: |a:int, b:int| float:
+@ divide |a:int, b:int| float do
     assert b is not 0           ? Prevent division by zero
     return a / b
 $
 
 ? Validation pipeline
-@ validate_user :: |user:dict|:
+@ validate_user |user:dict| do
     assert "name" in user
     assert "email" in user
     assert len(user["name"]) > 0
@@ -878,7 +892,7 @@ $
 
 ```ahoy
 ? Basic defer (executes at function exit)
-@ greet :: |name:string|:
+@ greet |name:string| do
     defer ahoy ("Goodbye!")
     ahoy (f"Hello, {name}!")
     ahoy ("Nice to meet you")
@@ -886,7 +900,7 @@ $
 $
 
 ? Resource cleanup
-@ process_file :: |filename:string|:
+@ process_file |filename:string| do
     ahoy (f"Opening {filename}")
     defer ahoy (f"Closing {filename}")
     ? ... file operations ...
@@ -894,7 +908,7 @@ $
 $
 
 ? Multiple defers (LIFO - Last In First Out)
-@ demo :: ||:
+@ demo || do
     defer ahoy ("Third (executes first)")
     defer ahoy ("Second")
     defer ahoy ("First (executes last)")
@@ -902,7 +916,7 @@ $
 $
 
 ? Defer with return values
-@ calculate :: |x:int, y:int| int:
+@ calculate |x:int, y:int| int do
     defer ahoy ("Calculation completed")
     result: x * y
     return result
@@ -1082,11 +1096,11 @@ struct Point:
     y: float
 $
 
-@ Point.make |x:float, y:float| Point:
+@ Point.make |x:float, y:float| Point do
     return Point{x: x, y: y}
 $
 
-@ (p Point) move |dx:float, dy:float| Point:
+@ (p Point) move |dx:float, dy:float| Point do
     p.x = p.x + dx
     p.y = p.y + dy
     return p
@@ -1115,7 +1129,7 @@ API_URL::string= "https://api.example.com"
 TIMEOUT::float= 30.0
 
 ? Function with default arguments, types, assert, and defer
-@ process_data :: |data:dict, timeout:float=TIMEOUT, retries:int=MAX_RETRIES| bool:
+@ process_data |data:dict, timeout:float=TIMEOUT, retries:int=MAX_RETRIES| bool do
     ? Precondition validation
     assert data is not null
     assert timeout > 0
@@ -1245,7 +1259,7 @@ struct English:
     prefix: string
 $
 
-@ (e English) greet |name: string| string:
+@ (e English) greet |name: string| string do
     return e.prefix + name
 $
 
@@ -1346,7 +1360,7 @@ Programs allow you to organize code across multiple files. Use `program program_
 ? File: main.ahoy
 program my_game
 
-@ main ||:
+@ main || do
     ? Entry point - global vars must be declared here, not in global scope
     player_score: 0
     game_loop()
@@ -1357,7 +1371,7 @@ $
 ? File: utils.ahoy  
 program my_game
 
-@ game_loop ||:
+@ game_loop || do
     ? This function is available to main.ahoy because same program name
     ahoy ("Game running!")
 $
@@ -1494,7 +1508,7 @@ All Ahoy source files use the `.ahoy` extension.
 | Cast | `type(value)` | `i64(3)`, `f32(1.5)` |
 | Constant | `NAME: value` | `MAX:: 100` |
 | Constant (typed) | `name::type= value` | `MAX::int= 100` |
-| Function | `name :: \|params\| type:` | `add :: \|a:int, b:int\| int:` |
+| Function | `@ name \|params\| type do` | `@ add \|a:int, b:int\| int do` |
 | Default arg | `param:type=default` | `timeout:float=30.0` |
 | Array | `[item1, item2, ...]` | `[1, 2, 3]` |
 | Dict | `<key: value, ...>` | `<name: "Alice", age: 30>` |
@@ -1512,11 +1526,11 @@ All Ahoy source files use the `.ahoy` extension.
 | Switch | `switch x:` + `on` per case + `$` | `switch x:` / `on 1:` / `_: ...` / `$` |
 | Switch range | `on lo to hi:` (inclusive) | `on 1 to 5:` |
 | Match list | `x is A, B` / `x is not A, B` | `if k is 1, 2, 3 then` |
-| Method | `@ (recv T) name \|…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point:` / `p.move(1.0)` |
-| Associated | `@ T.name \|…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point:` / `Point.make(1.0, 2.0)` |
+| Method | `@ (recv T) name \|…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point do` / `p.move(1.0)` |
+| Associated | `@ T.name \|…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point do` / `Point.make(1.0, 2.0)` |
 | Switch value | `out: T = switch x: ...` | `out: string = switch day: on 1: "Mon" _: "?" $` |
 | Contract | `contract Name:` + method signatures | `contract Renderer:` / `draw_rect \|x:float\| void` / `$` |
-| Contract method | `@ (recv Type) name \|…\|` | `@ (g GlRenderer) draw_rect \|x\| void: ... $` |
+| Contract method | `@ (recv Type) name \|…\|` | `@ (g GlRenderer) draw_rect \|x\| void do ... $` |
 | Contract value | `Contract.from(value)` | `r: Renderer = Renderer.from(gl)` |
 | View | `view[T]` + `xs.view(lo, hi)` | `v: view[int] = xs.view(1, 4)` / `v[0]` |
 | SoA | `struct:soa Name:` + `.new()/.push/.length` | `struct:soa Particle:` / `x: float` / `$` |
@@ -1589,7 +1603,7 @@ narrowing), `err_convention.ahoy` (the `(value, err)` convention),
 ### Function Design
 ```ahoy
 ? Good: Type-safe with defaults
-@ process :: |data:dict, timeout:float=30.0| bool:
+@ process |data:dict, timeout:float=30.0| bool do
     assert data is not null
     defer cleanup()
     ? ... implementation ...
@@ -1612,14 +1626,14 @@ $
 ### Assert & Defer
 ```ahoy
 ? Assert for validation
-@ safe_divide :: |a:int, b:int| float:
+@ safe_divide |a:int, b:int| float do
     assert b is not 0
     return a / b
 $
 
 ? Defer for cleanup
 
-@ process_file :: |filename:string|:
+@ process_file |filename:string| do
     file: open(filename)
     defer close(file)
     ? ... safe file operations ...

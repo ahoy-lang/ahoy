@@ -3,7 +3,7 @@ program string_dup
 ? String duplication: dup takes ownership of a fresh copy. The source may
 ? be loop-local or static; the duplicate is freed at scope exit.
 
-@ main ||:
+@ main || do
 	expected: []
 	s: "hello"
 	t: s.dup()

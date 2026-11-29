@@ -2,6 +2,7 @@ package ahoy
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -810,22 +811,8 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			returnType = "void"
 			p.advance()
 		} else {
-			returnTypes := []string{}
-
-			// Parse first return type (including complex types like array[int], dict<string,int>)
-			if p.isTypeToken(p.current().Type) {
-				returnTypes = append(returnTypes, p.parseComplexReturnType())
-
-				// Parse additional return types (multiple returns)
-				for p.current().Type == TOKEN_COMMA {
-					p.advance()
-					if p.isTypeToken(p.current().Type) {
-						returnTypes = append(returnTypes, p.parseComplexReturnType())
-					} else {
-						break
-					}
-				}
-			}
+			// Return types, including `N*Type` repetition (e.g. `3*float`).
+			returnTypes := p.parseReturnTypeList()
 
 			// Join multiple return types with comma
 			if len(returnTypes) > 0 {
@@ -835,9 +822,9 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		}
 	}
 
-	p.expect(TOKEN_ASSIGN) // :
+	p.consumeSignatureBodyMarker("a function signature")
 
-	// Skip newline after :
+	// Skip newline after the signature marker
 	if p.current().Type == TOKEN_NEWLINE {
 		p.advance()
 	}
@@ -1094,56 +1081,211 @@ func (p *Parser) parseTupleMemberType() string {
 	return typ
 }
 
-func (p *Parser) parseTupleAssignment() *ASTNode {
-	// Parse left side (identifiers with optional type annotations)
-	leftSide := p.newNode(ASTNode{Type: NODE_BLOCK})
-	line := p.current().Line
+// looksLikeTupleBinding reports whether a statement starting with `(` is a
+// tuple binding such as `(a, b):float, ok:bool := f()`, rather than a grouped
+// local declaration (`(a, b):float = 0.0`) or a parenthesized expression.
+func (p *Parser) looksLikeTupleBinding() bool {
+	if p.current().Type != TOKEN_LPAREN {
+		return false
+	}
+	saved := p.pos
+	defer func() { p.pos = saved }()
+	close := p.matchingTokenParen(p.pos)
+	if close < 0 {
+		return false
+	}
+	depth := 0
+	for i := close + 1; i < len(p.tokens); i++ {
+		switch p.tokens[i].Type {
+		case TOKEN_NEWLINE, TOKEN_SEMICOLON, TOKEN_END, TOKEN_EOF:
+			return false
+		case TOKEN_WALRUS:
+			return true
+		case TOKEN_EQUALS, TOKEN_ASSIGN:
+			// `:` followed by a type is fine (`(a, b):float := ...`), but a
+			// bare `=` here is a grouped-local initializer.
+			if p.tokens[i].Type == TOKEN_EQUALS {
+				return false
+			}
+		case TOKEN_LPAREN, TOKEN_LBRACKET, TOKEN_LBRACE:
+			depth++
+		case TOKEN_RPAREN, TOKEN_RBRACKET, TOKEN_RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return false
+}
+
+// looksLikeTypedTupleBinding reports whether `name: Type, ... := ...` is a
+// tuple binding rather than an ordinary typed declaration.
+func (p *Parser) looksLikeTypedTupleBinding() bool {
+	if p.current().Type != TOKEN_IDENTIFIER || p.peek(1).Type != TOKEN_ASSIGN {
+		return false
+	}
+	if p.peek(2).Type == TOKEN_LPAREN || !p.isTypeToken(p.peek(2).Type) {
+		return false // the deprecated `a, b :(int,int)=` form
+	}
+	saved := p.pos
+	defer func() { p.pos = saved }()
+	depth := 0
+	sawComma := false
+	for i := p.pos; i < len(p.tokens); i++ {
+		switch p.tokens[i].Type {
+		case TOKEN_NEWLINE, TOKEN_SEMICOLON, TOKEN_END, TOKEN_EOF:
+			return false
+		case TOKEN_COMMA:
+			if depth == 0 {
+				sawComma = true
+			}
+		case TOKEN_WALRUS:
+			return sawComma
+		case TOKEN_EQUALS, TOKEN_DOT:
+			return false
+		case TOKEN_LPAREN, TOKEN_LBRACKET, TOKEN_LBRACE:
+			depth++
+		case TOKEN_RPAREN, TOKEN_RBRACKET, TOKEN_RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return false
+}
+
+// looksLikeTupleType reports whether the `: Type` at the current position is
+// a type annotation on a tuple target rather than the assignment colon. A
+// member access such as `err: std.read_json()` must stay an expression.
+func (p *Parser) looksLikeTupleType() bool {
+	if p.current().Type != TOKEN_ASSIGN || p.peek(1).Type == TOKEN_LPAREN || !p.isTypeToken(p.peek(1).Type) {
+		return false
+	}
+	depth := 0
+	for i := p.pos + 2; i < len(p.tokens); i++ {
+		switch p.tokens[i].Type {
+		case TOKEN_DOT:
+			return false
+		case TOKEN_LBRACKET, TOKEN_LANGLE, TOKEN_LPAREN:
+			depth++
+		case TOKEN_RBRACKET, TOKEN_RANGLE, TOKEN_RPAREN:
+			if depth > 0 {
+				depth--
+			}
+		case TOKEN_COMMA, TOKEN_WALRUS, TOKEN_EQUALS, TOKEN_NEWLINE,
+			TOKEN_SEMICOLON, TOKEN_END, TOKEN_EOF, TOKEN_INDENT, TOKEN_DEDENT:
+			if depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseTupleTargets parses the left-hand side of a tuple binding. Each target
+// is `name`, `name: Type`, or a shared-type group `(a, b, c): Type`. Types are
+// optional; when omitted they are inferred from the right-hand side.
+func (p *Parser) parseTupleTargets() *ASTNode {
+	targets := p.newNode(ASTNode{Type: NODE_BLOCK})
 
 	for {
 		oldPos := p.pos
-		name := p.expect(TOKEN_IDENTIFIER)
-
-		// Create identifier node
-		idNode := p.newNode(ASTNode{
-			Type:  NODE_IDENTIFIER,
-			Value: name.Value,
-			Line:  name.Line,
-		})
-
-		// Check for optional type annotation (identifier:type, ...)
-		// Only consume colon if followed by a type keyword AND a comma
-		// This prevents consuming the final colon before values
-		if p.current().Type == TOKEN_ASSIGN {
-			nextToken := p.peek(1)
-			isTypeToken := nextToken.Type == TOKEN_INT_TYPE || nextToken.Type == TOKEN_FLOAT_TYPE ||
-				nextToken.Type == TOKEN_STRING_TYPE || nextToken.Type == TOKEN_BOOL_TYPE ||
-				nextToken.Type == TOKEN_CHAR_TYPE || nextToken.Type == TOKEN_DICT_TYPE ||
-				nextToken.Type == TOKEN_ARRAY_TYPE
-
-			// Check if this is inline type annotation (has comma after type)
-			isInlineTypeAnnotation := isTypeToken && p.peek(2).Type == TOKEN_COMMA
-
-			if isInlineTypeAnnotation {
-				p.advance() // consume :
-				idNode.DataType = p.current().Value
-				p.advance() // consume type
+		if p.current().Type == TOKEN_LPAREN {
+			p.advance() // (
+			names := []Token{}
+			for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
+				if p.current().Type != TOKEN_IDENTIFIER {
+					break
+				}
+				names = append(names, p.expect(TOKEN_IDENTIFIER))
+				if p.current().Type == TOKEN_COMMA {
+					p.advance()
+				}
 			}
-			// Otherwise don't consume the colon - it's the main assignment colon
+			p.expect(TOKEN_RPAREN)
+			typ := ""
+			if p.looksLikeTupleType() {
+				p.advance()
+				typ = p.parseComplexReturnType()
+			}
+			for _, name := range names {
+				targets.Children = append(targets.Children, p.newNode(ASTNode{
+					Type: NODE_IDENTIFIER, Value: name.Value, DataType: typ,
+					Line: name.Line, Column: name.Column,
+				}))
+			}
+		} else {
+			name := p.expect(TOKEN_IDENTIFIER)
+			typ := ""
+			if p.looksLikeTupleType() {
+				p.advance()
+				typ = p.parseComplexReturnType()
+			}
+			targets.Children = append(targets.Children, p.newNode(ASTNode{
+				Type: NODE_IDENTIFIER, Value: name.Value, DataType: typ,
+				Line: name.Line, Column: name.Column,
+			}))
 		}
-
-		leftSide.Children = append(leftSide.Children, idNode)
 
 		if p.current().Type == TOKEN_COMMA {
 			p.advance()
-		} else {
-			break
+			continue
 		}
-
-		// Safety check
 		if p.pos == oldPos {
 			break
 		}
+		break
 	}
+	return targets
+}
+
+// maxReturnRepeat bounds `N*Type` expansion so a malformed count cannot
+// allocate an unbounded return-type list.
+const maxReturnRepeat = 256
+
+// parseReturnTypeList parses a comma-separated list of return types. A count
+// prefix `N*Type` (e.g. `3*float`) expands into N copies of Type at parse
+// time, so the checker and codegen only ever see ordinary return types.
+func (p *Parser) parseReturnTypeList() []string {
+	var types []string
+	for {
+		if p.current().Type == TOKEN_NUMBER && p.peek(1).Type == TOKEN_MULTIPLY &&
+			p.isTypeToken(p.peek(2).Type) {
+			n, err := strconv.Atoi(p.current().Value)
+			if err != nil || n <= 0 {
+				break
+			}
+			if n > maxReturnRepeat {
+				p.recordErrorAtLine(fmt.Sprintf("return type count %d exceeds the maximum of %d", n, maxReturnRepeat), p.current().Line)
+				n = maxReturnRepeat
+			}
+			p.advance() // count
+			p.advance() // *
+			typ := p.parseComplexReturnType()
+			for i := 0; i < n; i++ {
+				types = append(types, typ)
+			}
+		} else if p.isTypeToken(p.current().Type) {
+			types = append(types, p.parseComplexReturnType())
+		} else {
+			break
+		}
+		if p.current().Type == TOKEN_COMMA {
+			p.advance()
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			continue
+		}
+		break
+	}
+	return types
+}
+
+func (p *Parser) parseTupleAssignment() *ASTNode {
+	// Parse left side: names, per-name types, and shared-type groups.
+	line := p.current().Line
+	leftSide := p.parseTupleTargets()
 
 	// Determine assignment type
 	assignOp := p.current().Type
@@ -1151,6 +1293,7 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 
 	// Check for typed tuple declaration: :(type, type)=
 	if assignOp == TOKEN_ASSIGN && p.peek(1).Type == TOKEN_LPAREN {
+		p.recordWarningAtLine("positional tuple types `:(int, int)=` are deprecated; write typed names instead, e.g. `a:int, b:int := f()`", line, 1)
 		// This is :(type1, type2)= syntax - parse types
 		p.advance() // consume :
 		p.advance() // consume (
@@ -1206,10 +1349,14 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 			}
 		}
 	} else if assignOp == TOKEN_ASSIGN || assignOp == TOKEN_EQUALS || assignOp == TOKEN_WALRUS {
+		if assignOp != TOKEN_WALRUS {
+			p.recordWarningAtLine(fmt.Sprintf("tuple bindings must use ':='; the '%s' form is deprecated", tokenTypeName(assignOp)), line, 1)
+		}
 		p.advance() // consume :, =, or :=
 
 		// Check for typed tuple after = or := (shouldn't happen but handle for completeness)
 		if p.current().Type == TOKEN_LPAREN {
+			p.recordWarningAtLine("positional tuple types `:(int, int)=` are deprecated; write typed names instead, e.g. `a:int, b:int := f()`", line, 1)
 			// This is :(type1, type2)= syntax - parse types
 			p.advance() // consume (
 			typeIndex := 0
@@ -1347,7 +1494,7 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 					}
 
 					if !exists {
-						errMsg := "Can't assign to undeclared variable; Use ':' for declaration, or Walrus ':=' for smart declare-or-reassign of tuple values."
+						errMsg := "Can't assign to undeclared variable; use walrus ':=' for tuple bindings (declare-or-reassign)."
 						p.recordErrorAtLine(errMsg, line)
 					}
 				}
@@ -1395,7 +1542,7 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 				}
 			}
 			if !hasAllTypes {
-				errMsg := fmt.Sprintf("Tuple assignment from switch requires explicit types: :(type, type)= at line %d", line)
+				errMsg := fmt.Sprintf("Tuple binding from switch requires explicit types (e.g. `a:int, b:string :=`) at line %d", line)
 				p.recordError(errMsg)
 			}
 		}

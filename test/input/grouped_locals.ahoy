@@ -1,6 +1,6 @@
 program grouped_locals
 
-@ main ||:
+@ main || do
   expected: []
 
   (wx, wy, wz, ws = 1.0, wrotx, wrot, wrotz): float = 0.0

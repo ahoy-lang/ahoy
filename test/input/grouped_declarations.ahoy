@@ -11,15 +11,15 @@ struct Mixed:
   (s, t, u = 2): int = 3
 $
 
-@ join |(a, b): string, (x, y): int = 7, (m = 1.0, n = 2.0): float| string:
+@ join |(a, b): string, (x, y): int = 7, (m = 1.0, n = 2.0): float| string do
   return a + b
 $
 
-@ mixed |(a = 1, b, c = 2): int = 3| int:
+@ mixed |(a = 1, b, c = 2): int = 3| int do
   return a + b + c
 $
 
-@ main ||:
+@ main || do
   expected: []
 
   g: GtCx = GtCx{}

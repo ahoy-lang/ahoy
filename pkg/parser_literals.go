@@ -940,8 +940,9 @@ func (p *Parser) parseObjectLiteralRaw() *ASTNode {
 		propName := p.current().Value
 		p.advance()
 
-		// Expect ':'
-		if p.current().Type != TOKEN_ASSIGN {
+		// Expect ':' (or 'do', accepted during the function-body syntax
+		// migration so a stray replacement in an object literal stays valid).
+		if p.current().Type != TOKEN_ASSIGN && p.current().Type != TOKEN_DO {
 			if p.LintMode {
 				p.recordError(fmt.Sprintf("Expected ':' after property name at line %d", p.current().Line))
 			} else {

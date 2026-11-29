@@ -6,7 +6,7 @@ program switch_const_cases
 TINT_RED: 1
 TINT_GREEN: 2
 
-@ color_name |c:int| string:
+@ color_name |c:int| string do
 	switch c:
 		on TINT_RED: return "red"
 		on TINT_GREEN: return "green"
@@ -14,7 +14,7 @@ TINT_GREEN: 2
 	$
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: color_name(1)

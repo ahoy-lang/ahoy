@@ -12,9 +12,9 @@ import (
 func TestFixedWidthParenCastParses(t *testing.T) {
 	// The paren form is the documented one: f32(3.7), i64(n).
 	for _, src := range []string{
-		"program p\n@ main ||:\n\tx: i64 = i64(5)\n\tprint(x)\n$\n",
-		"program p\n@ main ||:\n\tx: u32 = u32(5)\n\tprint(x)\n$\n",
-		"program p\n@ main ||:\n\tx: f32 = f32(1.5)\n\tprint(x)\n$\n",
+		"program p\n@ main || do\n\tx: i64 = i64(5)\n\tprint(x)\n$\n",
+		"program p\n@ main || do\n\tx: u32 = u32(5)\n\tprint(x)\n$\n",
+		"program p\n@ main || do\n\tx: f32 = f32(1.5)\n\tprint(x)\n$\n",
 	} {
 		msgs := diagnosticsFor(src)
 		wantNoError(t, msgs, "not declared")
@@ -23,10 +23,10 @@ func TestFixedWidthParenCastParses(t *testing.T) {
 
 func TestFixedWidthDeclarationTypes(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ add |a:i64, b:i64| i64:
+@ add |a:i64, b:i64| i64 do
 	return a + b
 $
-@ main ||:
+@ main || do
 	x: i64 = 5
 	y: u32 = 6
 	z: i8 = i8(-1)
@@ -39,7 +39,7 @@ $
 
 func TestFixedWidthMapToCTypes(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	a: i64 = 1
 	b: u64 = 2
 	c: i8 = i8(3)
@@ -68,7 +68,7 @@ func TestFixedWidthPrintWithFullWidth(t *testing.T) {
 	// A 64-bit value must not be printed through %d, which truncates it to
 	// 32 bits. The wide types need their own specifier and cast.
 	c := generateForTest(t, `program p
-@ main ||:
+@ main || do
 	a: i64 = 3000000000
 	print(a)
 $
@@ -81,7 +81,7 @@ $
 	}
 
 	c = generateForTest(t, `program p
-@ main ||:
+@ main || do
 	a: u32 = 4000000000
 	print(a)
 $

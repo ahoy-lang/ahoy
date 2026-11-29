@@ -4,7 +4,7 @@ program when_else
 ? harness passes no -D flags, so the else side runs; the -D side is
 ? covered by manual runs (both print below).
 
-@ pick || int:
+@ pick || int do
 	when NEVER_DEFINED_XYZ then
 		return 1
 	$
@@ -13,7 +13,7 @@ program when_else
 	$
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	when NEVER_DEFINED_XYZ then
 		print("defined path")

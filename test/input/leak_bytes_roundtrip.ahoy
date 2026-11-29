@@ -8,7 +8,7 @@ program leak_bytes_roundtrip
 ? lost bytes (tools/mem_check.sh): every image and rebuild is
 ? scope-owned. See SPEC_CORE.md item 4.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	b: buffer[f32] = buffer(3)

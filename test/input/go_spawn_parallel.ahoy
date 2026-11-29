@@ -5,12 +5,12 @@ program go_spawn_parallel
 ? deliberately loose (1.9s) so a loaded CI machine still passes while a
 ? serialized implementation fails.
 
-@ nap |out:array[int], value:int| void:
+@ nap |out:array[int], value:int| void do
 	sleep(1)
 	out[0] = value
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

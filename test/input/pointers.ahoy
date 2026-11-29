@@ -1,4 +1,4 @@
-@ test_pointers || void:
+@ test_pointers || void do
     x: 42
     ptr: &x
     print("Value of x:", x)

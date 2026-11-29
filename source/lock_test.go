@@ -42,7 +42,7 @@ func TestLockWorkflowFreshStaleAndMismatch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(depDir, "ahoy.toml"), []byte("[package]\nname = \"mathlib\"\nversion = \"0.2.0\"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(depDir, "util.ahoy"), []byte("program mathlib\n@ util || int:\n\treturn 1\n$\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(depDir, "util.ahoy"), []byte("program mathlib\n@ util || int do\n\treturn 1\n$\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "ahoy.toml"), []byte("[package]\nname = \"app\"\nedition = \"2026-11\"\n\n[dependencies]\nmathlib = \"vendor@^0.2.0\"\n"), 0644); err != nil {
@@ -81,7 +81,7 @@ func TestLockWorkflowFreshStaleAndMismatch(t *testing.T) {
 	}
 
 	// Stale content: same path/version but a different source checksum.
-	if err := os.WriteFile(filepath.Join(depDir, "util.ahoy"), []byte("program mathlib\n@ util || int:\n\treturn 2\n$\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(depDir, "util.ahoy"), []byte("program mathlib\n@ util || int do\n\treturn 2\n$\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := validateLock(dir, manifest, loaded); err == nil || !strings.Contains(err.Error(), "stale") {

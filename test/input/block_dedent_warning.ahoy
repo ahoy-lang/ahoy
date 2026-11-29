@@ -4,7 +4,7 @@ program block_dedent_warning
 ? only `$` closes it (the compiler warns about the dedent). This locks in
 ? that semantics: the guarded lines below do NOT run, so x stays 5.
 
-@ main ||:
+@ main || do
 	expected: []
 	expected.push("5")
 

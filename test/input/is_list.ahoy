@@ -6,15 +6,15 @@ program is_list_test
 
 enum Kind: RECT, SHAPE2D, BUTTON2D, LABEL
 
-@ pick || int:
+@ pick || int do
 	return 5
 $
 
-@ has_box |k:Kind| bool:
+@ has_box |k:Kind| bool do
 	return k is Kind.RECT, Kind.SHAPE2D, Kind.BUTTON2D
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	k: 2

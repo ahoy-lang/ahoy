@@ -6,7 +6,7 @@ program dict_loop_value
 ?   sprintf(buf, "val=%s", (char*)v)   with v holding 10
 ? Single-entry dicts are used so the output does not depend on iteration order.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	numbers: {"x": 10}

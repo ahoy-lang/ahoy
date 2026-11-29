@@ -5,7 +5,7 @@ program over_indent_warning
 ? indent instead of failing with "Unexpected token indent". The guarded
 ? line below runs in the main body (not inside the if), so x becomes 15.
 
-@ main ||:
+@ main || do
 	expected: []
 	expected.push("15")
 

@@ -3,7 +3,7 @@ program switch_ranges_test
 ? Switch with range cases - regression test: ranges used to emit one
 ? `default:` label each, which is invalid C as soon as two appear.
 
-@ check |x:int| string:
+@ check |x:int| string do
   out: string = switch x:
     on 1 to 5: "Small"
     on 6 to 10: "Medium"
@@ -14,7 +14,7 @@ program switch_ranges_test
   return out
 $
 
-@ main || void:
+@ main || void do
   expected: []
   r1: check(3)
   r2: check(7)
@@ -95,14 +95,14 @@ $
   print(expected)
 $
 
-@ rcheck |x:int| string:
+@ rcheck |x:int| string do
   return switch x:
     on 1 to 5: "rsmall"
     _: "rother"
   $
 $
 
-@ ov |x:int| string:
+@ ov |x:int| string do
   out: string = switch x:
     on 1 to 10: "first"
     on 5: "second"

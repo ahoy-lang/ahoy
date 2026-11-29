@@ -1,6 +1,9 @@
 package ahoy
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Ahoy source formatter.
 //
@@ -99,6 +102,8 @@ func FormatSourceWithOptions(source string, options FormatOptions) string {
 	lines = groupSignatureLines(lines)
 	lines = groupStructFieldLines(lines, options)
 	lines = groupLocalDeclarationLines(lines, options)
+	lines = normaliseMultilineLiterals(lines)
+	lines = expandWideLiterals(lines, options)
 	lines = collapseSwitchArms(lines, options)
 	lines = collapseBlocks(lines, options)
 	return renderLines(lines, options.Indent)
@@ -120,6 +125,10 @@ type fLine struct {
 	// indentation-scoped constructs that have no `$`, such as a nested struct
 	// type (`type Assassin:`).
 	sourceIndent int
+	// keepIndent/fixedIndent preserve an explicitly assigned continuation
+	// indent (for example, properties of an expanded object literal).
+	keepIndent  bool
+	fixedIndent int
 }
 
 // normaliseLines splits source into lines, expands tabs, strips trailing
@@ -233,11 +242,29 @@ func normaliseSpacing(line string) string {
 			continue
 
 		case ':':
-			// `::` is the declaration marker: no spaces either side.
+			// `::` is the constant declaration marker: no spaces either side.
 			if i+1 < len(runes) && runes[i+1] == ':' {
+				if strings.HasPrefix(trimmedCode, "@") && !strings.Contains(b.String(), "|") {
+					// Legacy `@ name :: |params| ...` spelling: the `::` is
+					// optional and no longer written in new code.
+					i++
+					continue
+				}
 				trimTrailingSpace(&b)
 				b.WriteString("::")
 				i++
+				pendingSpace = false
+				continue
+			}
+			// Parameter annotations are tight: |p0:int, p1:string|. This
+			// applies to both `name: T` and grouped `(a, b): T` parameters,
+			// but not to ordinary declarations outside the parameter list.
+			if insideParameterList(runes, i) || insideLambdaParams(runes, i) || beforeTupleWalrus(runes, i) {
+				trimTrailingSpace(&b)
+				b.WriteString(":")
+				for i+1 < len(runes) && runes[i+1] == ' ' {
+					i++
+				}
 				pendingSpace = false
 				continue
 			}
@@ -303,6 +330,14 @@ func normaliseSpacing(line string) string {
 			pendingSpace = false
 			continue
 		}
+		// `N*Type` in a return-type list is a count, not multiplication:
+		// keep it tight so formatting is idempotent.
+		if ch == '*' && insideReturnTypeRepeat(runes, i) {
+			trimTrailingSpace(&b)
+			b.WriteRune('*')
+			pendingSpace = false
+			continue
+		}
 		// `**` is exponentiation, one binary operator, not two `*` tokens.
 		if ch == '*' && i+1 < len(runes) && runes[i+1] == '*' && isOperandEnd(lastNonSpaceRune(&b)) {
 			ensureSpace()
@@ -338,6 +373,17 @@ func normaliseSpacing(line string) string {
 	}
 
 	result := strings.TrimRight(b.String(), " ")
+	// Formatting is also the migration path: old function/contract headers
+	// ending in `:` and lambdas ending in `):` are rewritten to `do`.
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "@") || isContractMethodHeader(trimmed) {
+		result = canonicaliseSignatureMarker(result)
+		result = collapseReturnTypeRepetition(result)
+	} else {
+		result = canonicaliseLambdaMarker(result)
+		result = canonicaliseTupleBinding(result)
+		result = canonicaliseTupleOperator(result)
+	}
 	if comment == "" {
 		return result
 	}
@@ -383,6 +429,358 @@ func trimTrailingSpace(b *strings.Builder) {
 	s := strings.TrimRight(b.String(), " ")
 	b.Reset()
 	b.WriteString(s)
+}
+
+// insideParameterList reports whether the rune at pos sits between the two
+// bars of a signature's parameter list. Nested `fn|...|` pipes and pipes
+// inside parentheses are skipped so `|cb: fn|int| -> void, x: int|` still
+// counts as one parameter list.
+func insideParameterList(runes []rune, pos int) bool {
+	inString := rune(0)
+	depth := 0
+	fnDepth := 0
+	open, close := -1, -1
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`', '\'':
+			inString = ch
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			if depth > 0 {
+				continue
+			}
+			if fnDepth > 0 {
+				fnDepth--
+				continue
+			}
+			if previousWordIsFn(runes, i) {
+				fnDepth++
+				continue
+			}
+			if open < 0 {
+				open = i
+			} else {
+				close = i
+				i = len(runes)
+			}
+		}
+	}
+	return open >= 0 && close > open && pos > open && pos < close
+}
+
+// insideLambdaParams reports whether pos is inside a lambda parameter list,
+// written `(x:int) do ...` or the deprecated `(x:int): ...`.
+func insideLambdaParams(runes []rune, pos int) bool {
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '(' {
+			continue
+		}
+		prev := i - 1
+		for prev >= 0 && runes[prev] == ' ' {
+			prev--
+		}
+		if prev < 0 || (runes[prev] != '=' && runes[prev] != '(') {
+			continue
+		}
+		depth := 0
+		close := -1
+		for j := i; j < len(runes); j++ {
+			if runes[j] == '(' {
+				depth++
+			} else if runes[j] == ')' {
+				depth--
+				if depth == 0 {
+					close = j
+					break
+				}
+			}
+		}
+		if close <= i || pos <= i || pos >= close {
+			continue
+		}
+		j := close + 1
+		for j < len(runes) && runes[j] == ' ' {
+			j++
+		}
+		if j < len(runes) && runes[j] == ':' {
+			return true
+		}
+		if j+1 < len(runes) && runes[j] == 'd' && runes[j+1] == 'o' {
+			return true
+		}
+	}
+	return false
+}
+
+// insideReturnTypeRepeat reports whether a `*` at pos is the count separator
+// of `N*Type` in a function signature's return-type list.
+func insideReturnTypeRepeat(runes []rune, pos int) bool {
+	text := string(runes)
+	close := signatureClosePipeIndex(text)
+	if close < 0 || pos <= close {
+		return false
+	}
+	end, _ := signatureEndIndex(text)
+	if end < 0 || pos >= end {
+		return false
+	}
+	j := pos - 1
+	for j >= 0 && runes[j] == ' ' {
+		j--
+	}
+	return j >= 0 && runes[j] >= '0' && runes[j] <= '9'
+}
+
+// collapseReturnTypeRepetition shortens runs of identical return types in a
+// function signature: `float, float, float` becomes `3*float`. It only looks
+// between the parameter list's closing bar and the signature's body marker,
+// so expression lists and parameter types are never touched.
+func collapseReturnTypeRepetition(text string) string {
+	close := signatureClosePipeIndex(text)
+	if close < 0 {
+		return text
+	}
+	end, _ := signatureEndIndex(text)
+	if end < 0 || end <= close+1 {
+		return text
+	}
+	runes := []rune(text)
+	ret := string(runes[close+1 : end])
+	// Function-type pipes contain commas that are not return separators.
+	if strings.Contains(ret, "fn|") || strings.Contains(ret, "fn |") {
+		return text
+	}
+	parts := splitTopLevel(ret, ',')
+	if len(parts) < 2 {
+		return text
+	}
+	collapsed := make([]string, 0, len(parts))
+	for i := 0; i < len(parts); {
+		j := i + 1
+		for j < len(parts) && strings.TrimSpace(parts[j]) == strings.TrimSpace(parts[i]) {
+			j++
+		}
+		typ := strings.TrimSpace(parts[i])
+		if typ == "" {
+			return text
+		}
+		if count := j - i; count > 1 {
+			collapsed = append(collapsed, strconv.Itoa(count)+"*"+typ)
+		} else {
+			collapsed = append(collapsed, typ)
+		}
+		i = j
+	}
+	return string(runes[:close+1]) + " " + strings.Join(collapsed, ", ") + " " + string(runes[end:])
+}
+
+// canonicaliseTupleOperator rewrites the deprecated `a, b: x, y` and
+// `a, b = x, y` tuple bindings to the canonical walrus form `a, b := x, y`.
+// A single name (`x: 1`) or a comma inside brackets is left alone.
+func canonicaliseTupleOperator(text string) string {
+	trimmed := strings.TrimSpace(text)
+	// Pipes delimit function headers and sum variants; braces/angles start
+	// object and dict literals. None of these is a tuple binding.
+	if strings.ContainsAny(trimmed, "|{<") {
+		return text
+	}
+	for _, prefix := range []string{"struct ", "struct:", "enum ", "enum:", "contract ", "sum ", "@",
+		"on ", "if ", "elif ", "else", "when ", "loop ", "switch ", "guard ", "return ", "_:", "case "} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return text
+		}
+	}
+	runes := []rune(text)
+	depth := 0
+	sawComma := false
+	for i, ch := range runes {
+		switch ch {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				sawComma = true
+			}
+		case ':', '=':
+			if depth != 0 || !sawComma {
+				continue
+			}
+			if i > 0 && runes[i-1] == ':' {
+				continue // the second colon of `::`
+			}
+			if i+1 < len(runes) && (runes[i+1] == '=' || runes[i+1] == ':') {
+				continue // `:=` or `::`
+			}
+			if ch == ':' {
+				// `name: Type` is a tuple target annotation, not an operator.
+				j := i + 1
+				for j < len(runes) && runes[j] == ' ' {
+					j++
+				}
+				if j < len(runes) && (runes[j] == '_' || runes[j] >= 'a' && runes[j] <= 'z' || runes[j] >= 'A' && runes[j] <= 'Z') {
+					continue
+				}
+			}
+			if ch == '=' && i > 0 && strings.ContainsRune("!<>+-*/%", runes[i-1]) {
+				continue
+			}
+			return string(runes[:i]) + " := " + strings.TrimLeft(string(runes[i+1:]), " ")
+		}
+	}
+	return text
+}
+
+// canonicaliseTupleBinding rewrites the deprecated positional tuple type
+// list `a, b :(int, string) = f()` into typed names with the canonical
+// walrus: `a:int, b:string := f()`.
+func canonicaliseTupleBinding(text string) string {
+	idx := -1
+	for i := 0; i < len(text); i++ {
+		if text[i] != ':' {
+			continue
+		}
+		j := i + 1
+		for j < len(text) && text[j] == ' ' {
+			j++
+		}
+		if j < len(text) && text[j] == '(' {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return text
+	}
+	j := idx + 1
+	for j < len(text) && text[j] == ' ' {
+		j++
+	}
+	rest := text[j+1:]
+	close := strings.IndexByte(rest, ')')
+	if close < 0 {
+		return text
+	}
+	after := strings.TrimSpace(rest[close+1:])
+	if !strings.HasPrefix(after, "=") || strings.HasPrefix(after, "==") {
+		return text
+	}
+	rhs := strings.TrimSpace(strings.TrimPrefix(after, "="))
+	if rhs == "" {
+		return text
+	}
+	names := splitTopLevel(strings.TrimSpace(text[:idx]), ',')
+	types := splitTopLevel(strings.TrimSpace(rest[:close]), ',')
+	if len(names) == 0 || len(names) != len(types) {
+		return text
+	}
+	parts := make([]string, 0, len(names))
+	for i, name := range names {
+		name, typ := strings.TrimSpace(name), strings.TrimSpace(types[i])
+		if name == "" || typ == "" || strings.ContainsAny(name, ":=()[]{}") {
+			return text
+		}
+		parts = append(parts, name+":"+typ)
+	}
+	return strings.Join(parts, ", ") + " := " + rhs
+}
+
+// canonicaliseSignatureMarker rewrites the deprecated trailing `:` of a
+// function/contract header into `do`, preserving inline-body spacing.
+func canonicaliseSignatureMarker(text string) string {
+	idx, length := signatureEndIndex(text)
+	if idx < 0 || length != 1 {
+		return text
+	}
+	runes := []rune(text)
+	before, after := "", ""
+	if idx > 0 && runes[idx-1] != ' ' {
+		before = " "
+	}
+	if idx+1 < len(runes) && runes[idx+1] != ' ' {
+		after = " "
+	}
+	return string(runes[:idx]) + before + "do" + after + string(runes[idx+1:])
+}
+
+// canonicaliseLambdaMarker rewrites `(params): expr` into `(params) do expr`
+// when the parenthesized group sits in a value position.
+func canonicaliseLambdaMarker(text string) string {
+	runes := []rune(text)
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '(' {
+			continue
+		}
+		prev := i - 1
+		for prev >= 0 && runes[prev] == ' ' {
+			prev--
+		}
+		if prev < 0 || (runes[prev] != '=' && runes[prev] != '(') {
+			continue
+		}
+		depth := 0
+		close := -1
+		for j := i; j < len(runes); j++ {
+			if runes[j] == '(' {
+				depth++
+			} else if runes[j] == ')' {
+				depth--
+				if depth == 0 {
+					close = j
+					break
+				}
+			}
+		}
+		if close < 0 || close+1 >= len(runes) || runes[close+1] != ':' {
+			continue
+		}
+		rest := string(runes[close+2:])
+		if strings.TrimSpace(rest) == "" {
+			continue
+		}
+		return string(runes[:close+1]) + " do " + strings.TrimLeft(rest, " ")
+	}
+	return text
+}
+
+// beforeTupleWalrus reports whether pos is a type annotation on the left of
+// a tuple binding's `:=`. Tuple types are written tight, like parameter types.
+func beforeTupleWalrus(runes []rune, pos int) bool {
+	depth := 0
+	for i := pos + 1; i < len(runes); i++ {
+		switch runes[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 && i+1 < len(runes) && runes[i+1] == '=' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isTypeAnnotationStart reports whether the text right after a declaration's
@@ -504,6 +902,62 @@ type fFrame struct {
 
 // assignIndent gives every line a nesting level. A line that already carries its
 // own `$` is complete and does not open a block.
+// literalContinuations marks lines that start inside a still-open object or
+// dict literal. Their indentation comes from the source, not the block stack,
+// so a literal expanded over several lines stays stable when formatted again.
+func literalContinuations(lines []*fLine) []bool {
+	res := make([]bool, len(lines))
+	var stack []byte
+	inString := byte(0)
+	for li, line := range lines {
+		res[li] = len(stack) > 0
+		text := line.text
+		for i := 0; i < len(text); i++ {
+			ch := text[i]
+			if inString != 0 {
+				if ch == '\\' {
+					i++
+					continue
+				}
+				if ch == inString {
+					inString = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '`' || ch == '\'' {
+				inString = ch
+				continue
+			}
+			switch ch {
+			case '(', '[', '{':
+				var expected byte
+				switch ch {
+				case '(':
+					expected = ')'
+				case '[':
+					expected = ']'
+				case '{':
+					expected = '}'
+				}
+				stack = append(stack, expected)
+			case '<':
+				j := i - 1
+				for j >= 0 && text[j] == ' ' {
+					j--
+				}
+				if j >= 0 && strings.ContainsRune("=(,[?:", rune(text[j])) {
+					stack = append(stack, '>')
+				}
+			case ')', ']', '}', '>':
+				if len(stack) > 0 && stack[len(stack)-1] == ch {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+	}
+	return res
+}
+
 func assignIndent(lines []*fLine) {
 	var stack []fFrame
 	// lastClosed remembers the block popped by the previous `$`. A branch
@@ -534,8 +988,17 @@ func assignIndent(lines []*fLine) {
 		return false
 	}
 
-	for _, line := range lines {
+	inLiteral := literalContinuations(lines)
+	for idx, line := range lines {
 		if line.blank {
+			continue
+		}
+		if inLiteral[idx] {
+			line.indent = line.sourceIndent
+			continue
+		}
+		if line.keepIndent {
+			line.indent = line.fixedIndent
 			continue
 		}
 		trimmed := strings.TrimSpace(line.text)
@@ -798,7 +1261,7 @@ func opensBlock(text string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "@") {
-		return endsWithSignatureColon(trimmed)
+		return endsWithSignatureMarker(trimmed)
 	}
 	// Contract method default body: `note || string:` opens a block.
 	if isContractMethodHeader(trimmed) {
@@ -831,7 +1294,10 @@ func opensBlock(text string) bool {
 	if hasKeywordOutsideStrings(trimmed, "switch") {
 		return true
 	}
-	if hasKeywordOutsideStrings(trimmed, "then") || hasKeywordOutsideStrings(trimmed, "do") {
+	if hasKeywordOutsideStrings(trimmed, "then") {
+		return true
+	}
+	if idx := lastTopLevelKeywordIndexOutsideStrings(trimmed, "do"); idx >= 0 && !isLambdaBodyDo(trimmed, idx) {
 		return true
 	}
 	return isIfBranch(trimmed)
@@ -874,36 +1340,97 @@ func declarationHasInlineBody(text string) bool {
 	return strings.TrimSpace(string(runes[lastColon+1:])) != ""
 }
 
-// endsWithSignatureColon reports whether a function header ends with the colon
-// that introduces its body.
-func endsWithSignatureColon(text string) bool {
-	idx := signatureColonIndex(text)
-	return idx >= 0 && idx == len([]rune(strings.TrimRight(text, " ")))-1
+// endsWithSignatureMarker reports whether a function header ends with the
+// token that introduces its body: the canonical `do` or the deprecated `:`.
+func endsWithSignatureMarker(text string) bool {
+	idx, length := signatureEndIndex(text)
+	return idx >= 0 && idx+length == len([]rune(strings.TrimRight(text, " ")))
 }
 
 // isContractMethodHeader reports whether a line is a contract method
-// signature with a default body: `name |params| ret:`. It must not be a
-// normal declaration (`x: fn|...| = ...`), which does not end in the colon.
+// signature with a default body: `name |params| ret:` (or `... ret do`).
+// It must not be a normal declaration (`x: fn|...| = ...`).
 func isContractMethodHeader(text string) bool {
 	t := strings.TrimSpace(text)
-	if t == "" || strings.HasPrefix(t, "@") || !endsWithSignatureColon(t) {
+	if t == "" || strings.HasPrefix(t, "@") || !endsWithSignatureMarker(t) {
 		return false
 	}
 	if strings.Count(t, "|") < 2 {
 		return false
 	}
-	// A variable declaration/assignment has `=` before the final colon.
-	if i := strings.Index(t, "="); i >= 0 && i < signatureColonIndex(t) {
+	// A variable declaration/assignment has `=` before the signature marker.
+	if end, _ := signatureEndIndex(t); strings.Contains(t, "=") && strings.Index(t, "=") < end {
 		return false
 	}
 	return true
 }
 
-// signatureColonIndex returns the index of the colon that ends a function
-// header: the first colon after the parameter list's closing bar. Colons
-// inside the parameter list, function-type `fn|...|` pipes, strings and the
-// `::` declaration marker are skipped.
+// signatureEndIndex returns the rune index and length of the token that ends
+// a function header: `do` (length 2) or the deprecated `:` (length 1).
+// Markers inside strings, parameter lists, function-type `fn|...|` pipes and
+// the `::` declaration marker are skipped. The second return value is 0 when
+// no marker is found.
+func signatureEndIndex(text string) (int, int) {
+	runes := []rune(text)
+	close := signatureClosePipeIndex(text)
+	if close < 0 {
+		return -1, 0
+	}
+	fnDepth := 0
+	inString := rune(0)
+	for i := close + 1; i < len(runes); i++ {
+		ch := runes[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`', '\'':
+			inString = ch
+		case '|':
+			if previousWordIsFn(runes, i) {
+				fnDepth++
+			} else if fnDepth > 0 {
+				fnDepth--
+			}
+		case ':':
+			if i+1 < len(runes) && runes[i+1] == ':' {
+				i++ // the `::` marker is not a signature colon
+				continue
+			}
+			if fnDepth == 0 {
+				return i, 1
+			}
+		case 'd':
+			if fnDepth == 0 && i+1 < len(runes) && runes[i+1] == 'o' &&
+				(i == 0 || !isWordRune(runes[i-1])) &&
+				(i+2 == len(runes) || !isWordRune(runes[i+2])) {
+				return i, 2
+			}
+		}
+	}
+	return -1, 0
+}
+
+// signatureColonIndex returns the index of the deprecated colon that ends a
+// function header, or -1 when the header uses `do`.
 func signatureColonIndex(text string) int {
+	idx, length := signatureEndIndex(text)
+	if length == 1 {
+		return idx
+	}
+	return -1
+}
+
+// signatureClosePipeIndex returns the rune index of the bar closing a
+// function's parameter list, or -1 when there is none.
+func signatureClosePipeIndex(text string) int {
 	runes := []rune(text)
 	inString := rune(0)
 	paren, bracket, brace := 0, 0, 0
@@ -985,41 +1512,7 @@ func signatureColonIndex(text string) int {
 	if close < 0 {
 		return -1
 	}
-
-	fnDepth = 0
-	inString = 0
-	for i := close + 1; i < len(runes); i++ {
-		ch := runes[i]
-		if inString != 0 {
-			if ch == '\\' {
-				i++
-				continue
-			}
-			if ch == inString {
-				inString = 0
-			}
-			continue
-		}
-		switch ch {
-		case '"', '`', '\'':
-			inString = ch
-		case '|':
-			if previousWordIsFn(runes, i) {
-				fnDepth++
-			} else if fnDepth > 0 {
-				fnDepth--
-			}
-		case ':':
-			if i+1 < len(runes) && runes[i+1] == ':' {
-				i++ // the `::` marker is not a signature colon
-				continue
-			}
-			if fnDepth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
+	return close
 }
 
 func previousWordIsFn(runes []rune, pipe int) bool {
@@ -1038,6 +1531,71 @@ func previousWordIsFn(runes []rune, pipe int) bool {
 // outside any string literal or comment.
 func hasKeywordOutsideStrings(text, word string) bool {
 	return lastKeywordIndexOutsideStrings(text, word) >= 0
+}
+
+// isLambdaBodyDo reports whether the top-level `do` at rune index idx
+// introduces a lambda body rather than a block. A lambda value is always
+// written after an initializer: `f: fn|int| -> int = (x) do x + 1`.
+func isLambdaBodyDo(text string, idx int) bool {
+	code, _ := splitComment(text)
+	runes := []rune(code)
+	for i := 0; i < idx && i < len(runes); i++ {
+		if runes[i] == '=' {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTopLevelKeywordOutsideStrings is like hasKeywordOutsideStrings, but it
+// ignores occurrences inside parentheses or brackets. A lambda's `do` in call
+// arguments (`map((x:int) do x * 2)`) is not a block opener.
+func hasTopLevelKeywordOutsideStrings(text, word string) bool {
+	return lastTopLevelKeywordIndexOutsideStrings(text, word) >= 0
+}
+
+func lastTopLevelKeywordIndexOutsideStrings(text, word string) int {
+	code, _ := splitComment(text)
+	runes := []rune(code)
+	wordRunes := []rune(word)
+	inString := rune(0)
+	depth := 0
+	last := -1
+	for i := 0; i+len(wordRunes) <= len(runes); i++ {
+		ch := runes[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`', '\'':
+			inString = ch
+			continue
+		case '(', '[':
+			depth++
+			continue
+		case ')', ']':
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 0 || string(runes[i:i+len(wordRunes)]) != word {
+			continue
+		}
+		before := i == 0 || !isWordRune(runes[i-1])
+		after := i+len(wordRunes) >= len(runes) || !isWordRune(runes[i+len(wordRunes)])
+		if before && after {
+			last = i
+		}
+	}
+	return last
 }
 
 func lastKeywordIndexOutsideStrings(text, word string) int {
@@ -1304,7 +1862,7 @@ func functionReturnType(header string) string {
 	if closeBar < 0 {
 		return ""
 	}
-	end := signatureColonIndex(header)
+	end, _ := signatureEndIndex(header)
 	if end < 0 || end <= closeBar {
 		return ""
 	}
@@ -1327,9 +1885,9 @@ func splitHeaderBody(text string) (header, body string) {
 	trimmed := strings.TrimSpace(text)
 
 	if strings.HasPrefix(trimmed, "@") {
-		if idx := signatureColonIndex(trimmed); idx >= 0 {
+		if idx, length := signatureEndIndex(trimmed); idx >= 0 {
 			runes := []rune(trimmed)
-			return strings.TrimSpace(string(runes[:idx+1])), strings.TrimSpace(string(runes[idx+1:]))
+			return strings.TrimSpace(string(runes[:idx+length])), strings.TrimSpace(string(runes[idx+length:]))
 		}
 		return trimmed, ""
 	}
@@ -1338,7 +1896,7 @@ func splitHeaderBody(text string) (header, body string) {
 		runes := []rune(trimmed)
 		return strings.TrimSpace(string(runes[:idx+len("then")])), strings.TrimSpace(string(runes[idx+len("then"):]))
 	}
-	if idx := lastKeywordIndexOutsideStrings(trimmed, "do"); idx >= 0 {
+	if idx := lastTopLevelKeywordIndexOutsideStrings(trimmed, "do"); idx >= 0 && !isLambdaBodyDo(trimmed, idx) {
 		runes := []rune(trimmed)
 		return strings.TrimSpace(string(runes[:idx+len("do")])), strings.TrimSpace(string(runes[idx+len("do"):]))
 	}
@@ -1346,6 +1904,341 @@ func splitHeaderBody(text string) (header, body string) {
 		return "else", strings.TrimSpace(trimmed[len("else"):])
 	}
 	return trimmed, ""
+}
+
+const (
+	// literalMaxProps is the property count past which an object/dict
+	// literal is written one property per line.
+	literalMaxProps = 5
+	// literalMaxWidth is the line width past which a literal is expanded.
+	literalMaxWidth = 100
+)
+
+type literalSpan struct {
+	start, end  int
+	open, close byte
+	props       []string
+}
+
+// matchingDelimiter returns the index of the delimiter closing the one at
+// start, tracking nested brackets and string literals.
+func matchingDelimiter(text string, start int, open, close byte) int {
+	stack := []byte{close}
+	inString := byte(0)
+	for i := start + 1; i < len(text); i++ {
+		ch := text[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '`' || ch == '\'' {
+			inString = ch
+			continue
+		}
+		switch ch {
+		case '(', '[', '{', '<':
+			var expected byte
+			switch ch {
+			case '(':
+				expected = ')'
+			case '[':
+				expected = ']'
+			case '{':
+				expected = '}'
+			case '<':
+				expected = '>'
+			}
+			stack = append(stack, expected)
+		case ')', ']', '}', '>':
+			if len(stack) > 0 && stack[len(stack)-1] == ch {
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// lineLiterals finds the top-level object (`{...}`) and dict (`<...>`)
+// literals on a line, in source order.
+func lineLiterals(text string) []literalSpan {
+	var spans []literalSpan
+	inString := byte(0)
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '`' || ch == '\'' {
+			inString = ch
+			continue
+		}
+		var close byte
+		if ch == '{' {
+			close = '}'
+		} else if ch == '<' {
+			// `<` is also a comparison and a type bracket. Only treat it as
+			// a dict literal in value position.
+			j := i - 1
+			for j >= 0 && text[j] == ' ' {
+				j--
+			}
+			if j < 0 || !strings.ContainsRune("=(,[?:", rune(text[j])) {
+				continue
+			}
+			close = '>'
+		} else {
+			continue
+		}
+		end := matchingDelimiter(text, i, ch, close)
+		if end < 0 {
+			continue
+		}
+		props := splitTopLevel(strings.TrimSpace(text[i+1:end]), ',')
+		kept := make([]string, 0, len(props))
+		for _, prop := range props {
+			if strings.TrimSpace(prop) != "" {
+				kept = append(kept, strings.TrimSpace(prop))
+			}
+		}
+		spans = append(spans, literalSpan{
+			start: i, end: end, open: ch, close: close, props: kept,
+		})
+		i = end // nested literals stay part of their parent
+	}
+	return spans
+}
+
+// expandWideLiterals writes object and dict literals with many properties (or
+// on an over-long line) one property per line. Nested literals are expanded
+// recursively, so a long return of several literals stays readable.
+func expandWideLiterals(lines []*fLine, options FormatOptions) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for _, line := range lines {
+		out = append(out, expandLineLiterals(line, options, 0, false)...)
+	}
+	return out
+}
+
+// findUnclosedLiteral reports the first object/dict literal on the line whose
+// closing delimiter is not on that line.
+func findUnclosedLiteral(code string) (start int, open, close byte) {
+	inString := byte(0)
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '`' || ch == '\'' {
+			inString = ch
+			continue
+		}
+		var cl byte
+		if ch == '{' {
+			cl = '}'
+		} else if ch == '<' {
+			j := i - 1
+			for j >= 0 && code[j] == ' ' {
+				j--
+			}
+			if j < 0 || !strings.ContainsRune("=(,[?:", rune(code[j])) {
+				continue
+			}
+			cl = '>'
+		} else {
+			continue
+		}
+		if matchingDelimiter(code, i, ch, cl) < 0 {
+			return i, ch, cl
+		}
+	}
+	return -1, 0, 0
+}
+
+// mergeMultilineLiteral joins a literal spanning several lines into one
+// logical line, so the normal expansion pass can rewrite it canonically.
+func mergeMultilineLiteral(lines []*fLine, startLine, start int, open, close byte) (*fLine, int, bool) {
+	stack := []byte{close}
+	inString := byte(0)
+	innerParts := []string{}
+	prefix := lines[startLine].text[:start]
+	for li := startLine; li < len(lines); li++ {
+		text := lines[li].text
+		begin := 0
+		if li == startLine {
+			begin = start + 1
+		}
+		partEnd := len(text)
+		for i := begin; i < len(text); i++ {
+			ch := text[i]
+			if inString != 0 {
+				if ch == '\\' {
+					i++
+					continue
+				}
+				if ch == inString {
+					inString = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '`' || ch == '\'' {
+				inString = ch
+				continue
+			}
+			switch ch {
+			case '(', '[', '{', '<':
+				var expected byte
+				switch ch {
+				case '(':
+					expected = ')'
+				case '[':
+					expected = ']'
+				case '{':
+					expected = '}'
+				case '<':
+					expected = '>'
+				}
+				stack = append(stack, expected)
+			case ')', ']', '}', '>':
+				if len(stack) > 0 && stack[len(stack)-1] == ch {
+					stack = stack[:len(stack)-1]
+					if len(stack) == 0 {
+						innerParts = append(innerParts, text[begin:i])
+						merged := prefix + string(open) +
+							strings.Join(cleanLiteralProps(strings.Join(innerParts, " ")), ", ") +
+							string(close) + text[i+1:]
+						return &fLine{
+							text: merged, indent: lines[startLine].indent,
+							selfClosing: lines[li].selfClosing, closer: lines[li].closer,
+						}, li, true
+					}
+				}
+			}
+		}
+		innerParts = append(innerParts, text[begin:partEnd])
+	}
+	return nil, -1, false
+}
+
+func cleanLiteralProps(inner string) []string {
+	raw := splitTopLevel(strings.TrimSpace(inner), ',')
+	props := make([]string, 0, len(raw))
+	for _, prop := range raw {
+		if strings.TrimSpace(prop) != "" {
+			props = append(props, strings.TrimSpace(prop))
+		}
+	}
+	return props
+}
+
+// normaliseMultilineLiterals canonicalizes literals that were already written
+// across lines, instead of leaving their ad-hoc indentation untouched.
+func normaliseMultilineLiterals(lines []*fLine) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if line.blank || line.closer {
+			out = append(out, line)
+			continue
+		}
+		code, _ := splitComment(line.text)
+		if strings.Contains(code, " then ") {
+			out = append(out, line)
+			continue
+		}
+		start, open, close := findUnclosedLiteral(code)
+		if start < 0 {
+			out = append(out, line)
+			continue
+		}
+		merged, endLine, ok := mergeMultilineLiteral(lines, i, start, open, close)
+		if !ok {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, expandLineLiterals(merged, DefaultFormatOptions(), 0, true)...)
+		i = endLine
+	}
+	return out
+}
+
+func expandLineLiterals(line *fLine, options FormatOptions, depth int, force bool) []*fLine {
+	if line.blank || line.closer || depth > 8 {
+		return []*fLine{line}
+	}
+	code, comment := splitComment(line.text)
+	// An inline `if ... then body $` already carries its own `$`; expanding
+	// its literal would split the body across lines and break that shape.
+	if strings.Contains(code, " then ") {
+		return []*fLine{line}
+	}
+	spans := lineLiterals(code)
+	if len(spans) == 0 {
+		return []*fLine{line}
+	}
+	wide := len([]rune(code)) > literalMaxWidth
+	for _, span := range spans {
+		if len(span.props) > literalMaxProps {
+			wide = true
+		}
+	}
+	if !wide && !force {
+		return []*fLine{line}
+	}
+
+	// Expand every literal on the line once any of them is wide, so a
+	// multi-value return doesn't mix one-line and multi-line literals.
+	out := make([]*fLine, 0, len(spans)*4)
+	cursor := 0
+	for _, span := range spans {
+		prefix := code[cursor:span.start]
+		openText := prefix + string(span.open)
+		if len(out) == 0 {
+			out = append(out, &fLine{text: openText, indent: line.indent})
+		} else {
+			out[len(out)-1].text += openText
+		}
+		for _, prop := range span.props {
+			out = append(out, &fLine{
+				text: prop + ",", indent: line.indent + 1,
+				fixedIndent: line.indent + 1, keepIndent: true,
+			})
+		}
+		out = append(out, &fLine{text: string(span.close), indent: line.indent})
+		cursor = span.end + 1
+	}
+	if suffix := code[cursor:]; suffix != "" && len(out) > 0 {
+		out[len(out)-1].text += suffix
+	}
+	if comment != "" && len(out) > 0 {
+		out[len(out)-1].text += " " + comment
+	}
+	if len(out) > 0 {
+		out[len(out)-1].selfClosing = line.selfClosing
+	}
+	return out
 }
 
 // renderLines joins the lines, collapsing blank runs and trimming the ends.
@@ -1450,7 +2343,7 @@ func groupSignatureText(text string) string {
 
 	rendered := make([]string, 0, len(grouped))
 	for _, group := range grouped {
-		rendered = append(rendered, formatParamGroupText(group))
+		rendered = append(rendered, formatParamGroupText(group, true))
 	}
 	return text[:open+1] + strings.Join(rendered, ", ") + text[close:]
 }
@@ -1630,15 +2523,28 @@ func groupFormatParams(params []formatParamGroup) []formatParamGroup {
 	return out
 }
 
-func formatParamGroupText(group formatParamGroup) string {
+func formatParamGroupText(group formatParamGroup, tight bool) string {
 	if len(group.names) > 1 {
-		return formatGroupedNames(group.names, group.defaults, group.typ)
+		return formatGroupedNames(group.names, group.defaults, group.typ, tight)
 	}
-	text := group.names[0] + ": " + group.typ
+	colon := ": "
+	if tight {
+		colon = ":"
+	}
+	text := group.names[0] + colon + group.typ
 	if len(group.defaults) > 0 && group.defaults[0] != "" {
 		text += " = " + group.defaults[0]
 	}
 	return text
+}
+
+// closeType inserts the space after a grouped `):` that is canonical for
+// declarations but not for function parameters.
+func closeType(tight bool, typ string) string {
+	if tight {
+		return typ
+	}
+	return " " + typ
 }
 
 // formatGroupedNames renders a shared-type group with the canonical default
@@ -1649,7 +2555,7 @@ func formatParamGroupText(group formatParamGroup) string {
 //	some names lack default -> (a = 1, b, c = 2): T
 //	all defaults, a shared  -> (a, b, c = 2): T = 3
 //	all defaults, distinct  -> (a = 1, b = 42, c = 69): T
-func formatGroupedNames(names, defaults []string, typ string) string {
+func formatGroupedNames(names, defaults []string, typ string, tight bool) string {
 	anyDefault := false
 	allDefault := true
 	for i := range names {
@@ -1661,7 +2567,7 @@ func formatGroupedNames(names, defaults []string, typ string) string {
 	}
 
 	if !anyDefault {
-		return "(" + strings.Join(names, ", ") + "): " + typ
+		return "(" + strings.Join(names, ", ") + "):" + closeType(tight, typ)
 	}
 	if !allDefault {
 		parts := make([]string, len(names))
@@ -1672,7 +2578,7 @@ func formatGroupedNames(names, defaults []string, typ string) string {
 				parts[i] = name
 			}
 		}
-		return "(" + strings.Join(parts, ", ") + "): " + typ
+		return "(" + strings.Join(parts, ", ") + "):" + closeType(tight, typ)
 	}
 
 	allSame := true
@@ -1683,7 +2589,7 @@ func formatGroupedNames(names, defaults []string, typ string) string {
 		}
 	}
 	if allSame {
-		return "(" + strings.Join(names, ", ") + "): " + typ + " = " + defaults[0]
+		return "(" + strings.Join(names, ", ") + "):" + closeType(tight, typ) + " = " + defaults[0]
 	}
 
 	base, count := mostCommonDefault(defaults[:len(names)])
@@ -1696,14 +2602,14 @@ func formatGroupedNames(names, defaults []string, typ string) string {
 				parts[i] = name + " = " + defaults[i]
 			}
 		}
-		return "(" + strings.Join(parts, ", ") + "): " + typ + " = " + base
+		return "(" + strings.Join(parts, ", ") + "):" + closeType(tight, typ) + " = " + base
 	}
 
 	parts := make([]string, len(names))
 	for i, name := range names {
 		parts[i] = name + " = " + defaults[i]
 	}
-	return "(" + strings.Join(parts, ", ") + "): " + typ
+	return "(" + strings.Join(parts, ", ") + "):" + closeType(tight, typ)
 }
 
 // mostCommonDefault returns the most frequent default value. Ties keep the
@@ -2185,9 +3091,9 @@ func canonicalGroupedLocalLine(line *fLine) (*fLine, bool) {
 
 	var text string
 	if len(group.names) == 1 {
-		text = group.names[0] + ": " + group.typ + " = " + group.defaults[0]
+		text = group.names[0] + ":" + group.typ + " = " + group.defaults[0]
 	} else {
-		text = formatGroupedNames(group.names, group.defaults, group.typ)
+		text = formatGroupedNames(group.names, group.defaults, group.typ, false)
 	}
 	if comment != "" {
 		text += " " + comment
@@ -2401,7 +3307,7 @@ func groupStructFieldBlock(block []*fLine, fieldIndent int, options FormatOption
 				flush()
 				display := group
 				display.names = applyStaticMarkers(group.names, statics)
-				text := formatParamGroupText(display) + " " + comment
+				text := formatParamGroupText(display, false) + " " + comment
 				out = append(out, &fLine{text: text, indent: line.indent})
 				continue
 			}
@@ -2410,7 +3316,7 @@ func groupStructFieldBlock(block []*fLine, fieldIndent int, options FormatOption
 				if i < len(group.defaults) {
 					def = group.defaults[i]
 				}
-				original := name + ": " + group.typ
+				original := name + ":" + group.typ
 				if def != "" {
 					original += " = " + def
 				}
@@ -2530,7 +3436,7 @@ func renderStructGroupText(fields []formatStructField) string {
 		}
 		defaults[i] = field.def
 	}
-	return formatGroupedNames(names, defaults, fields[0].typ)
+	return formatGroupedNames(names, defaults, fields[0].typ, false)
 }
 
 func structGroupFits(fields []formatStructField, indent int, options FormatOptions) bool {

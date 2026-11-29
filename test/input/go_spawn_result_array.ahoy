@@ -4,13 +4,13 @@ program go_spawn_result_array
 ? array through the late-read hand-off, and the result is auto-freed at
 ? scope exit after both tasks join.
 
-@ spin |ms:int| void:
+@ spin |ms:int| void do
 	start: clock_ms()
 	deadline: start + float(ms)
 	loop while clock_ms() < deadline do
 	$
 $
-@ make |n:int| array[int]:
+@ make |n:int| array[int] do
 	spin(500)
 	a: array[int] = []
 	loop i:0 to n do
@@ -19,11 +19,11 @@ $
 	return a
 $
 
-@ sum_to |a:array[int], out:array[int]| void:
+@ sum_to |a:array[int], out:array[int]| void do
 	out[0] = a.total()
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	out: array[int] = []

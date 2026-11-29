@@ -32,7 +32,7 @@ struct Defaults:
   #name: string = "static"
 $
 
-@ main ||:
+@ main || do
   expected: []
 
   a: Counter = Counter{id: 1}

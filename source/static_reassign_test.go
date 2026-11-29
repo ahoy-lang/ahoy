@@ -13,7 +13,7 @@ import (
 // leak or free non-heap.
 func TestConditionalStaticOverOwned(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	loop i:0 to 2 do
 		eye_name: string = "icon_eye"
 		if i is 1 then

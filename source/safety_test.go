@@ -7,7 +7,7 @@ import (
 
 // Phase 1: free only inside unsafe:
 func TestSafetyFreeOutsideUnsafeIsError(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	x: "hi"
 	free(x)
 $
@@ -25,7 +25,7 @@ $
 }
 
 func TestSafetyFreeInsideUnsafeIsOk(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	x: "hi"
 	unsafe:
 		free(x)
@@ -40,7 +40,7 @@ $
 
 func TestSafetyUnsafeBlockParses(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	unsafe:
 		print("in unsafe")
 	$
@@ -54,7 +54,7 @@ $
 
 // Phase 2: move is silent — codegen auto-dupes soundly, .dupe() optional.
 func TestSafetyUseAfterMoveWarns(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	a: [1, 2, 3]
 	b: a
 	print(a)
@@ -68,7 +68,7 @@ $
 }
 
 func TestSafetyDupeKeepsSource(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	a: [1, 2, 3]
 	b: a.dupe()
 	print(a)
@@ -81,7 +81,7 @@ $
 }
 
 func TestSafetyDupDeprecatedWarns(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	a: [1, 2, 3]
 	b: a.dup()
 	print(b)
@@ -100,10 +100,10 @@ $
 
 // Phase 3: borrowed push is silent — codegen auto-dupes, .dupe() optional.
 func TestSafetyBorrowedPushWithoutDupeWarns(t *testing.T) {
-	src := `@ push_it |seen:array, v:string| void:
+	src := `@ push_it |seen:array, v:string| void do
 	seen.push(v)
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `
@@ -115,10 +115,10 @@ $
 }
 
 func TestSafetyBorrowedPushWithDupeIsOk(t *testing.T) {
-	src := `@ push_it |seen:array, v:string| void:
+	src := `@ push_it |seen:array, v:string| void do
 	seen.push(v.dupe())
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `
@@ -128,10 +128,10 @@ $
 }
 
 func TestSafetyBorrowedScalarPushIsOk(t *testing.T) {
-	src := `@ flagit |seen:array, v:bool| void:
+	src := `@ flagit |seen:array, v:bool| void do
 	seen.push(v)
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `
@@ -141,10 +141,10 @@ $
 }
 
 func TestSafetyOwnParamAcceptsMove(t *testing.T) {
-	src := `@ take |buf: own array[int]| void:
+	src := `@ take |buf:own array[int]| void do
 	print(buf.length)
 $
-@ main ||:
+@ main || do
 	a: [1, 2]
 	take(a)
 	print("done")
@@ -161,10 +161,10 @@ $
 
 // Phase 4: fallible convention
 func TestSafetyTryReturnEmptyStringIsError(t *testing.T) {
-	src := `@ load_try |p:string| string, string:
+	src := `@ load_try |p:string| string, string do
 	return "x", ""
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `
@@ -181,11 +181,11 @@ $
 }
 
 func TestSafetyTryReturnNullIsOk(t *testing.T) {
-	src := `@ load_try |p:string| string, string:
+	src := `@ load_try |p:string| string, string do
 	if p is "" then return "", "missing" $
 	return "data:" + p, null
 $
-@ main ||:
+@ main || do
 	print("x")
 $
 `
@@ -195,11 +195,11 @@ $
 }
 
 func TestSafetyUncheckedErrIsError(t *testing.T) {
-	src := `@ load_try |p:string| string, string:
+	src := `@ load_try |p:string| string, string do
 	if p is "" then return "", "missing" $
 	return "data:" + p, null
 $
-@ main ||:
+@ main || do
 	body: string = ""
 	err: string = ""
 	body, err := load_try("x")
@@ -219,11 +219,11 @@ $
 }
 
 func TestSafetyCheckedErrIsOk(t *testing.T) {
-	src := `@ load_try |p:string| string, string:
+	src := `@ load_try |p:string| string, string do
 	if p is "" then return "", "missing" $
 	return "data:" + p, null
 $
-@ main ||:
+@ main || do
 	body: string = ""
 	err: string = ""
 	body, err := load_try("x")
@@ -238,10 +238,10 @@ $
 }
 
 func TestSafetyNonTryTupleIsNotFallible(t *testing.T) {
-	src := `@ pair || bool, string:
+	src := `@ pair || bool, string do
 	return true, "x"
 $
-@ main || void:
+@ main || void do
 	ok: bool = false
 	label: string = ""
 	ok, label := pair()
@@ -257,7 +257,7 @@ $
 
 // Phase 5: hardening
 func TestSafetyDivByZeroIsError(t *testing.T) {
-	src := `@ main || void:
+	src := `@ main || void do
 	x: 10
 	y: x / 0
 	print(y)
@@ -276,7 +276,7 @@ $
 }
 
 func TestSafetyBufferNegativeWarns(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	b: buffer[f32] = buffer(4)
 	g: grow(b, -3)
 	print(g.length)
@@ -297,7 +297,7 @@ $
 }
 
 func TestSafetyBufferHugeIsError(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	b: buffer[f32] = buffer(2000000000)
 	print(b.length)
 $
@@ -318,7 +318,7 @@ $
 // .dupe() is the sanctioned fix, so it must not warn (it used to tell
 // users to write the .dupe() they already wrote, e.g. `return out.dupe()`).
 func TestSafetyDupeReceiverDoesNotWarnMoved(t *testing.T) {
-	src := `@ main ||:
+	src := `@ main || do
 	a: [1, 2, 3]
 	b: a
 	c: a.dupe()
@@ -336,7 +336,7 @@ $
 // The Bell accumulator shape: rebuild a string in a loop, then return an
 // owned copy. No moved-value warning should fire anywhere here.
 func TestSafetyAccumulatorReturnDupeIsClean(t *testing.T) {
-	src := `@ history_fit |text:string| string:
+	src := `@ history_fit |text:string| string do
 	out: string = ""
 	loop i:0 to 2 do
 		cand: string = out
@@ -345,7 +345,7 @@ func TestSafetyAccumulatorReturnDupeIsClean(t *testing.T) {
 	$
 	return out.dupe() + "..."
 $
-@ main ||:
+@ main || do
 	r: history_fit("hi")
 	print(r)
 $

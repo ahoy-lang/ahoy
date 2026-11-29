@@ -1,6 +1,6 @@
 program bitwise_test
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: 5

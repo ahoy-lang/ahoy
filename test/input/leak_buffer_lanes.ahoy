@@ -8,7 +8,7 @@ program leak_buffer_lanes
 ? a lane tag; cross-lane loads fail closed. Under valgrind this must
 ? report zero lost bytes.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? int lane round-trips exactly, including > 2^24 (float32 would

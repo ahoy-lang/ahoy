@@ -1,18 +1,18 @@
 program function_values_test
 
-@ double_it |x:int| int:
+@ double_it |x:int| int do
 	return x * 2
 $
 
-@ apply |f:fn|int|->int, v:int| int:
+@ apply |f:fn|int|->int, v:int| int do
 	return f(v)
 $
 
-@ make_adder |base:int| fn|int|->int:
+@ make_adder |base:int| fn|int|->int do
 	return (x:int): x + base
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? a reference to a named function
@@ -22,14 +22,14 @@ $
 	expected.push("6")
 
 	? a stored lambda
-	inc: fn|int|->int = (x:int): x + 1
+	inc: fn|int|->int = (x:int) do x + 1
 	r2: inc(10)
 	print(r2)
 	expected.push("11")
 
 	? a lambda that captures an enclosing local
 	base: 100
-	addbase: fn|int|->int = (x:int): x + base
+	addbase: fn|int|->int = (x:int) do x + base
 	r3: addbase(5)
 	print(r3)
 	expected.push("105")

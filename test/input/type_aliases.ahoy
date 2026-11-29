@@ -9,7 +9,7 @@ expected.push("42 my_int")
 
 ? Test 2: Alias in function signature
 alias distance: float
-@ calculate_distance |x1:distance, y1:distance, x2:distance, y2:distance| distance:
+@ calculate_distance |x1:distance, y1:distance, x2:distance, y2:distance| distance do
     dx: x2 - x1
     dy: y2 - y1
     return dx * dx + dy * dy

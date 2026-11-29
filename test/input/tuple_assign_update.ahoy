@@ -5,11 +5,11 @@ program tuple_assign_update
 ? declare a second variable with the same name inside the nested block,
 ? so the value outside the block never changed.
 
-@ two || int, int:
+@ two || 2*int do
 	return 3, 4
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a, b := two()
@@ -33,7 +33,7 @@ $
 
 	? the typed form behaves the same
 	loop i:0 to 1 do
-		c, d :(int, int) = two()
+		(c, d):int := two()
 		if c is 3 then
 			c = c * 2
 		$
@@ -58,7 +58,7 @@ $
 
 	? a tuple that comes out of a switch behaves the same
 	k: int = 1
-	m, n :(int, int) = switch k:
+	(m, n):int := switch k:
 		on 1:
 			10, 20
 		_:

@@ -1209,6 +1209,14 @@ func (p *Parser) parseArgBitwiseAnd() *ASTNode {
 }
 
 func (p *Parser) parseCallArgument() *ASTNode {
+	// Single-parameter lambda in a call: f(x do x * 2). `do` cannot be a
+	// named-argument separator, so this is unambiguous with the `x: value`
+	// form below.
+	if !p.inObjectLiteral && !p.inDictLiteral && !p.inArrayLiteral &&
+		p.current().Type == TOKEN_IDENTIFIER && p.peek(1).Type == TOKEN_DO {
+		return p.parseLambda()
+	}
+
 	// Check for named argument: name: value
 	// Only parse as named arg if we're in a function call context
 	// and not in an object/dict/array literal

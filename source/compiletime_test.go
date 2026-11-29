@@ -30,7 +30,7 @@ $
 `
 
 func TestWhenConstantExpressionFoldsToIfOne(t *testing.T) {
-	c := generateForTest(t, ctPrelude+`@ main ||:
+	c := generateForTest(t, ctPrelude+`@ main || do
 	when MAX > 3 then
 		print("big")
 	$
@@ -45,7 +45,7 @@ $
 }
 
 func TestWhenConstantExpressionFoldsToIfZero(t *testing.T) {
-	c := generateForTest(t, ctPrelude+`@ main ||:
+	c := generateForTest(t, ctPrelude+`@ main || do
 	when SMALL > MAX then
 		print("nope")
 	$
@@ -57,7 +57,7 @@ $
 }
 
 func TestWhenFlagStillUsesIfdef(t *testing.T) {
-	c := generateForTest(t, ctPrelude+`@ main ||:
+	c := generateForTest(t, ctPrelude+`@ main || do
 	when DEBUG then
 		print("debug")
 	$
@@ -69,7 +69,7 @@ $
 }
 
 func TestReflectionFoldsToLiterals(t *testing.T) {
-	c := generateForTest(t, ctPrelude+`@ main ||:
+	c := generateForTest(t, ctPrelude+`@ main || do
 	a: field_count(Node)
 	b: field_name(Node, 1)
 	d: member_count(Color)
@@ -98,12 +98,12 @@ $
 const sumSrc = `program p
 
 sum Message:
-	TEXT|text: string|
-	DATA|data: array[int], count: int|
+	TEXT|text:string|
+	DATA|data:array[int], count:int|
 	QUIT
 $
 
-@ describe :: |m: Message| string:
+@ describe |m:Message| string do
 	switch m.kind:
 		on .TEXT: return m.text
 		on .DATA: return "data"
@@ -112,7 +112,7 @@ $
 	return "?"
 $
 
-@ main ||:
+@ main || do
 	a: Message = Message.TEXT("hello")
 	v: describe(a)
 	print(v)
@@ -121,7 +121,7 @@ $
 
 func TestStdlibNamespacesCallCanonicalFunctions(t *testing.T) {
 	c := generateForTest(t, `program p
-@ main ||:
+@ main || do
 	a: math.tan(0.0)
 	b: time.now()
 	c: file.exists("/tmp")
@@ -162,7 +162,7 @@ func TestStdlibReferenceGroupsByNamespace(t *testing.T) {
 
 func TestBareStdlibNamesStillWork(t *testing.T) {
 	c := generateForTest(t, `program p
-@ main ||:
+@ main || do
 	a: tan(0.0)
 	b: fs_exists("/tmp")
 	print(a)
@@ -207,7 +207,7 @@ func TestSumDesugarsToEnumStructAndConstructors(t *testing.T) {
 }
 
 func TestReflectNamespaceFolds(t *testing.T) {
-	c := generateForTest(t, ctPrelude+`@ main ||:
+	c := generateForTest(t, ctPrelude+`@ main || do
 	a: reflect.field_count(Node)
 	b: reflect.member_name(Color, 1)
 	print(a)
@@ -224,7 +224,7 @@ $
 
 func TestArrayTotalReplacesSum(t *testing.T) {
 	c := generateForTest(t, `program p
-@ main ||:
+@ main || do
 	a: [1, 2, 3]
 	s: a.total()
 	print(s)
@@ -257,10 +257,10 @@ func TestSumGeneratesC(t *testing.T) {
 func TestSumArrayOwnsStringPayload(t *testing.T) {
 	c := generateForTest(t, `program p
 sum Msg:
-	TEXT|text: string|
-	NUM|n: int|
+	TEXT|text:string|
+	NUM|n:int|
 $
-@ main ||:
+@ main || do
 	xs: array[Msg] = []
 	xs.push(Msg.TEXT("alpha"))
 	v: Msg = xs.pop()
@@ -282,7 +282,7 @@ $
 
 func TestStdlibStdNamespaceCallCanonicalFunctions(t *testing.T) {
 	c := generateForTest(t, `program p
-@ main ||:
+@ main || do
 	sb: std.sb_new()
 	std.sb_add(sb, "x")
 	a: std.read_json("/tmp/x")
@@ -305,11 +305,11 @@ func TestSumValueInTypedDictIsBoxed(t *testing.T) {
 	src := `program p
 
 sum Message:
-	TEXT|text: string|
+	TEXT|text:string|
 	QUIT
 $
 
-@ main ||:
+@ main || do
 	messages: dict[string, Message] = <"a": Message.TEXT("hi"), "q": Message.QUIT()>
 	m: Message = messages["a"]
 	n: reflect.variant_count(Message)
@@ -335,8 +335,8 @@ $
 // call and register the error as a string (not int).
 func TestStdReadJSONTupleUsesCanonicalReturn(t *testing.T) {
 	c := generateForTest(t, `program p
-@ main ||:
-	j, err: std.read_json("/tmp/x.json")
+@ main || do
+	j, err := std.read_json("/tmp/x.json")
 	print(err)
 $
 `)
@@ -356,10 +356,10 @@ struct S:
 	x: int
 $
 sum M:
-	A|s: S|
+	A|s:S|
 	B
 $
-@ main ||:
+@ main || do
 	m: M = M.B()
 	print(m.kind)
 $

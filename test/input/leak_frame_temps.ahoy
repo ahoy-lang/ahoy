@@ -7,7 +7,7 @@ program leak_frame_temps
 ? tools/mem_check.sh and MEMORY_BASELINE.md. Functional output pins the
 ? computation so the loop cannot be optimized away.
 
-@ frame_work |n:int| int:
+@ frame_work |n:int| int do
 	total: 0
 	loop i:0 to n do
 		s: "entity-" + "x"
@@ -19,7 +19,7 @@ program leak_frame_temps
 	return total
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	r: frame_work(200)
 	print(r)

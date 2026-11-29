@@ -3,7 +3,7 @@ program switch_duplicate_cases
 ? Duplicate `on` values warn instead of silently changing if-chain semantics:
 ? a switch runs only the first match (an if-chain would run every match).
 
-@ pick |k:string| string:
+@ pick |k:string| string do
 	switch k:
 		on "a": return "first-a"
 		on "a": return "second-a"
@@ -11,7 +11,7 @@ program switch_duplicate_cases
 	$
 $
 
-@ check |x:int| string:
+@ check |x:int| string do
 	out: string = switch x:
 		on 1 to 5: "Small"
 		on 3: "Three"
@@ -20,7 +20,7 @@ $
 	return out
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: pick("a")

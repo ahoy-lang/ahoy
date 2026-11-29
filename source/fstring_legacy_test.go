@@ -58,7 +58,7 @@ func TestLegacyFStringPlainLiteralStaysLiteral(t *testing.T) {
 func TestDictFormattingHasNoStaticBuffer(t *testing.T) {
 	t.Helper()
 	src := `program p
-@ main ||:
+@ main || do
 	a: {"x": 10}
 	b: {"y": 20}
 	print(a<"x">, b<"y">)

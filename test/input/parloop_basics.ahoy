@@ -1,7 +1,7 @@
 expected: []
 ? S3 (7.5): p.parloop chunked parallel loop (deterministic chunks)
 
-@ chunk |s:int, e:int, acc:buffer[f32]| void:
+@ chunk |s:int, e:int, acc:buffer[f32]| void do
 	loop i:s to e do
 		acc[0] = acc[0] + float(i)
 	$

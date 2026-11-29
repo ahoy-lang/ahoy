@@ -3,7 +3,7 @@ expected: []
 ? check lets the rest of the function stay flat. `pass` names the
 ? empty then-arm (the bouncer lets you through); B usually exits.
 
-@ check :: |v:int| int:
+@ check |v:int| int do
 	if v >= 0 pass else return -1 $
 	return v * 2
 $

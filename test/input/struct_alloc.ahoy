@@ -17,7 +17,7 @@ struct Holder:
 	ext: Ext*
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? the allocator hands back a zeroed struct

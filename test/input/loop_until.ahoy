@@ -4,7 +4,7 @@ program loop_until
 ? while-not): clearer than negating compound conditions by hand.
 ? Counter form `loop i:0 until COND do` counts from the start.
 
-@ main ||:
+@ main || do
 	expected: []
 	expected.push("0")
 	expected.push("1")

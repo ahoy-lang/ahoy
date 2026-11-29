@@ -14,7 +14,7 @@ struct Holder:
 	ext: Ext*
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? a pointer field starts as null

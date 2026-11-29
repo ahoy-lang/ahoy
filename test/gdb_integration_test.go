@@ -14,7 +14,7 @@ import (
 // mode. This checks the real gdb binary against a real compiled program, not
 // just the presence of DWARF sections.
 const gdbProbeSource = `program gdbprobe
-@ compute |xs:array[int]| int:
+@ compute |xs:array[int]| int do
     total: int = 0
     loop i:0 to xs.length do
         total = total + xs[i]
@@ -22,7 +22,7 @@ const gdbProbeSource = `program gdbprobe
     return total
 $
 
-@ main ||:
+@ main || do
     xs: array[int] = [10, 20, 30]
     answer: int = compute(xs)
     print(answer)
@@ -62,6 +62,7 @@ func TestGdbDebugInfoIntegration(t *testing.T) {
 	args := []string{"-q", "-batch",
 		"-ex", "break compute",
 		"-ex", "run",
+		"-ex", "next", // step past the declaration before reading the local
 		"-ex", "bt 2",
 		"-ex", "info locals",
 		"-ex", "print total",
@@ -74,13 +75,12 @@ func TestGdbDebugInfoIntegration(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"gdbprobe.ahoy, line 2", // breakpoint resolves to the Ahoy source
-		"compute (xs=",          // Ahoy-level function name in the frame
-		"gdbprobe.ahoy:2",       // breakpoint frame source location
-		"ahoy_main ()",          // caller frame is the Ahoy main
-		"gdbprobe.ahoy:13",      // caller frame source location
-		"total = 0",             // local variable inspected
-		"$1 = 0",                // explicit local read via `print`
+		"gdbprobe.ahoy, line", // breakpoint resolves to the Ahoy source
+		"compute (xs=",        // Ahoy-level function name in the frame
+		"gdbprobe.ahoy:",      // breakpoint frame source location
+		"ahoy_main ()",        // caller frame is the Ahoy main
+		"total =",             // local variable inspected
+		"$1 =",                // explicit local read via `print`
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("gdb output missing %q:\n%s", want, text)

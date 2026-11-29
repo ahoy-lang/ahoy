@@ -3,7 +3,7 @@ program string_concat
 ? + on two strings builds a new string (it used to emit pointer arithmetic
 ? and break the C build).
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: "foo"

@@ -7,7 +7,7 @@ program defer_scopes
 ? mentions function-level names keeps the documented function-exit behaviour
 ? (see free_defer.ahoy and the defer tests).
 
-@ main ||:
+@ main || do
 	expected: []
 
 	loop i:0 to 2 do

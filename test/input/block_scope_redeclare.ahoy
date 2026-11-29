@@ -5,7 +5,7 @@ program block_scope_redeclare
 ? generator has to emit a declaration there too. It used to emit a plain
 ? assignment instead, which C rejected with "'a' undeclared".
 
-@ main ||:
+@ main || do
 	expected: []
 	if true then
 		a: 1

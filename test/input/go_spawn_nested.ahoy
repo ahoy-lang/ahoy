@@ -4,18 +4,18 @@ program go_spawn_nested
 ? outer() returns, and that join happens inside the worker that runs it.
 ? This exercises nested groups, worker-side joins and helping.
 
-@ fill |a:array[int], base:int| void:
+@ fill |a:array[int], base:int| void do
 	loop i:0 to 10 do
 		a[i] = base + i
 	$
 $
 
-@ outer |a:array[int], b:array[int]| void:
+@ outer |a:array[int], b:array[int]| void do
 	ahoy fill(a, 100)
 	ahoy fill(b, 1000)
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

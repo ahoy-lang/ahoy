@@ -5,15 +5,15 @@ program fixed_width_ints
 ? paren cast (i64(x)) and as a pipe cast (i64|x|). The plain `int` is a
 ? 32-bit C int, so a 64-bit value needs one of these.
 
-@ add |a:i64, b:i64| i64:
+@ add |a:i64, b:i64| i64 do
 	return a + b
 $
 
-@ double_it |v:u64| u64:
+@ double_it |v:u64| u64 do
 	return v * 2
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? a 64-bit value does not fit in the 32-bit int

@@ -3,7 +3,7 @@ expected: []
 ? results, and the check reads at the site. See docs/ERROR_HANDLING.md.
 
 ? A fallible loader: ok content + null, or "" + the reason.
-@ try_load |path:string| string, string:
+@ try_load |path:string| 2*string do
 	if path is "" then return "", "missing file" $
 	return "data:" + path, null
 $
@@ -29,7 +29,7 @@ if not err2 then
 $
 
 ? 3. guard: early exit instead of nesting.
-@ use_guarded |path:string| string:
+@ use_guarded |path:string| string do
 	t: string = ""
 	p: string = ""
 	t, p := try_load(path)

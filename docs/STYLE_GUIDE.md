@@ -12,7 +12,7 @@ The code after the guard then knows `C` held, without indenting the rest
 of the function.
 
 ```ahoy
-@ node_set_slot :: |nodes:array[Node], id:int, v:float| void:
+@ node_set_slot |nodes:array[Node], id:int, v:float| void do
     guard id >= 0 else return $
     guard v >= 8.0 else return $
     cur: nodes[id]
@@ -32,7 +32,7 @@ return a different value is a dispatch in disguise and reads backwards:
 
 ```ahoy
 ? BAD - dispatch disguised as guards
-@ kind_icon_name |kind:int| string:
+@ kind_icon_name |kind:int| string do
     guard kind is not NodeKind.sprite else return "icon_sprite" $
     guard kind is not NodeKind.label else return "icon_label" $
     ...
@@ -45,7 +45,7 @@ values via `is not`). Prefer:
 
 ### `switch` — dispatch tables
 ```ahoy
-@ kind_icon_name |kind:int| string:
+@ kind_icon_name |kind:int| string do
     return switch kind:
         on NodeKind.sprite, NodeKind.sprite3d: "icon_sprite"
         on NodeKind.label: "icon_label"
@@ -65,7 +65,7 @@ Use for a handful of branches that produce values, when the conditions are
 not simple equality on one subject:
 
 ```ahoy
-@ classify |n:int| string:
+@ classify |n:int| string do
     if n < 0 then return "negative"
     elif n is 0 then return "zero"
     else return "positive"
@@ -78,7 +78,7 @@ $
 so prefer them over a guard or if chain when you only need a yes/no answer:
 
 ```ahoy
-@ is_text_file |name:string| bool:
+@ is_text_file |name:string| bool do
     lname: name.lower||
     return lname is ".txt", ".md", ".sh", ".json", ".ahoy", ...
 $
@@ -118,7 +118,7 @@ loop i:0 to 3 do print(i) $
 A `switch` with short arms becomes a compact dispatch table:
 
 ```ahoy
-@ kind_name |k:int| string:
+@ kind_name |k:int| string do
   switch k:
     on Kind.hinge: return "hinge"
     on Kind.slider: return "slider"
@@ -140,7 +140,7 @@ ahoy -f game.ahoy -format -format-width 120 -format-loop-width 100 -format-switc
 - Prefer returning a value over mutating an out-parameter.
 - Group adjacent parameters that share a type:
   ```ahoy
-  @ node_textbox |(name, text): string, (w, h): float| Node:
+  @ node_textbox |(name, text): string, (w, h): float| Node do
   ```
   The formatter does this automatically, including struct fields:
   ```ahoy

@@ -1,19 +1,19 @@
 expected: []
 ? S3 (7.4): p.run multi-argument jobs + staged results
 
-@ addmul |a:int, b:int, c:int| int:
+@ addmul |a:int, b:int, c:int| int do
 	return a * 100 + b * 10 + c
 $
 
-@ scale |v:float| float:
+@ scale |v:float| float do
 	return v * 2.5
 $
 
-@ addf |a:float, b:float| float:
+@ addf |a:float, b:float| float do
 	return a + b
 $
 
-@ f32scale |v:f32| f32:
+@ f32scale |v:f32| f32 do
 	return v * 3.0
 $
 

@@ -4,12 +4,12 @@ program go_spawn_autowait
 ? task still owns a, so it inserts the join before print. The only
 ? concurrency syntax the programmer wrote is `ahoy`.
 
-@ fill |a:array[int]| void:
+@ fill |a:array[int]| void do
 	sleep(1)
 	a[0] = 42
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

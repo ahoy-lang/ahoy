@@ -4,7 +4,7 @@ program loop_while
 ? condition holds. Counter form `loop i:0 while COND do` counts from 0 while
 ? the condition holds.
 
-@ main ||:
+@ main || do
 	n: 0
 	loop while n < 3 do
 		print(n)

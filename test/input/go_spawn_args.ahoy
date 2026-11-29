@@ -4,17 +4,17 @@ program go_spawn_args
 ? intact. Strings are copied, so the parent may rebind its own string while
 ? the task runs.
 
-@ mix |i:int, f:float, s:string, g:f32, out:array[int]| void:
+@ mix |i:int, f:float, s:string, g:f32, out:array[int]| void do
 	code: len(s)
 	out[0] = i + int(f) + int(g) + code
 $
 
-@ sizer |s:string, out:array[int]| void:
+@ sizer |s:string, out:array[int]| void do
 	sleep(1)
 	out[0] = len(s)
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	out: array[int] = []

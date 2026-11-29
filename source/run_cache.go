@@ -48,10 +48,11 @@ type fastRunFlags struct {
 }
 
 func (f fastRunFlags) eligible() bool {
-	// The typed-IR backend is deliberately excluded until its generated-C and
-	// executable identities are part of the cache key. A legacy cached binary
-	// must never be served for a -typed-ir build (or vice versa).
-	return f.Inc && f.Run && !f.TypedIR && !f.EmitC && !f.HotReload && !f.ColdReload &&
+	// Typed IR participates in the same warm-executable cache as legacy, with
+	// an explicit backend bit in fastRunCacheKey. Cross-backend reuse is
+	// therefore impossible while unchanged typed-IR runs can skip the whole
+	// frontend and C compiler.
+	return f.Inc && f.Run && !f.EmitC && !f.HotReload && !f.ColdReload &&
 		f.Target == "" && !f.Profile && !f.Race
 }
 
@@ -72,6 +73,7 @@ type fastRunManifest struct {
 	OutputName string             `json:"output_name"`
 	OutputDir  string             `json:"output_dir"`
 	TokenPass  bool               `json:"token_pass"`
+	TypedIR    bool               `json:"typed_ir"`
 	Files      []fastRunFileStamp `json:"files"`
 	Dirs       []fastRunDirStamp  `json:"dirs"`
 }
@@ -91,9 +93,9 @@ func fastRunCacheKey(f fastRunFlags) string {
 		b.WriteString(d)
 		b.WriteByte('\x00')
 	}
-	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t",
+	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t;typed_ir=%t",
 		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, inlineArraySlot, fstringLegacy,
-		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea, f.TokenPass)
+		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea, f.TokenPass, f.TypedIR)
 	b.WriteString("\x00outdir:")
 	b.WriteString(f.OutputDir)
 	b.WriteString("\x00sea_sp:")
@@ -175,7 +177,7 @@ func runFastCachedBuild(f fastRunFlags) (int, bool) {
 		return 0, false
 	}
 	if manifest.SourceFile != f.SourceFile || manifest.OutputName != f.OutputName ||
-		manifest.OutputDir != f.OutputDir || manifest.TokenPass != f.TokenPass {
+		manifest.OutputDir != f.OutputDir || manifest.TokenPass != f.TokenPass || manifest.TypedIR != f.TypedIR {
 		return 0, false
 	}
 	if !fastRunStampsMatch(manifest.Files) || !fastRunDirsMatch(manifest.Dirs) {
@@ -251,6 +253,7 @@ func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package,
 		OutputName: f.OutputName,
 		OutputDir:  f.OutputDir,
 		TokenPass:  f.TokenPass,
+		TypedIR:    f.TypedIR,
 		Files:      files,
 		Dirs:       dirs,
 	}

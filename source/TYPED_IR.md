@@ -24,9 +24,25 @@ ahoy -f program.ahoy -typed-ir -release -r
 ```
 
 `-typed-ir` currently cannot be combined with `-sea`, `-hotreload`, or
-`-coldreload`. Parse caching may still be used with `-cache`, but generated-C
-and linked-executable caches are bypassed so a legacy binary can never be
-served to a typed-IR build.
+`-coldreload`. It fully supports `-cache`: unchanged builds can reuse parsed
+ASTs and validation, generated C, and successfully linked executables. Cache
+keys include the backend, every source/header content hash, `-D` defines,
+codegen flags, and compiler identity, so legacy and typed-IR artifacts cannot
+be served to each other.
+
+## Why choose typed IR
+
+- **Portable, strict C11 output:** no GNU statement expressions, `__typeof__`,
+  empty initializers, or implicit function declarations.
+- **A smaller, explicit backend boundary:** unsupported syntax fails with a
+  source-positioned typed-IR error instead of silently changing meaning.
+- **Predictable generated output:** switch-expression captures and support-type
+  emission are deterministic, making generated C suitable for content-addressed
+  build tools.
+- **Whole-program evidence:** the complete 28-file Bell editor compiles, links,
+  and runs through typed IR with the same `DEMO_SHOT` output as legacy codegen.
+- **Warm-build parity:** `-typed-ir -cache -r` reuses an unchanged executable,
+  skipping the frontend and C compiler just like the default backend.
 
 ## IR shape
 
@@ -61,19 +77,151 @@ The initial backend supports self-contained scalar programs:
 - arithmetic, comparisons, equality, boolean operators, and integer bitwise
   operators,
 - ternaries and short-circuit `and` / `or`,
-- structured branches and loops.
+- structured branches and loops,
+- local `array[T]` values: literals, indexing for reads and writes,
+  `.length()`, `.push()`, passing arrays to functions, and printing arrays
+  with the same `[1, 2, 3]` / `["a", "b"]` format as the legacy backend,
+- string concatenation with `+` and f-strings with interpolated values, using
+  the legacy formats (`%f` with six decimals for floats, `1`/`0` for bools),
+- `struct` declarations with scalar/array fields, `Name{field: value}`
+  literals, field reads/writes, and chained paths such as `p.child.x = v`,
+- `dict[K, V]` literals with keyed reads/writes, `d.length`, and printing in
+  the legacy `{"a": 1, "b": 2}` insertion-ordered format. Missing keys print
+  as an empty value while coercing to zero/empty string in expressions,
+- `buffer[T]` (`buffer(n)` / `buffer_int(n)`) and `view[T]` (`xs.view(a, b)`)
+  with indexed reads/writes, `len(...)` / `.length()`, and view writes that
+  mutate the backing storage,
+- array predicates `all`, `any`, `filter`, `count_if`, `find_index`, `find`,
+- `loop item in container do ... $` over arrays, buffers, and views, and
+  `loop key, value in dict do ... $` over dictionaries,
+- `struct:soa` columns with `T.new()`, `T.push(...)`, `.length()`, and
+  column reads/writes such as `ps.x[0] = 7`,
+- C header imports: `import "header.h"` emits `#include`, calls to header
+  functions use their C names directly, and `typedef struct` declarations are
+  lowered to typed values with `T{}` construction and field reads/writes.
+  Pointer-to-struct fields use `->` member access; C enum constants and
+  `Outer.member` constants use their C spelling.
+- Array `pop()` / `clear()` / `has()` / `grow()` (buffer), string
+  `lower()` / `upper()` / `strip()` / `split()` / `byte_len()` /
+  `byte_at()` / `utf8_len()` / `dupe()` / `insert_at()` / `replace()` /
+  `prefix()` / `byte_slice()` / `delete_range()` / `contains()`, mixed
+  string+numeric concatenation, partial object literals, and truthiness
+  conditions (`if count then`) are supported.
+- `when NAME then ... $ else ... $` blocks honor `-D` defines and lower their
+  `else` branch when the name is absent; `assert cond` lowers to C11 `assert`;
+  grouped declarations, `a, b := f()` and `a, b := x, y` tuples, and
+  integer/string switch expressions are supported. Container fields of struct
+  literals get fresh empty containers instead of NULL, matching legacy.
+- The emitter defines `AHOY_MAIN_TU` before engine headers so their state
+  globals and helper definitions are emitted, supplies stdlib shims
+  (`fs_*`, `path_*`, `sb_*`, `clock_*`, `clamp`, `format`, ...), pool allocators
+  (`ahoy_alloc_<Struct>`), and maps Ahoy builtins to their C names (e.g.
+  `draw_circle` → `DrawCircle`). The full Bell editor compiles, links and runs
+  through `-typed-ir`; with `-D DEMO_SHOT` its output matches the legacy
+  backend (`preview target 1100 x 640`, `editor closed after 40 frames`).
+- Function values (`fn|...| -> ...`) are emitted as C11 function-pointer
+  typedefs: `&function` references may be passed as arguments or stored in
+  struct fields and called indirectly. Imported `job`/`pool` methods
+  (`submit`, `wait`, `done`, `result`, `drain`, `count`) map to the
+  `ahoy_jobs_*` runtime, and a minimal self-contained job runtime is emitted
+  when used.
+- C struct literals with designated field initializers are emitted as C11
+  compound literals, including nested structs such as `Camera2D{offset: Vector2{...}}`.
+- spawned tasks (`ahoy f(args)`), `ahoy_task_count()`, and `ahoy_wait(ms)`.
+  typed IR emits a pthread queue that grows with the pending task count:
+  void spawns run asynchronously, result spawns join before the value is read,
+  nested joins exclude the joining worker's own task, and statements that touch
+  a spawned task's root variables get an implicit join (legacy-style autojoin).
+  Spawns touching the same root are serialized by a runtime token so concurrent
+  read-modify-write tasks cannot lose updates.
+  Root analysis is program-wide but resolved per call site: it follows
+  variable aliases (`same = xs`), field paths (`holder.items`), heap aliases
+  assigned through fields, aliases created by assignments inside callees, and
+  function return aliases mapped to the actual argument at each call, so
+  different calls to the same function do not merge
+  their storage. Writes through an alias or field path join before reads of
+  the same storage. Task counts, `ahoy_tasks()` group reports (outstanding
+  tasks with names and spawn locations), bounded `ahoy_wait(ms)` with the
+  legacy timeout/cancel fatal report, and the `sleep(ms)` builtin match the
+  legacy backend.
+- top-level globals and function-local `static` variables, with initializers
+  evaluated once in source order before `main`,
+- multiple return values: `|a:int| int, int` functions, `return x, y`, tuple
+  assignment (`x, y = f(...)`), and discarded multi-value calls,
+- `switch` with `on value:` / `_:` cases, `defer` statements, guard-style
+  one-line `if ... then ... $`, and `x is a, b, c` comma sugar,
+- `enum` declarations with zero-based members used as int constants
+  (`Color.green`) and in comparisons,
+- `sum` declarations with variant constructors (`Shape.Circle(2.5)`) lowered
+  to tagged C11 structs; the `kind` tag and payload fields can be read,
+- lambdas as array callbacks (`xs.map(x do x * 2)`, `xs.any(x do ...)`) and as
+  function values (`f: fn|int|->int = (x:int) do x + 1`). Array-callback lambdas
+  are inlined at the use site; stored function values use C11 function pointers,
+- methods (`@ (p Point) sum || int do`) called as `p.sum()`, and
+  polymorphic contract dispatch: a contract variable can hold different
+  concrete implementations via `Greeter.from(value)` and dispatch the right
+  method through a tag + payload union in strict C11.
+- default parameter values and reordered named arguments (`f(c: 2, a: 1)`);
+  missing required arguments and duplicate names fail explicitly.
 
-Not supported yet:
+Arrays are reference values: passing one to a function shares its storage, so
+element writes are visible to the caller. Out-of-range accesses fail with a
+`RUNTIME ERROR: Array bounds violation` report naming the index and valid
+range. The C11 emitter generates one typed helper set per element type and uses
+only standard C allocation and `realloc`.
 
-- arrays, dictionaries, buffers, views, or SoA columns,
-- structs, enums, sums, contracts, methods, or function values,
-- globals or static locals,
-- default or named parameters,
-- multiple return values,
-- f-strings or string concatenation,
-- C imports, tasks, defer, switch, goto, or lambdas.
+Every emitted statement stores its Ahoy file, line, and enclosing function in
+`__ahoy_file` / `__ahoy_line` / `__ahoy_func`, alongside `#line` mappings for
+gdb/lldb. The generated signal handler reports the same crash format as the
+legacy backend, including `Location: file.ahoy:LINE in function`.
 
-These fail with a source-positioned `typed IR does not support ...` error.
+For compatibility with the legacy generator, deferred statements run on the
+first explicit `return` in a function (or at the function tail when there is
+no explicit return). Other return paths intentionally do not re-run defers.
+
+Legacy-parity behaviors that are intentionally not "improved":
+
+- `print(view)` emits one integer, matching legacy's `%d` formatting of a view
+  (the value itself is unspecified in both backends),
+- iterating a buffer or view is rejected, matching the legacy generator's
+  inability to emit valid C for those loops,
+- goto/labels are rejected in checked builds with the same diagnostics; under
+  `-no_semantics` both backends ignore them.
+
+Unsupported typed-IR syntax fails with a source-positioned
+`typed IR does not support ...` error.
+
+## Performance and caching
+
+The same Bell-editor benchmark exercises both backends without parsing, linting,
+or C compilation:
+
+```bash
+go test . -run '^$' \
+  -bench '^BenchmarkGenerate(TypedIR)?CEditor$' -benchmem -benchtime=10x
+```
+
+Representative results on the development machine:
+
+| backend | cold codegen / op | allocated / op | allocations / op |
+|---|---:|---:|---:|
+| legacy AST → C | 106.8 ms | 150.0 MB | 0.589 M |
+| typed IR → C11 | 199.3 ms | 149.3 MB | 1.535 M |
+
+Typed IR is not claimed to win every cold-codegen benchmark; its advantages are
+strict portability, an explicit verified IR boundary, deterministic output, and
+full Bell-editor parity. On the full editor, final cold compile-to-binary runs
+were about **748 ms** for typed IR versus **553 ms** for legacy. Warm builds
+close the practical latency gap: a cold `-typed-ir -cache -emit-c` run took about
+**0.43 s**, a generated-C cache hit **0.20 s**, and `-typed-ir -cache -r`
+reported `Reused cached build (inputs unchanged)` while producing the same
+editor output as a cold build.
+
+The cold emitter uses one whole-IR analysis traversal for arrays, views, dicts,
+function types, jobs, and spawned tasks. Per-emitter caches avoid repeatedly
+quoting source locations, sanitizing identifiers, and spelling C types. A
+bounded output-buffer hint and strict `%s`/`%d`/`%%` formatting fast path reduce
+allocation and formatting overhead on large programs.
 
 ## C11 guarantees
 
@@ -102,7 +250,9 @@ mode and with TCC.
 1. Add the typed operation to `internal/typedir/ir.go`.
 2. Lower the relevant AST nodes in `internal/typedir/lower.go`, including type
    checks and source positions.
-3. Emit standard C in `internal/typedir/c11.go`.
+3. Emit standard C in `internal/typedir/c11.go`; extend the single analysis
+   traversal in `internal/typedir/analysis.go` if the feature introduces a new
+   runtime support type.
 4. Add a lowering test and an end-to-end strict-C11 compile/run test.
 5. Keep unsupported syntax explicit until the full semantics are implemented.
 

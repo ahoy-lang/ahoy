@@ -4,7 +4,7 @@ program neg_float_literal
 ? float. It used to be stored as a raw int, and reading it back as a
 ? boxed double* segfaulted.
 
-@ main ||:
+@ main || do
 	expected: []
 	ints: array[int] = [1, -5, 3]
 	print(ints[1])

@@ -7,7 +7,7 @@ program dict_element_assign
 ? only assignment path that did not accept it, so `d<"k"> = v` was a parse
 ? error ("Unexpected token '='").
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? the colon form

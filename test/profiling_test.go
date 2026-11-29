@@ -26,7 +26,7 @@ func TestCPUProfileFlag(t *testing.T) {
 	dir := t.TempDir()
 	src := `program profile_case
 
-@ busy |n:int| int:
+@ busy |n:int| int do
 	total: 0
 	loop i:0 to n do
 		total = total + (i * 3) % 7
@@ -34,7 +34,7 @@ func TestCPUProfileFlag(t *testing.T) {
 	return total
 $
 
-@ main ||:
+@ main || do
 	total: 0
 	loop r:0 to 8 do
 		total = total + busy(1200000)

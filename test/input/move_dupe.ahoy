@@ -3,7 +3,7 @@ program move_dupe
 ? Phase 2: move-don't-alias for containers. b: a moves ownership;
 ? use .dupe() to keep a copy. Use-after-move is a checker error.
 
-@ main ||:
+@ main || do
 	expected: []
 	a: [1, 2, 3]
 	b: a.dupe()

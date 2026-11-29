@@ -553,32 +553,17 @@ func (p *Parser) isLambda() bool {
 	// Look ahead for pattern: IDENTIFIER ASSIGN expression or (params): expression
 	saved := p.pos
 
-	// Check for multi-param lambda: (param1, param2): expression
+	// Check for parenthesized lambda: (param1, param2) do expression,
+	// including typed parameters such as (x:int) do expression.
 	if p.current().Type == TOKEN_LPAREN {
-		p.advance()
-		// Look for identifiers and commas until )
-		for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
-			if p.current().Type == TOKEN_IDENTIFIER || p.current().Type == TOKEN_COMMA {
-				p.advance()
-			} else {
-				p.pos = saved
-				return false
-			}
-		}
-		if p.current().Type == TOKEN_RPAREN {
-			p.advance()
-			isLambdaSyntax := p.current().Type == TOKEN_ASSIGN
-			p.pos = saved
-			return isLambdaSyntax
-		}
 		p.pos = saved
-		return false
+		return p.looksLikeLambda()
 	}
 
-	// Check for single-param lambda: param: expression
+	// Check for single-param lambda: param do expression (or legacy param: expression)
 	if p.pos+1 < len(p.tokens) {
 		p.advance()
-		isLambdaSyntax := p.current().Type == TOKEN_ASSIGN
+		isLambdaSyntax := p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_DO
 		p.pos = saved
 		return isLambdaSyntax
 	}
@@ -588,7 +573,8 @@ func (p *Parser) isLambda() bool {
 }
 
 // looksLikeLambda reports whether the current '(' opens a lambda parameter
-// list followed by ':' - (x): ..., (a, b): ..., (x:int): ...
+// list followed by `do` (canonical) or ':' (deprecated) - (x) do ...,
+// (a, b) do ..., (x:int) do ...
 func (p *Parser) looksLikeLambda() bool {
 	if p.current().Type != TOKEN_LPAREN {
 		return false
@@ -597,10 +583,10 @@ func (p *Parser) looksLikeLambda() bool {
 	defer func() { p.pos = saved }()
 
 	p.advance() // (
-	// Zero-argument lambda: (): expression
+	// Zero-argument lambda: () do expression
 	if p.current().Type == TOKEN_RPAREN {
 		p.advance()
-		return p.current().Type == TOKEN_ASSIGN
+		return p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_DO
 	}
 	for {
 		if p.current().Type != TOKEN_IDENTIFIER {
@@ -667,10 +653,11 @@ func (p *Parser) looksLikeLambda() bool {
 		return false
 	}
 	p.advance()
-	return p.current().Type == TOKEN_ASSIGN
+	return p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_DO
 }
 
-// Parse lambda expression: param: expression or (param1, param2): expression
+// Parse lambda expression: (param1, param2) do expression (or the deprecated
+// `(param1, param2): expression`), and the single-parameter forms.
 func (p *Parser) parseLambda() *ASTNode {
 	startLine := p.current().Line
 	params := []*ASTNode{}
@@ -714,8 +701,8 @@ func (p *Parser) parseLambda() *ASTNode {
 		}))
 	}
 
-	// Expect colon
-	p.expect(TOKEN_ASSIGN)
+	// `do` introduces the body; the old trailing `:` is deprecated.
+	p.consumeSignatureBodyMarker("lambda parameters")
 
 	// Parse expression until we hit PIPE
 	expr := p.parseLambdaBody()

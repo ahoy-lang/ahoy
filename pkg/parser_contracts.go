@@ -183,18 +183,8 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 		if p.current().Type == TOKEN_VOID {
 			p.advance()
 			returnTypes = []string{"void"}
-		} else if p.isTypeToken(p.current().Type) {
-			returnTypes = append(returnTypes, p.parseComplexReturnType())
-			for p.current().Type == TOKEN_COMMA {
-				p.advance()
-				for p.current().Type == TOKEN_NEWLINE {
-					p.advance()
-				}
-				if !p.isTypeToken(p.current().Type) {
-					break
-				}
-				returnTypes = append(returnTypes, p.parseComplexReturnType())
-			}
+		} else if p.isTypeToken(p.current().Type) || p.current().Type == TOKEN_NUMBER {
+			returnTypes = p.parseReturnTypeList()
 		} else {
 			errMsg := fmt.Sprintf("Expected a return type for contract '%s' method '%s' at line %d", name.Value, methodName.Value, p.current().Line)
 			if p.LintMode {
@@ -260,7 +250,7 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 		// Optional default body: `name || ret:` followed by an indented block.
 		// The body is compiled as a free function taking the contract table
 		// as `self`, so it can call the other contract methods.
-		if p.current().Type == TOKEN_ASSIGN {
+		if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_DO {
 			if len(returnTypes) > 1 {
 				msg := fmt.Sprintf("contract '%s' method '%s': default bodies currently support one return value", name.Value, methodName.Value)
 				if p.LintMode {
@@ -269,7 +259,7 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 					panic(msg)
 				}
 			}
-			p.advance() // ':'
+			p.consumeSignatureBodyMarker("a contract method signature")
 			defFn := p.parseContractDefaultFunction(name.Value, methodName.Value, params, ret, methodName.Line)
 			sig.SetDefaultFunc(defFn)
 			method.HasDefault = true

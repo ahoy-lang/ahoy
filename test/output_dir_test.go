@@ -20,7 +20,7 @@ func TestTargetBuildHonorsOutputDir(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "isolated.ahoy")
 	if err := os.WriteFile(src, []byte(`program isolated
-@ main ||:
+@ main || do
 	print("isolated")
 $
 `), 0o644); err != nil {

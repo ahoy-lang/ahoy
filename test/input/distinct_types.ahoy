@@ -6,11 +6,11 @@ program distinct_types
 
 distinct NodeId: int
 
-@ take_node |id:NodeId| NodeId:
+@ take_node |id:NodeId| NodeId do
 	return id
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	expected.push("5")
 	expected.push("5")

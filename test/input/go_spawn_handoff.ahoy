@@ -4,16 +4,16 @@ program go_spawn_handoff
 ? consume() does not run until produce() has written a[0]; no channel or
 ? select syntax is involved, just `ahoy` on both calls.
 
-@ produce |a:array[int]| void:
+@ produce |a:array[int]| void do
 	sleep(1)
 	a[0] = 10
 $
 
-@ consume |a:array[int], out:array[int]| void:
+@ consume |a:array[int], out:array[int]| void do
 	out[0] = a[0] + 1
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

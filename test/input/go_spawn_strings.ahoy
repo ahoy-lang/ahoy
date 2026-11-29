@@ -3,7 +3,7 @@ program go_spawn_strings
 ? Four tasks build f-strings in a loop. This exercises per-task arena
 ? temporaries and the per-task rewind; the result must stay exact.
 
-@ work |out:array[int], n:int| void:
+@ work |out:array[int], n:int| void do
 	total: int = 0
 	loop i:0 to n do
 		s: f"value {i}"
@@ -12,7 +12,7 @@ program go_spawn_strings
 	out[0] = total
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

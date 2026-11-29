@@ -4,7 +4,7 @@ program power_op
 ? infer int, so print showed garbage (a double read as %d) whenever the
 ? value was not first stored into a variable (which truncated honestly).
 
-@ main ||:
+@ main || do
 	expected: []
 	expected.push("8")
 	expected.push("8")

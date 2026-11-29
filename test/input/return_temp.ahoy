@@ -10,11 +10,11 @@ $
 ? on an access node, so returnWouldFreeMentioned stayed false and no stash
 ? temp was emitted. Each form below is a return that reads a container.
 
-@ strip_first |xs:array[string]| string:
+@ strip_first |xs:array[string]| string do
 	return xs[0].strip()
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	s: array[string] = ["  hello  "]

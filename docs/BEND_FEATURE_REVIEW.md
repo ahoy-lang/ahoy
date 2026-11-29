@@ -260,7 +260,7 @@ workflow is useful.
 ? The model lives in game_model.ahoy: pure functions over plain data,
 ? no raylib, no floats where avoidable.
 
-@ law_you_cant_win || bool:
+@ law_you_cant_win || bool do
     loop trial:0 to 10000 do
         moves: array[Move] = random_moves(trial, 0, 64)
         board: Board = replay(start(), moves)
@@ -272,7 +272,7 @@ workflow is useful.
     return true
 $
 
-@ main ||:
+@ main || do
     ok: bool = true
     ok = ok && law_you_cant_win()
     ok = ok && law_items_conserved()
@@ -380,7 +380,7 @@ Bend's `-` binders are erased: the checker sees them, the compiler deletes
 them. Ahoy can use the same idea for laws and contracts:
 
 ```ahoy
-@ transfer |from: Account, to: Account, amount: int, ghost before: int| void:
+@ transfer |from: Account, to: Account, amount: int, ghost before: int| void do
     ...
     ghost_assert total_items(from) + total_items(to) == before
 $
@@ -470,7 +470,7 @@ Sketch:
 
 ```ahoy
 ? Proposed syntax; not implemented.
-@gpu advect |vel: buffer[f32], pos: buffer[f32], out: buffer[f32], n: int, dt: f32| void:
+@gpu advect |vel: buffer[f32], pos: buffer[f32], out: buffer[f32], n: int, dt: f32| void do
     i: gpu_id()
     guard i < n else return $
     out[i * 2]     = pos[i * 2]     + vel[i * 2]     * dt

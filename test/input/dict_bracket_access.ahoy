@@ -3,7 +3,7 @@ program dict_bracket_access
 ? New `[]` dict access: string, variable and expression keys.
 ? `:` declares a new key, `=` updates. Old `<>` access still works (warns).
 
-@ main ||:
+@ main || do
 	expected: []
 
 	d: dict<string,string> = <"k": "old">

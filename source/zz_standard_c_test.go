@@ -8,11 +8,11 @@ import (
 func TestIsListCallSubjectUsesExplicitType(t *testing.T) {
 	c := generateForTest(t, `program p
 
-@ pick || int:
+@ pick || int do
 	return 2
 $
 
-@ main ||:
+@ main || do
 	if pick() is 1, 2 then
 		print("ok")
 	$

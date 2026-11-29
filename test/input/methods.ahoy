@@ -8,17 +8,17 @@ struct Point:
 	y: float
 $
 
-@ Point.make |x:float, y:float| Point:
+@ Point.make |x:float, y:float| Point do
 	return Point{x: x, y: y}
 $
 
-@ (p Point) move |dx:float, dy:float| Point:
+@ (p Point) move |dx:float, dy:float| Point do
 	p.x = p.x + dx
 	p.y = p.y + dy
 	return p
 $
 
-@ (p Point) sum || float:
+@ (p Point) sum || float do
 	return p.x + p.y
 $
 
@@ -28,7 +28,7 @@ struct Box:
 $
 
 ? Scene-style handle methods: the array receiver mutates in place.
-@ (s array[Box]) total_area || float:
+@ (s array[Box]) total_area || float do
 	total: 0.0
 	loop b in s do
 		total = total + b.w * b.h
@@ -36,11 +36,11 @@ $
 	return total
 $
 
-@ (s array[Box]) count || int:
+@ (s array[Box]) count || int do
 	return s.length
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	p: Point.make(1.0, 2.0)

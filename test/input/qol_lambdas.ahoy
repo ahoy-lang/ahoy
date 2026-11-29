@@ -1,7 +1,7 @@
 expected: []
 ? S3 (7.6): zero-arg lambdas + fn-typed struct field defaults
 
-@ tick || int:
+@ tick || int do
 	return 7
 $
 
@@ -10,12 +10,12 @@ struct S:
 	n: int
 $
 
-f: fn|| -> int = (): 42
+f: fn|| -> int = () do 42
 v: f()
 print(v)
 expected.push("42")
 
-g: fn|int| -> int = (x): x * 3
+g: fn|int| -> int = (x) do x * 3
 w: g(5)
 print(w)
 expected.push("15")

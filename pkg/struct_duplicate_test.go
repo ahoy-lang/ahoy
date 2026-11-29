@@ -8,7 +8,7 @@ struct S:
   x: int
   x: int
 $
-@ main ||:
+@ main || do
   s: S = S{x: 1}
 $
 `))
@@ -23,7 +23,7 @@ struct S:
   (a, b): int
   b: int = 0
 $
-@ main ||:
+@ main || do
   s: S = S{a: 1, b: 2}
 $
 `))
@@ -39,7 +39,7 @@ struct Base:
   type Child:
     x: int = 0
 $
-@ main ||:
+@ main || do
   c: Base.Child = Base.Child{x: 1}
 $
 `))
@@ -58,7 +58,7 @@ struct Base:
     y: int
     y: int
 $
-@ main ||:
+@ main || do
   c: Base.Child = Base.Child{y: 1}
 $
 `))

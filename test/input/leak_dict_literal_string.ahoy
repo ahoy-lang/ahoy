@@ -4,7 +4,7 @@ program leak_dict_literal_string
 ? without a second copy (emitStringCopy frees the ephemeral temp after
 ? duplicating). Previously the temporary leaked once per iteration.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	total: 0

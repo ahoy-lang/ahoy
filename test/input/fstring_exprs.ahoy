@@ -3,11 +3,11 @@ program fstring_exprs
 ? f-string {..} groups take any expression now (they used to substitute only
 ? plain names and emit the rest verbatim into the C, breaking the build).
 
-@ dbl |x:int| int:
+@ dbl |x:int| int do
 	return x * 2
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	n: 42

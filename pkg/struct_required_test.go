@@ -8,7 +8,7 @@ struct S:
   name: string
   n: int = 0
 $
-@ main ||:
+@ main || do
   s: S = S{}
 $
 `))
@@ -23,7 +23,7 @@ struct S:
   name: string = ""
   n: int = 0
 $
-@ main ||:
+@ main || do
   s: S = S{}
 $
 `))
@@ -40,7 +40,7 @@ struct S:
   (a, b): int
   c: int = 0
 $
-@ main ||:
+@ main || do
   s: S = S{a: 1}
 $
 `))

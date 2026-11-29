@@ -6,19 +6,19 @@ program dict_access_types
 ? pointer - invalid C ("cannot cast 'double' to 'char *'"), and a lossy
 ? trip through a double besides.
 
-@ read_str |d:dict<string,string>| string:
+@ read_str |d:dict<string,string>| string do
 	return d["k"]
 $
 
-@ read_int |d:dict<string,int>| int:
+@ read_int |d:dict<string,int>| int do
 	return d["n"]
 $
 
-@ read_float |d:dict<string,float>| float:
+@ read_float |d:dict<string,float>| float do
 	return d["f"]
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	d: dict<string,string> = <"k": "world">

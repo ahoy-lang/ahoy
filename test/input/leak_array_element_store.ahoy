@@ -4,7 +4,7 @@ program leak_array_element_store
 ? overwriting a slot frees the old string first. Previously stores never
 ? freed the overwritten element and literal arrays never owned theirs.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	arr: array[string] = [""]

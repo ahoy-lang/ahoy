@@ -8,7 +8,7 @@ struct S:
   (#total, #created): int = 0
   id: int = 0
 $
-@ main ||:
+@ main || do
   s: S = S{id: 1}
   S.#total : 2
   print(S.#total, s.id)
@@ -24,7 +24,7 @@ func TestStaticFieldInstanceReadRejected(t *testing.T) {
 struct S:
   #total: int = 0
 $
-@ main ||:
+@ main || do
   s: S = S{}
   print(s.#total)
 $
@@ -39,7 +39,7 @@ func TestStaticFieldUnknownRejected(t *testing.T) {
 struct S:
   #total: int = 0
 $
-@ main ||:
+@ main || do
   S.#missing : 1
 $
 `))
@@ -53,7 +53,7 @@ func TestStaticFieldRequiresStaticMarker(t *testing.T) {
 struct S:
   id: int = 0
 $
-@ main ||:
+@ main || do
   S.#id : 1
 $
 `))
@@ -67,7 +67,7 @@ func TestStaticFieldConstAssignmentRejected(t *testing.T) {
 struct S:
   #MAX: int = 5
 $
-@ main ||:
+@ main || do
   S.#MAX : 9
 $
 `))
@@ -81,7 +81,7 @@ func TestStaticFieldAssignmentTypeChecked(t *testing.T) {
 struct S:
   #total: int = 0
 $
-@ main ||:
+@ main || do
   S.#total : "not an int"
 $
 `))
@@ -96,7 +96,7 @@ struct:soa S:
   #count: int = 0
   x: float
 $
-@ main ||:
+@ main || do
   s: S = S{}
 $
 `))
@@ -111,7 +111,7 @@ struct S:
   type Child:
     #total: int = 0
 $
-@ main ||:
+@ main || do
   x: int = 1
 $
 `))
@@ -126,7 +126,7 @@ struct S:
   type Child:
     (#total, local): int = 0
 $
-@ main ||:
+@ main || do
   x: int = 1
 $
 `))

@@ -10,13 +10,13 @@ import (
 func TestGenerateStdlibCFileIncludesOnDemandBodies(t *testing.T) {
 	c := generateStdlibCFile()
 	for _, want := range []string{
-		" * @ array_push |arr:array, value:any| array:", // registry method
+		" * @ array_push |arr:array, value:any| array do", // registry method
 		"AhoyArray* ahoy_array_push(AhoyArray* arr,",
-		" * @ fs_list || :", // codegen-emitted helper
+		" * @ fs_list || do", // codegen-emitted helper
 		"AhoyArray* ahoy_std_fs_list(const char* dir) {",
-		" * @ arena_alloc || :",
+		" * @ arena_alloc || do",
 		"void* ahoy_std_arena_alloc(int h, int size) {",
-		" * @ flags_parse || :",
+		" * @ flags_parse || do",
 		"int ahoy_std_flags_parse(void) {",
 	} {
 		if !strings.Contains(c, want) {

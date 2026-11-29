@@ -2,11 +2,11 @@ program test_c_imports
 import "./example_header.h"
 
 
-@ my_func ||:
+@ my_func || do
 	print("my_func called")
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	my_func()

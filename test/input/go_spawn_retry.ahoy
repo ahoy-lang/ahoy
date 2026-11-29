@@ -5,13 +5,13 @@ program go_spawn_retry
 ? eventually succeeded. A single worker (jobs(1)) keeps the static counter
 ? deterministic.
 
-@ flaky |start:int, end:int| bool:
+@ flaky |start:int, end:int| bool do
 	static calls: int = 0
 	calls = calls + 1
 	return calls >= 2
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	p: jobs(1)

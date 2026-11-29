@@ -53,7 +53,7 @@ func loopBodyContaining(t *testing.T, c, needle string) string {
 // bounds check, no per-iteration arena watermark and no volatile crash-store.
 func TestLoopRangeGuardHidesPerElementCheck(t *testing.T) {
 	c := emitUnity(t, `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(64)
 	loop i:0 to 64 do
 		a[i] = 1.0
@@ -80,7 +80,7 @@ $
 // proven and must keep its own check.
 func TestLoopGuardKeepsChecksForOtherIndexes(t *testing.T) {
 	c := emitUnity(t, `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(64)
 	j: int = 10
 	loop i:0 to 8 do
@@ -102,7 +102,7 @@ $
 // a pre-existing ownership bug, tracked separately.)
 func TestLoopGuardDisabledByBufferReassignment(t *testing.T) {
 	c := emitUnity(t, `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(64)
 	b: buffer[f32] = buffer(64)
 	loop i:0 to 8 do
@@ -121,11 +121,13 @@ $
 	}
 }
 
-// TestLoopWithAllocationKeepsArenaMark: a body that can allocate (f-string)
-// must keep the per-iteration watermark that reclaims it.
+// TestLoopWithAllocationKeepsArenaMark: an allocating loop body (f-string)
+// must run inside the frame bump arena, which is created at function entry and
+// destroyed at exit. The old per-iteration watermark was replaced by that
+// frame-level lifecycle.
 func TestLoopWithAllocationKeepsArenaMark(t *testing.T) {
 	c := emitUnity(t, `
-@ main ||:
+@ main || do
 	total: int = 0
 	loop i:0 to 100 do
 		s: f"x{i}"
@@ -135,8 +137,12 @@ func TestLoopWithAllocationKeepsArenaMark(t *testing.T) {
 $
 `)
 	body := loopBodyContaining(t, c, "total = (total + strlen(s))")
-	if !strings.Contains(body, "ahoy_arena_mark") {
-		t.Fatalf("allocation-free loop watermark wrongly omitted for an allocating body:\n%s", body)
+	if !strings.Contains(body, "ahoy_arena_sprintf(__ahoy_frame_arena") {
+		t.Fatalf("allocating loop body does not use the frame arena:\n%s", body)
+	}
+	if !strings.Contains(c, "__ahoy_frame_arena = ahoy_arena_new") ||
+		!strings.Contains(c, "ahoy_arena_destroy(__ahoy_frame_arena)") {
+		t.Fatal("frame bump arena is not created/destroyed around the function")
 	}
 }
 
@@ -144,7 +150,7 @@ $
 // the loop head, naming the buffer and the range.
 func TestLoopRangeGuardAborts(t *testing.T) {
 	out, err := compileSource(t, `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(4)
 	loop i:0 to 6 do
 		a[i] = 1.0
@@ -171,7 +177,7 @@ $
 // fine, and guarded accesses return the right values.
 func TestLoopGuardAllowsPartialUse(t *testing.T) {
 	out, err := compileSource(t, `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(100)
 	loop i:0 to 10 do
 		a[i] = float(i)
@@ -194,7 +200,7 @@ $
 // enclosing arena (no mark was taken for the loop).
 func TestLoopGuardEarlyExit(t *testing.T) {
 	out, err := compileSource(t, `
-@ first |n:int| int:
+@ first |n:int| int do
 	a: buffer[f32] = buffer(n)
 	loop i:0 to n do
 		a[i] = 1.0
@@ -208,7 +214,7 @@ func TestLoopGuardEarlyExit(t *testing.T) {
 	$
 	return acc
 $
-@ main ||:
+@ main || do
 	v: int = first(10)
 	print(v)
 $
@@ -227,7 +233,7 @@ $
 // Such bodies keep per-element checks and must still run.
 func TestLoopGuardSkippedForConditionalBody(t *testing.T) {
 	src := `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(4)
 	loop i:0 to 10 do
 		if i < 4 then
@@ -253,7 +259,7 @@ $
 // executed index set a strict prefix; the guard must not run.
 func TestLoopGuardSkippedAfterHalt(t *testing.T) {
 	src := `
-@ main ||:
+@ main || do
 	a: buffer[f32] = buffer(6)
 	loop i:0 to 10 do
 		if i is 4 then

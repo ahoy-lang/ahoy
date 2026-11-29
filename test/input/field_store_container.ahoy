@@ -13,7 +13,7 @@ struct Handle:
 	box: Box*
 $
 
-@ fill |h:Handle| void:
+@ fill |h:Handle| void do
 	vals: array[int] = []
 	loop i:0 to 10 do
 		vals.push(i * 7)
@@ -21,7 +21,7 @@ $
 	h.box.items = vals
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	b: Box = Box{}
 	h: Handle = Handle{box: &b}

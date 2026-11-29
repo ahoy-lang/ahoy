@@ -18,23 +18,23 @@ func TestContractImplementationStaysTopLevelInSingleTU(t *testing.T) {
 	c := generateForTest(t, `program p
 
 contract Greeter:
-	greet |name: string| string
+	greet |name:string| string
 $
 
 struct English:
 	prefix: string
 $
 
-@ (self English) greet |name: string| string:
+@ (self English) greet |name:string| string do
 	return self.prefix + name
 $
 
-@ make_greeter || Greeter:
+@ make_greeter || Greeter do
 	e: English = English{prefix: "hi "}
 	return Greeter.from(e)
 $
 
-@ main ||:
+@ main || do
 	g: Greeter = make_greeter()
 	print(g.greet("bob"))
 $
@@ -55,18 +55,18 @@ $
 func TestBuiltinPrototypesAndVoidStatementExpressions(t *testing.T) {
 	tokens := ahoy.Tokenize(formatSource(`program p
 
-@ use_builtins || void:
+@ use_builtins || void do
 	print(rand_range(1, 3))
 	xs: array[int] = [1, 2]
 	xs.clear()
 	consume("a" + "b")
 $
 
-@ consume |text: string| void:
+@ consume |text:string| void do
 	print(text)
 $
 
-@ main ||:
+@ main || do
 	use_builtins()
 $
 `))

@@ -22,7 +22,7 @@ func findUniqueNodes(node *ahoy.ASTNode, out *[]*ahoy.ASTNode) {
 }
 
 func TestUniqueAccessParsesName(t *testing.T) {
-	ast, _ := lintMessages(t, "program p\n@ main ||:\n\tprint(%player)\n$\n")
+	ast, _ := lintMessages(t, "program p\n@ main || do\n\tprint(%player)\n$\n")
 	var found []*ahoy.ASTNode
 	findUniqueNodes(ast, &found)
 	if len(found) != 1 {
@@ -34,7 +34,7 @@ func TestUniqueAccessParsesName(t *testing.T) {
 }
 
 func TestUniqueAccessInExpression(t *testing.T) {
-	ast, _ := lintMessages(t, "program p\n@ main ||:\n\tx: %a + %b\n$\n")
+	ast, _ := lintMessages(t, "program p\n@ main || do\n\tx: %a + %b\n$\n")
 	var found []*ahoy.ASTNode
 	findUniqueNodes(ast, &found)
 	if len(found) != 2 {
@@ -43,7 +43,7 @@ func TestUniqueAccessInExpression(t *testing.T) {
 }
 
 func TestModuloStillParses(t *testing.T) {
-	ast, _ := lintMessages(t, "program p\n@ main ||:\n\ta: 7 % 3\n\tb: a % 2\n\tc: a %- 1\n$\n")
+	ast, _ := lintMessages(t, "program p\n@ main || do\n\ta: 7 % 3\n\tb: a % 2\n\tc: a %- 1\n$\n")
 	var found []*ahoy.ASTNode
 	findUniqueNodes(ast, &found)
 	if len(found) != 0 {
@@ -53,7 +53,7 @@ func TestModuloStillParses(t *testing.T) {
 
 func TestUniqueAccessNeedsNodesInScope(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main ||:
+@ main || do
 	print(%player)
 $
 `)
@@ -62,7 +62,7 @@ $
 
 func TestUniqueAccessNeedsNodeUnique(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ main |nodes:array|:
+@ main |nodes:array| do
 	print(%player)
 $
 `)
@@ -71,10 +71,10 @@ $
 
 func TestUniqueAccessCleanWithNodesAndHelper(t *testing.T) {
 	msgs := diagnosticsFor(`program p
-@ node_unique |nodes:array, name:string| int:
+@ node_unique |nodes:array, name:string| int do
 	return 0
 $
-@ main |nodes:array|:
+@ main |nodes:array| do
 	print(%player)
 $
 `)
@@ -83,7 +83,7 @@ $
 }
 
 func TestUniqueAccessGeneratesCall(t *testing.T) {
-	src := "program p\n@ node_unique |nodes:array, name:string| int:\n\treturn 0\n$\n@ main |nodes:array|:\n\tprint(%player)\n$\n"
+	src := "program p\n@ node_unique |nodes:array, name:string| int do\n\treturn 0\n$\n@ main |nodes:array| do\n\tprint(%player)\n$\n"
 	tokens := ahoy.Tokenize(formatSource(src))
 	ast := ahoy.Parse(tokens)
 	_, files := generateC(ast, "test.ahoy")

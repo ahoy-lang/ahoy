@@ -12,7 +12,7 @@ import (
 // which silently turned every autofree/manual free into a leak.
 func TestGeneratedCDoesNotDisableFree(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	print("hi")
 $
 `

@@ -22,11 +22,11 @@ struct English:
     prefix: string
 $
 
-@ (e English) greet |name: string| string:
+@ (e English) greet |name: string| string do
     return e.prefix + name
 $
 
-@ main ||:
+@ main || do
     e: English = English{prefix: "hi "}
     g: Greeter = Greeter.from(e)   ? checked here
     s: g.greet("bob")
@@ -83,11 +83,11 @@ Receiver methods use Go-style receivers. A value receiver gets a copy; a
 pointer receiver gets the address and can mutate the original:
 
 ```ahoy
-@ (c Counter) value || int:       ? copy: c.n = ... would not persist
+@ (c Counter) value || int do       ? copy: c.n = ... would not persist
     return c.n
 $
 
-@ (c Counter*) inc || void:       ? pointer: mutations persist
+@ (c Counter*) inc || void do       ? pointer: mutations persist
     c.n = c.n + 1
 $
 ```
@@ -340,7 +340,7 @@ struct GpuFlock:
     ...
 $
 
-@ (g GpuFlock) step |b: Boid, dt: float| void:
+@ (g GpuFlock) step |b: Boid, dt: float| void do
     n: b.length()
     loop i:0 to n do
         b.x[i] = b.x[i] + b.vx[i] * dt

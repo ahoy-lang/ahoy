@@ -5,7 +5,7 @@ program leak_reassign_string
 ? the latest binding survives to scope exit. Previously the reassignment
 ? path deleted tracking unconditionally and leaked every iteration.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	s: string = "x"

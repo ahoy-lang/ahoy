@@ -167,8 +167,12 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseFunctionDeclaration()
 	case TOKEN_LPAREN:
 		// A statement starting with '(' is normally a parenthesized
-		// expression or lambda. The one declaration form is the grouped
-		// local: (a, b): Type = value.
+		// expression or lambda. The declaration forms are the tuple binding
+		// `(a, b): Type, c: Type := f()` and the grouped local
+		// `(a, b): Type = value`.
+		if p.looksLikeTupleBinding() {
+			return p.parseTupleAssignment()
+		}
 		if p.looksLikeGroupedLocalDeclaration() {
 			return p.parseGroupedLocalDeclaration()
 		}
@@ -204,8 +208,9 @@ func (p *Parser) parseStatement() *ASTNode {
 		if nextType == TOKEN_WALRUS {
 			return p.parseWalrusAssignment()
 		}
-		// Check for tuple assignment (name, name :)
-		if nextType == TOKEN_COMMA {
+		// Tuple bindings: name, name := ..., name: Type, other: Type := ...,
+		// or shared-type groups (a, b): Type, c: Type := ...
+		if nextType == TOKEN_COMMA || p.looksLikeTypedTupleBinding() {
 			return p.parseTupleAssignment()
 		}
 		// Labels were removed with goto (see TOKEN_GOTO): parse the block
@@ -1430,8 +1435,11 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					p.advance()
 					stmt = p.newNode(ASTNode{Type: NODE_NEXT, Line: stmtLine})
 				case TOKEN_LPAREN:
-					// Grouped local declaration inside a switch arm.
-					if p.looksLikeGroupedLocalDeclaration() {
+					// Tuple binding or grouped local declaration inside a
+					// switch arm.
+					if p.looksLikeTupleBinding() {
+						stmt = p.parseTupleAssignment()
+					} else if p.looksLikeGroupedLocalDeclaration() {
 						stmt = p.parseGroupedLocalDeclaration()
 					} else {
 						stmt = p.parseAssignmentOrExpression()
@@ -2625,9 +2633,17 @@ func (p *Parser) parseReturnStatement() *ASTNode {
 		ret.Children = append(ret.Children, expr)
 		returnValues = append(returnValues, expr)
 
-		// Parse additional return values (multiple returns)
+		// Parse additional return values (multiple returns). A trailing
+		// comma continues the return list onto the next line, so long
+		// returns can be wrapped without parentheses.
 		for p.current().Type == TOKEN_COMMA {
 			p.advance()
+			for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
+				p.advance()
+			}
+			if p.current().Type == TOKEN_END || p.current().Type == TOKEN_EOF {
+				break // trailing comma with no following value
+			}
 			expr = p.parseOrExpression()
 			ret.Children = append(ret.Children, expr)
 			returnValues = append(returnValues, expr)

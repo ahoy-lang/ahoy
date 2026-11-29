@@ -27,7 +27,7 @@ enum Direction:
 	RIGHT
 $
 
-@ step :: |d:Direction|:
+@ step |d:Direction| do
 	switch d:
 %s
 	$
@@ -62,11 +62,11 @@ func TestSumParsesInSyntaxOnlyPass(t *testing.T) {
 	src := `program p
 
 sum Message:
-	TEXT|text: string|
+	TEXT|text:string|
 	QUIT
 $
 
-@ main ||:
+@ main || do
 	m: Message = Message.TEXT("hi")
 	print("ok")
 $
@@ -91,7 +91,7 @@ enum Direction:
 	DOWN
 $
 
-@ step :: |d:Direction|:
+@ step |d:Direction| do
 	switch d:
 		on .UP: print("up")
 		on Direction.DOWN: print("down")
@@ -112,7 +112,7 @@ enum Direction:
 	RIGHT
 $
 
-@ step :: |d:Direction|:
+@ step |d:Direction| do
 	switch d:
 		on .UP: print("up")
 		on .LEFT: print("left")
@@ -131,7 +131,7 @@ enum Direction:
 	DOWN
 $
 
-@ step :: |d:Direction|:
+@ step |d:Direction| do
 	switch d:
 		on .UP: print("up")
 		_: print("other")
@@ -150,7 +150,7 @@ enum Kind:
 	LABEL
 $
 
-@ icon :: |kind:int| string:
+@ icon |kind:int| string do
 	switch kind:
 		on Kind.RECT: return "rect"
 	$
@@ -169,7 +169,7 @@ enum Status:
 	1 ACTIVE
 $
 
-@ name :: |s:Status| string:
+@ name |s:Status| string do
 	switch s:
 		on 0: return "pending"
 		on .ACTIVE: return "active"
@@ -184,7 +184,7 @@ enum Status:
 	0 QUEUED
 $
 
-@ name :: |s:Status| string:
+@ name |s:Status| string do
 	switch s:
 		on .PENDING: return "pending"
 	$
@@ -205,7 +205,7 @@ enum Status:
 	2 DONE
 $
 
-@ name :: |s:Status| string:
+@ name |s:Status| string do
 	switch s:
 		on .PENDING: return "pending"
 		on 1: return "active"
@@ -223,7 +223,7 @@ enum Level:
 	3 HIGH
 $
 
-@ name :: |l:Level| string:
+@ name |l:Level| string do
 	switch l:
 		on 1 to 3: return "any"
 	$
@@ -235,7 +235,7 @@ $
 func TestSwitchExhaustiveSkipsNonEnums(t *testing.T) {
 	wantNoExhaustiveWarning(t, `program p
 
-@ f :: |n:int|:
+@ f |n:int| do
 	switch n:
 		on 1: print("one")
 		on 2: print("two")
@@ -258,7 +258,7 @@ enum B:
 	BLUE
 $
 
-@ f :: |n:int|:
+@ f |n:int| do
 	switch n:
 		on A.ONE: print("one")
 		on B.RED: print("red")
@@ -277,7 +277,7 @@ enum Color:
 	GREEN
 $
 
-@ name :: |c:Color| string:
+@ name |c:Color| string do
 	return switch c:
 		on .RED: return "red"
 		_: return "other"
@@ -301,7 +301,7 @@ struct Node:
 	kind: int
 $
 
-@ (n Node) is_2d || bool:
+@ (n Node) is_2d || bool do
 	switch n.kind:
 		on NodeKind.SPRITE: return true
 		on NodeKind.LABEL: return true
@@ -323,7 +323,7 @@ struct Node:
 	kind: Kind
 $
 
-@ name :: |n:Node|:
+@ name |n:Node| do
 	switch n.kind:
 		on .RECT: print("rect")
 	$

@@ -1,10 +1,10 @@
 program jobs_test
 
-@ square |n:int| int:
+@ square |n:int| int do
 	return n * n
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	pool: pool = jobs(4)

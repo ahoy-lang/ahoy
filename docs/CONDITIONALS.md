@@ -124,7 +124,7 @@ one condition and does not chain. Use it when the `B` block exits
 held, without indenting the rest of the function one level deeper:
 
 ```ahoy
-@ node_set_slot_w :: |nodes:array[Node], id:int, v:float| void:
+@ node_set_slot_w |nodes:array[Node], id:int, v:float| void do
     guard id >= 0 else return $
     guard v >= 8.0 else return $
     cur: nodes[id]

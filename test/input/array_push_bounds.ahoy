@@ -4,7 +4,7 @@ program array_push_bounds
 ? that the push made valid. Statement-level method calls were invisible to
 ? the length tracking, so every literal read below was called out of bounds.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	xs: array[int] = []

@@ -1,4 +1,4 @@
-@ main || void:
+@ main || void do
 	expected: []
 	my_array: [1, 2, 3, 4, 5]
 	my_dict: <"a": 1, "b": 2, "c": 3>
@@ -22,17 +22,17 @@
 	print(expected)
 $
 
-@ print_array_len|arr:any| void:
+@ print_array_len |arr:any| void do
 	len: arr.length()
 	print("Array length:", len)
 $
 
-@ print_dict_size|my_dict:any| void:
+@ print_dict_size |my_dict:any| void do
 	sz: my_dict.size()
 	print("Dict size:", sz)
 $
 
-@ process_items|items:any, lookup:any| void:
+@ process_items |items:any, lookup:any| void do
 	count: items.length()
 	dict_sz: lookup.size()
 	print("Processing", count, "items with", dict_sz, "lookups")

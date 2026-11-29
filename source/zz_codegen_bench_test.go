@@ -6,9 +6,10 @@ import (
 	"testing"
 
 	"ahoy"
+	"ahoy/source/internal/typedir"
 )
 
-func loadEditorCodegenAST(tb testing.TB) (*ahoy.ASTNode, string) {
+func loadEditorCodegenInputs(tb testing.TB) (*ahoy.ASTNode, string, []*ahoy.ASTNode) {
 	tb.Helper()
 	abs, err := filepath.Abs("../../bell/editor/main.ahoy")
 	if err != nil {
@@ -28,7 +29,20 @@ func loadEditorCodegenAST(tb testing.TB) (*ahoy.ASTNode, string) {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return MergeWithImports(pkg, imports), abs
+	var packageASTs []*ahoy.ASTNode
+	for _, imported := range collectPackages(pkg, imports) {
+		for _, file := range imported.Files {
+			if file.AST != nil {
+				packageASTs = append(packageASTs, file.AST)
+			}
+		}
+	}
+	return MergeWithImports(pkg, imports), abs, packageASTs
+}
+
+func loadEditorCodegenAST(tb testing.TB) (*ahoy.ASTNode, string) {
+	ast, abs, _ := loadEditorCodegenInputs(tb)
+	return ast, abs
 }
 
 // TestParallelCodegenEditor exercises the parallel function-body path on a
@@ -53,5 +67,28 @@ func BenchmarkGenerateCEditor(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		generateC(ast, abs)
+	}
+}
+
+// BenchmarkGenerateTypedIRCEditor measures the complete cold typed-IR path on
+// the same 28-file Bell editor program, excluding parsing, linting and C
+// compilation just like BenchmarkGenerateCEditor.
+func BenchmarkGenerateTypedIRCEditor(b *testing.B) {
+	ast, abs, packageASTs := loadEditorCodegenInputs(b)
+	typedir.SetDefines([]string{"DEMO_SHOT"})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		program, err := typedir.Build(ast, abs, packageASTs...)
+		if err != nil {
+			b.Fatal(err)
+		}
+		c, err := typedir.EmitC11(program)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if c == "" {
+			b.Fatal("typed IR generated empty C")
+		}
 	}
 }

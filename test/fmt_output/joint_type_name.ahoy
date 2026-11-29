@@ -15,7 +15,7 @@ $
 textures: array[Texture2D] = []
 
 ? Display names for the bone-joint picker and scene files.
-@ joint_type_name |t: int| string:
+@ joint_type_name |t:int| string do
   switch t:
     on BoneJoint.bone_hinge: return "hinge";
     on BoneJoint.bone_slider: return "slider";
@@ -26,22 +26,22 @@ textures: array[Texture2D] = []
   $
 $
 
-@ get_texture |index: int| Texture2D:
+@ get_texture |index:int| Texture2D do
   if index < 0 or index >= textures.length then return Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0} $
   return Texture2D{id: 1, width: 1, height: 1, mipmaps: 1, format: 1}
 $
 
-@ loop_test ||:
+@ loop_test || do
   loop i:0 to 2 do print(i) $
 $
 
-@ long_loop_test ||:
+@ long_loop_test || do
   loop i:0 to 2 do
     print("this body is deliberately long enough that it cannot be inlined within one hundred columns; it should stay expanded")
   $
 $
 
-@ main ||:
+@ main || do
   name: joint_type_name(BoneJoint.bone_hinge)
   print(name)
   tex: get_texture(0)

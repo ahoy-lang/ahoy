@@ -9,7 +9,7 @@ program string_tools
 ?   - an assignment from a container was redeclared in a nested block, so the
 ?     outer variable kept its old value
 
-@ main ||:
+@ main || do
 	expected: []
 
 	line: "sprite player 200 180 player"

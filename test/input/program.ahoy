@@ -1,6 +1,6 @@
 program example
 
-@ main :: || void:
+@ main || void do
 	expected:[]
 	print("Program, Example!")
 	number: multiply_two_numbers(5, 10)

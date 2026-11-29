@@ -1,7 +1,7 @@
 
 expected:[]
 
-@ work_with_data || void:
+@ work_with_data || void do
   nums: [1, 2, 3]
   test_object: {"a": 1, "b": 2, "c": 3}
   test_dict:dict<string,string> = <"key1": "value1", "key2": "value2">

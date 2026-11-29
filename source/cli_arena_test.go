@@ -17,7 +17,7 @@ import (
 func TestCommandLineStdlibGeneratesAndRuns(t *testing.T) {
 	src := `program cli
 
-@ main ||:
+@ main || do
 	n: int = argc()
 	print(n)
 	i: int = 0
@@ -62,7 +62,7 @@ $
 func TestCompilerArenaStdlibGeneratesAndRuns(t *testing.T) {
 	src := `program arenas
 
-@ main ||:
+@ main || do
 	h: int = compiler_arena()
 	p: intptr_t = arena_alloc(h, 64)
 	ptr_set_i32(p, 0, 42)

@@ -6,7 +6,7 @@ program math_builtins
 ? The geometry builtins answer the rectangle questions that used to be four
 ? nested ifs each.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: float = abs(-3.5)

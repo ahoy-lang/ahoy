@@ -9,7 +9,7 @@ struct Cell:
 	b: int
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	loop i:0 to 500 do
 		e: Cell* = ahoy_alloc_Cell()

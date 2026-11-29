@@ -26,11 +26,11 @@ Several parameters that share one type can be written as a parenthesized
 group, with the type after the closing parenthesis:
 
 ```ahoy
-@ draw_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float, tint: int| void:
+@ draw_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float, tint: int| void do
 	print(p0)
 $
 
-@ sum3 |(a, b, c): int| int:
+@ sum3 |(a, b, c): int| int do
 	return a + b + c
 $
 ```
@@ -46,7 +46,7 @@ $
 - A group may provide one default for every name:
 
 ```ahoy
-@ window |(width, height): int = 800| void:
+@ window |(width, height): int = 800| void do
 	print(width, height)
 $
 ```
@@ -54,7 +54,7 @@ $
   or one default per name:
 
 ```ahoy
-@ window |(width = 800, height = 600): int| void:
+@ window |(width = 800, height = 600): int| void do
 	print(width, height)
 $
 ```
@@ -63,7 +63,7 @@ $
   and per-name defaults override it:
 
 ```ahoy
-@ window |(width, height, flags = 0): int = 800| void:
+@ window |(width, height, flags = 0): int = 800| void do
 	print(width, height, flags)
 $
 ```
@@ -80,7 +80,7 @@ contract Renderer:
 	lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float| void
 $
 
-@ (self NullBackend) lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float| void:
+@ (self NullBackend) lights2d_shadow_quad |(p0, p1, p2, p3, p4, p5, p6, p7): float| void do
 	null_l2_quad(p0, p1, p2, p3, p4, p5, p6, p7)
 $
 ```

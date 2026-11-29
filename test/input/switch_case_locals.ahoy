@@ -5,7 +5,7 @@ program switch_case_locals
 ? (a label may only precede a statement). Case bodies now get their own
 ? braces, so a declaration can open a case.
 
-@ label_for |k:int| string:
+@ label_for |k:int| string do
 	switch k:
 		on 1:
 			one_part: "one"
@@ -17,7 +17,7 @@ program switch_case_locals
 	$
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: string = label_for(1)

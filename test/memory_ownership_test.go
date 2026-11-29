@@ -13,7 +13,7 @@ import (
 // the next iteration. b frees the binding once at scope exit.
 func TestRebindBufferInLoop(t *testing.T) {
 	out, err := compileSource(t, `
-@ f || void:
+@ f || void do
 	a: buffer[f32] = buffer(4)
 	b: buffer[f32] = buffer(4)
 	loop i:0 to 4 do
@@ -22,7 +22,7 @@ func TestRebindBufferInLoop(t *testing.T) {
 	$
 	print(a[3])
 $
-@ main ||:
+@ main || do
 	f()
 $
 `, "-show_leaks", "-r")
@@ -38,7 +38,7 @@ $
 // after `a = b` the target must not also free it.
 func TestRebindArrayInLoop(t *testing.T) {
 	out, err := compileSource(t, `
-@ f || void:
+@ f || void do
 	a: array[int] = []
 	b: array[int] = []
 	loop i:0 to 3 do
@@ -47,7 +47,7 @@ func TestRebindArrayInLoop(t *testing.T) {
 	$
 	print("done")
 $
-@ main ||:
+@ main || do
 	f()
 $
 `, "-show_leaks", "-r")
@@ -63,13 +63,13 @@ $
 // escaping (either would corrupt or leak the only reference).
 func TestSelfAssignmentNoOp(t *testing.T) {
 	out, err := compileSource(t, `
-@ f || void:
+@ f || void do
 	a: buffer[f32] = buffer(8)
 	a = a
 	a[0] = 1.0
 	print(a[0])
 $
-@ main ||:
+@ main || do
 	f()
 $
 `, "-show_leaks", "-r")
@@ -85,13 +85,13 @@ $
 // make the local free the caller's buffer.
 func TestRebindParameterStaysBorrowed(t *testing.T) {
 	out, err := compileSource(t, `
-@ borrow |b:buffer[f32]| void:
+@ borrow |b:buffer[f32]| void do
 	a: buffer[f32] = buffer(4)
 	a = b
 	a[0] = 9.0
 	print(a[0])
 $
-@ main ||:
+@ main || do
 	o: buffer[f32] = buffer(2)
 	borrow(o)
 	print(o[0])
@@ -109,14 +109,14 @@ $
 // ownership comparison, not emitted unconditionally.
 func TestRebindEmitsConditionalFree(t *testing.T) {
 	c := emitUnity(t, `
-@ f || void:
+@ f || void do
 	a: buffer[f32] = buffer(4)
 	b: buffer[f32] = buffer(4)
 	a = b
 	a[0] = 1.0
 	print(a[0])
 $
-@ main ||:
+@ main || do
 	f()
 $
 `)
@@ -129,11 +129,11 @@ $
 // allocation instead of duplicating it and leaking the original.
 func TestReturnLocalStringTransfers(t *testing.T) {
 	out, err := compileSource(t, `
-@ make |i:int| string:
+@ make |i:int| string do
 	s: f"x{i}"
 	return s
 $
-@ main ||:
+@ main || do
 	total: int = 0
 	loop i:0 to 5000 do
 		s: string = make(i)
@@ -155,11 +155,11 @@ $
 // result independently).
 func TestReturnParameterStringDuplicates(t *testing.T) {
 	out, err := compileSource(t, `
-@ from_param |p:string| string:
+@ from_param |p:string| string do
 	s: string = p
 	return s
 $
-@ main ||:
+@ main || do
 	a: string = from_param("hello")
 	b: string = from_param("world")
 	print(a)
@@ -178,12 +178,12 @@ $
 // the escape analysis protects t so it is not freed under the caller.
 func TestReturnAliasedLocalTransfers(t *testing.T) {
 	out, err := compileSource(t, `
-@ make || string:
+@ make || string do
 	t: string = "hi"
 	s: string = t
 	return s
 $
-@ main ||:
+@ main || do
 	a: string = make()
 	print(a)
 $
@@ -200,7 +200,7 @@ $
 // repeated `s = t` must not free t's allocation on the second iteration.
 func TestRebindStringInLoop(t *testing.T) {
 	out, err := compileSource(t, `
-@ f || void:
+@ f || void do
 	s: string = "a"
 	t: string = "b"
 	loop i:0 to 3 do
@@ -208,7 +208,7 @@ func TestRebindStringInLoop(t *testing.T) {
 	$
 	print(s)
 $
-@ main ||:
+@ main || do
 	f()
 $
 `, "-show_leaks", "-r")
@@ -224,12 +224,12 @@ $
 // make s free the caller's string.
 func TestRebindStringParameterStaysBorrowed(t *testing.T) {
 	out, err := compileSource(t, `
-@ f |p:string| void:
+@ f |p:string| void do
 	s: string = "a"
 	s = p
 	print(s)
 $
-@ main ||:
+@ main || do
 	o: string = "caller"
 	f(o)
 	print(o)

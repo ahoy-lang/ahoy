@@ -17,13 +17,13 @@ struct Holder:
 	nums: array[int] = []
 $
 
-@ fill |h:Holder| void:
+@ fill |h:Holder| void do
 	t: Thing = Thing{name: "ada", value: 7}
 	h.items.push(t)
 	h.nums.push(42)
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	h: Holder = Holder{label: "box", items: []}

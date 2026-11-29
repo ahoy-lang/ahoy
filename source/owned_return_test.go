@@ -15,20 +15,20 @@ import (
 // to owned copies at the return site, so their callers still free.
 func TestBorrowedVsOwnedCallShapes(t *testing.T) {
 	src := `program p
-@ wrap |text:string| string:
+@ wrap |text:string| string do
     return somecall(text)
 $
-@ kind_icon_name |kind:int| string:
+@ kind_icon_name |kind:int| string do
     return switch kind:
         on 1: "icon_a"
         _: "icon_b"
     $
 $
-@ model_name |names:array[string], index:int| string:
+@ model_name |names:array[string], index:int| string do
     if index < 0 then return "" $
     return names[index]
 $
-@ main ||:
+@ main || do
     names: array[string] = ["alpha", "beta"]
     loop i:0 to 2 do
         w: wrap(names[0])

@@ -3,14 +3,14 @@ program go_spawn_result_strarray
 ? A task-returned array[string]: element dispatch, ownership and scope
 ? cleanup must agree with an ordinary array declaration.
 
-@ make || array[string]:
+@ make || array[string] do
 	a: array[string] = []
 	a.push("alpha")
 	a.push("beta")
 	return a
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	r: ahoy make()

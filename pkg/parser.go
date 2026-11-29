@@ -575,6 +575,29 @@ func (p *Parser) recordWarningAtLine(message string, line int, column int) {
 	})
 }
 
+// consumeSignatureBodyMarker consumes the token that introduces a function
+// body. `do` is the canonical spelling; the old trailing `:` still parses and
+// emits a deprecation warning so existing programs keep compiling while they
+// are being migrated.
+func (p *Parser) consumeSignatureBodyMarker(context string) {
+	tok := p.current()
+	if tok.Type == TOKEN_DO {
+		p.advance()
+		return
+	}
+	if tok.Type == TOKEN_ASSIGN {
+		p.advance()
+		example := "@ f |x:int| int do"
+		if context == "lambda parameters" {
+			example = "(x:int) do x + 1"
+		}
+		p.recordWarningAtLine(fmt.Sprintf("':' after %s is deprecated; use 'do' instead (e.g. %s)", context, example), tok.Line, tok.Column)
+		return
+	}
+	// Keep the existing error behaviour for genuinely unexpected tokens.
+	p.expect(TOKEN_ASSIGN)
+}
+
 // isDictVar reports whether name is known to be a dict (variableTypes or
 // functionScope or loop scopes). Used to route `x[...]` to dict access.
 func (p *Parser) isDictVar(name string) bool {

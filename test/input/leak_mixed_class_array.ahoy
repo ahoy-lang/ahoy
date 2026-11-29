@@ -3,7 +3,7 @@ program leak_mixed_class_array
 ? Mixed-class array store: an owned string pushed into a primitive
 ? (arena) array is promoted to the arena and reclaimed on rewind.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	arr: array[string] = ["1", "2"]

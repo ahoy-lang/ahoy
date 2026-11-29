@@ -3,11 +3,11 @@ program dup_args
 ? Passing the same variable twice used to abort with a fatal lint error
 ? ("duplicate argument"); it is legitimate (same value, two parameters).
 
-@ add3 |a:int, b:int, c:int| int:
+@ add3 |a:int, b:int, c:int| int do
 	return a + b + c
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	pad: 6

@@ -3,23 +3,23 @@ program jobs_float_test
 ? The pool runtime passes values as intptr_t, so a double argument or result
 ? travels as its bit pattern and the generated thunks bit-cast it.
 
-@ half |x:float| float:
+@ half |x:float| float do
 	return x / 2.0
 $
 
-@ to_int |x:float| int:
+@ to_int |x:float| int do
 	return int(x)
 $
 
-@ widen |n:int| float:
+@ widen |n:int| float do
 	return float(n) / 2.0
 $
 
-@ fhalf |x:f32| f32:
+@ fhalf |x:f32| f32 do
 	return x / 2.0
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	pool: pool = jobs(4)
 

@@ -4,11 +4,11 @@ program leak_user_call_return
 ? callee returns strdup), so the caller must free it at scope exit.
 ? Previously declarations from user calls were never tracked and leaked.
 
-@ make || string:
+@ make || string do
 	return "x" + "y"
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	s: make()

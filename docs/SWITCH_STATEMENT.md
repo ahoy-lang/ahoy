@@ -5,7 +5,7 @@ A switch compares one value against a list of cases. Every case starts with
 `$` like any other block.
 
 ```ahoy
-@ main || void:
+@ main || void do
   day: 2
   switch day:
     on 1: print|"Mon"|
@@ -68,7 +68,7 @@ $
 A switch can also be returned directly:
 
 ```ahoy
-@ name_for |day:int| string:
+@ name_for |day:int| string do
   return switch day:
     on 1: "Mon"
     _: "Other"
@@ -152,7 +152,7 @@ enum Direction:
 	RIGHT
 $
 
-@ dx :: |d:Direction| int:
+@ dx |d:Direction| int do
 	switch d:
 		on .UP: return 0
 		on .LEFT: return -1
@@ -188,7 +188,7 @@ For an ordinary enum, `_:` remains the escape hatch — the catch-all and the
 explicit statement that you only handle some members:
 
 ```ahoy
-@ dx :: |d:Direction| int:
+@ dx |d:Direction| int do
 	switch d:
 		on .UP: return 0
 		_: return 1      ? opt out: handle the rest here

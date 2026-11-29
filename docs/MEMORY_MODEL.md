@@ -17,7 +17,7 @@ owned by the scope that declares them and are freed when that scope ends.**
 The compiler inserts the `free` calls; you do not write them.
 
 ```ahoy
-@ main ||:
+@ main || do
     items: array[int] = [1, 2, 3]   ? malloc'd here
     print|items|                      ? still alive
 $                                     ? freed here, at the end of main

@@ -4,14 +4,14 @@ program go_spawn_scope
 ? at the end of that block before freeing the array, so every task sees
 ? live memory and the printed values are deterministic (1,2,3,4).
 
-@ fill |a:array[int], v:int| void:
+@ fill |a:array[int], v:int| void do
 	loop j:0 to 100 do
 		a[0] = a[0] + v
 	$
 	print(a[0])
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	loop i:0 to 4 do

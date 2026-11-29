@@ -3,7 +3,7 @@ program switch_case_heap
 ? Heap locals declared in case bodies are scoped to the case: they compile
 ? (no 'undeclared identifier' from function-end cleanup) and free at case end.
 
-@ stmt_pick |k:int| string:
+@ stmt_pick |k:int| string do
 	switch k:
 		on 1:
 			colw: array[float] = []
@@ -13,7 +13,7 @@ program switch_case_heap
 	$
 $
 
-@ expr_pick |k:int| int:
+@ expr_pick |k:int| int do
 	out: int = switch k:
 		on 1:
 			colw: array[float] = []
@@ -24,7 +24,7 @@ $
 	return out
 $
 
-@ str_pick |k:string| string:
+@ str_pick |k:string| string do
 	switch k:
 		on "a":
 			s: "x" + "y"
@@ -33,7 +33,7 @@ $
 	$
 $
 
-@ range_pick |k:int| string:
+@ range_pick |k:int| string do
 	switch k:
 		on 1 to 5:
 			t: "low" + "!"
@@ -42,7 +42,7 @@ $
 	$
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: stmt_pick(1)

@@ -3,7 +3,7 @@ program leak_dict_strings
 ? Dict-of-strings discipline: string values stored in a dict must be
 ? freed when the dict is freed (owned strings), with no invalid free.
 
-@ main ||:
+@ main || do
 	expected: []
 
 	d: dict<string,string> = <"k": "old">

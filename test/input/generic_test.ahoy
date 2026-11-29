@@ -2,11 +2,11 @@ expected: []
 ? Test generic type inference with explicit return types
 
 ? Function with generic parameters
-@ test_generics |name:any,phone:any,location:any,postcode:any| string,int,string,int:
+@ test_generics |name:any,phone:any,location:any,postcode:any| string,int,string,int do
 return name, phone,location,postcode
 $
 
-name, phone,location,postcode : test_generics("Alice", 1234567890,"madrid",9220)
+name, phone, location, postcode := test_generics("Alice", 1234567890,"madrid",9220)
 print(name.type,phone.type,location.type,postcode.type)
 expected.push("string int string int")
 

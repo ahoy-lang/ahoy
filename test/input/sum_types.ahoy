@@ -19,7 +19,7 @@ sum Pair:
 	B|value: string|
 $
 
-@ describe |m:Msg| string:
+@ describe |m:Msg| string do
 	switch m.kind:
 		on .TEXT: return m.text
 		on .DATA: return "data"
@@ -28,7 +28,7 @@ $
 	return "?"
 $
 
-@ main ||:
+@ main || do
 	expected: array[string] = []
 
 	m: Msg = Msg.TEXT("hello")

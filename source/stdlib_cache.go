@@ -227,7 +227,7 @@ func annotateCHelpers(src string) string {
 			if name != "" {
 				out.WriteString("/*\n * @ ")
 				out.WriteString(name)
-				out.WriteString(" || :\n */\n")
+				out.WriteString(" || do\n */\n")
 			}
 		}
 		out.WriteString(line)
@@ -274,7 +274,7 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 	sb.WriteString(method.Params)
 	sb.WriteString("| ")
 	sb.WriteString(method.ReturnType)
-	sb.WriteString(":\n")
+	sb.WriteString(" do\n")
 	sb.WriteString(" * ? ")
 	sb.WriteString(method.Doc)
 	sb.WriteString("\n")

@@ -2,7 +2,7 @@ expected: []
 ? Named arguments test
 
 ? Test 1: Named arguments with defaults
-@ create_window |width:int=800, height:int=600, title:string="App"| void:
+@ create_window |width:int=800, height:int=600, title:string="App"| void do
     print(width, height, title)
 $
 
@@ -19,7 +19,7 @@ create_window(640, 480, "Small")
 expected.push("640 480 Small")
 
 ? Test 2: Mixed named and positional (positional first)
-@ greet |first:string, last:string, age:int=25| void:
+@ greet |first:string, last:string, age:int=25| void do
     print(first, last, age)
 $
 
@@ -31,7 +31,7 @@ greet(age: 40, first: "Jane", last: "Smith")
 expected.push("Jane Smith 40")
 
 ? Test 4: Function returning values with named args
-@ calculate |x:int, y:int=10, z:int=5| int:
+@ calculate |x:int, y:int=10, z:int=5| int do
     return x + y + z
 $
 
@@ -44,7 +44,7 @@ print(result2)
 expected.push("100")
 
 ? Test 5: Named arguments with numeric types
-@ compute |a:int, b:int=10| int:
+@ compute |a:int, b:int=10| int do
     return a * b
 $
 

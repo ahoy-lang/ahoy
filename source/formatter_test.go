@@ -11,7 +11,7 @@ import (
 // implementation, including any per-invocation options.
 
 func TestFormatSourceUsesSharedImplementation(t *testing.T) {
-	input := "@ f ||:\n\tloop i:0 to 2 do\n\t\tprint(i)\n\t$\n$\n"
+	input := "@ f || do\n\tloop i:0 to 2 do\n\t\tprint(i)\n\t$\n$\n"
 	want := ahoy.FormatSource(input)
 	got := formatSource(input)
 	if got != want {
@@ -20,7 +20,7 @@ func TestFormatSourceUsesSharedImplementation(t *testing.T) {
 }
 
 func TestFormatSourceHonoursOptions(t *testing.T) {
-	input := "@ f ||:\n\tloop i:0 to 2 do\n\t\tprint(i)\n\t$\n$\n"
+	input := "@ f || do\n\tloop i:0 to 2 do\n\t\tprint(i)\n\t$\n$\n"
 	options := ahoy.DefaultFormatOptions()
 	options.LoopMaxWidth = 10
 	got := formatSourceWithOptions(input, options)

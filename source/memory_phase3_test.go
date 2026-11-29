@@ -13,7 +13,7 @@ import (
 func loopProbeC(t *testing.T) string {
 	t.Helper()
 	src := `program p
-@ frame_work |n:int| int:
+@ frame_work |n:int| int do
 	total: 0
 	loop i:0 to n do
 		s: "entity-" + "x"
@@ -25,7 +25,7 @@ func loopProbeC(t *testing.T) string {
 	return total
 $
 
-@ main ||:
+@ main || do
 	r: frame_work(200)
 	print(r)
 $
@@ -70,7 +70,7 @@ func TestScalarReadDoesNotEscapeMark(t *testing.T) {
 // static memory.
 func TestLiteralIntoOwnedArrayDuplicates(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	expected: []
 	current: array[string] = []
 	p: string = "a,b"
@@ -97,7 +97,7 @@ $
 // user-visible as a tcache double-free abort in the game).
 func TestOwnedReadStoredIntoOuterVarDuplicates(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	expected: []
 	body: "a#b c#d"
 	qsegs: array[string] = body.split(" ")
@@ -136,7 +136,7 @@ struct Card:
 	text: string
 $
 
-@ main ||:
+@ main || do
 	c: Card{text: ""}
 	loop i:0 to 3 do
 		s: "v" + "w"
@@ -155,7 +155,7 @@ $
 // Region lifecycle: main creates frame+scene arenas once and destroys them.
 func TestMainOwnsRegionLifecycle(t *testing.T) {
 	src := `program p
-@ main ||:
+@ main || do
 	print("hi")
 $
 `

@@ -53,14 +53,14 @@ func expectCompileError(t *testing.T, name, src, want string) {
 // compiler cannot prove race-free must not compile.
 func TestConcurrencyRejectsSharedMutableState(t *testing.T) {
 	expectCompileError(t, "aliased_call_arguments", `
-@ fill |a:array[int]| void:
+@ fill |a:array[int]| void do
 	a[0] = 1
 $
-@ work |a:array[int], b:array[int]| void:
+@ work |a:array[int], b:array[int]| void do
 	ahoy fill(a)
 	ahoy fill(b)
 $
-@ main ||:
+@ main || do
 	x: array[int] = []
 	x.push(0)
 	work(x, x)
@@ -69,14 +69,14 @@ $
 `, "alias 'x'")
 
 	expectCompileError(t, "aliased_spawn_arguments", `
-@ fill |a:array[int]| void:
+@ fill |a:array[int]| void do
 	a[0] = 1
 $
-@ work |a:array[int], b:array[int]| void:
+@ work |a:array[int], b:array[int]| void do
 	ahoy fill(a)
 	ahoy fill(b)
 $
-@ main ||:
+@ main || do
 	x: array[int] = []
 	x.push(0)
 	ahoy work(x, x)
@@ -86,30 +86,30 @@ $
 `, "alias 'x'")
 
 	expectCompileError(t, "result_spawn_void", `
-@ f || void:
+@ f || void do
 	print("x")
 $
-@ main ||:
+@ main || do
 	r: ahoy f()
 	print(r)
 $
 `, "needs exactly one return value")
 
 	expectCompileError(t, "result_spawn_bad_type", `
-@ f || int:
+@ f || int do
 	return 1
 $
-@ main ||:
+@ main || do
 	r: float = ahoy f()
 	print(r)
 $
 `, "is float but 'f' returns int")
 
 	expectCompileError(t, "result_spawn_static", `
-@ f || int:
+@ f || int do
 	return 1
 $
-@ main ||:
+@ main || do
 	static r: ahoy f()
 	print(r)
 $
@@ -119,10 +119,10 @@ $
 struct Counter:
 	#count: int = 0
 $
-@ bump || void:
+@ bump || void do
 	Counter.#count = Counter.#count + 1
 $
-@ main ||:
+@ main || do
 	ahoy bump()
 	ahoy_wait()
 	print(Counter.#count)
@@ -131,7 +131,7 @@ $
 
 	// A spawn target must be a named Ahoy function, not a builtin.
 	expectCompileError(t, "spawn_builtin", `
-@ main ||:
+@ main || do
 	a: array[int] = []
 	ahoy sqrt(4.0)
 	ahoy_wait()
@@ -383,11 +383,11 @@ func TestConcurrencyScopeCleanupASan(t *testing.T) {
 // parent's write happens after it, and no explicit wait is required.
 func TestConcurrencyAutoJoinOnParentWrite(t *testing.T) {
 	src := `
-@ peek |a:array[int], out:array[int]| void:
+@ peek |a:array[int], out:array[int]| void do
 	sleep(1)
 	out[0] = a[0]
 $
-@ main ||:
+@ main || do
 	a: array[int] = []
 	out: array[int] = []
 	a.push(0)
@@ -411,10 +411,10 @@ $
 // ahoy_wait() the parent may read and write values the task owned.
 func TestConcurrencyExplicitWaitAllowsReuse(t *testing.T) {
 	src := `
-@ fill |a:array[int]| void:
+@ fill |a:array[int]| void do
 	a[0] = 41
 $
-@ main ||:
+@ main || do
 	a: array[int] = []
 	a.push(0)
 	ahoy fill(a)
@@ -447,18 +447,18 @@ func TestConcurrencyFailureDiagnostics(t *testing.T) {
 		{
 			name: "panic_in_task",
 			src: `
-@ boom |n:int| int:
+@ boom |n:int| int do
 	panic("task exploded")
 	return n
 $
-@ spin |ms:int| int:
+@ spin |ms:int| int do
 	start: clock_ms()
 	deadline: start + 5000.0
 	loop while clock_ms() < deadline do
 	$
 	return 1
 $
-@ main ||:
+@ main || do
 	a: ahoy spin(5000)
 	r: ahoy boom(1)
 	print(r)
@@ -475,10 +475,10 @@ $
 		{
 			name: "bounds_error_in_task",
 			src: `
-@ bad |a:array[int]| int:
+@ bad |a:array[int]| int do
 	return a[3]
 $
-@ main ||:
+@ main || do
 	a: array[int] = []
 	a.push(1)
 	r: ahoy bad(a)
@@ -494,14 +494,14 @@ $
 		{
 			name: "bounded_join_times_out",
 			src: `
-@ spin |ms:int| int:
+@ spin |ms:int| int do
 	start: clock_ms()
 	deadline: start + 5000.0
 	loop while clock_ms() < deadline do
 	$
 	return 1
 $
-@ main ||:
+@ main || do
 	r: ahoy spin(5000)
 	ahoy_wait(50)
 	print(r)
@@ -517,10 +517,10 @@ $
 		{
 			name: "parloop_retry_gives_up",
 			src: `
-@ bad |start:int, end:int| bool:
+@ bad |start:int, end:int| bool do
 	return false
 $
-@ main ||:
+@ main || do
 	p: jobs(2)
 	ok: p.parloop_retry(0, 10, &bad, 2)
 	print(ok)
@@ -565,14 +565,14 @@ $
 // introspection path against a live group.
 func TestConcurrencyTaskSnapshot(t *testing.T) {
 	src := `
-@ slow |n:int| int:
+@ slow |n:int| int do
 	start: clock_ms()
 	deadline: start + 800.0
 	loop while clock_ms() < deadline do
 	$
 	return n
 $
-@ main ||:
+@ main || do
 	r: ahoy slow(7)
 	n: ahoy_task_count()
 	print(n)
@@ -607,10 +607,10 @@ $
 // a void chunk is a compile error rather than a chunk that always "succeeds".
 func TestConcurrencyParforRetryContract(t *testing.T) {
 	expectCompileError(t, "parloop_retry_void_chunk", `
-@ bad |start:int, end:int| void:
+@ bad |start:int, end:int| void do
 	print(start)
 $
-@ main ||:
+@ main || do
 	p: jobs(1)
 	ok: p.parloop_retry(0, 10, &bad, 2)
 	print(ok)

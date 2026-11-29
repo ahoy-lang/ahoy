@@ -1,6 +1,6 @@
 ? Test new assignment syntax
 
-@ multiple|name:string, num:int| string, int:
+@ multiple |name:string, num:int| string, int do
 	return name, num
 $
 
@@ -21,8 +21,8 @@ name, phone := multiple("Alice", 1234567890)
 print(name, phone)
 
 ? Test 5: Underscore placeholder (can be declared multiple times)
-_ , value1 : multiple("Bob", 111)
-_ , value2 : multiple("Charlie", 222)
+_, value1 := multiple("Bob", 111)
+_, value2 := multiple("Charlie", 222)
 print(value1, value2)
 
 ? Test 6: Test z declaration and reassignment

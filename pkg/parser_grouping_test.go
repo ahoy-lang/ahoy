@@ -36,7 +36,7 @@ struct G:
   (has_dt, has_ev, has_sig): int
   (dtname, evname, fret): string
 $
-@ main ||:
+@ main || do
   g: G = G{}
 $
 `
@@ -72,7 +72,7 @@ struct F:
   (a, b, c): int = 0
   (x = 1.5, y = 2.5): float
 $
-@ main ||:
+@ main || do
   f: F = F{}
 $
 `
@@ -108,7 +108,7 @@ struct S:
   (#label = "x", #note = "y"): string
   (#mixed, local): float = 1.5
 $
-@ main ||:
+@ main || do
   s: S = S{local: 2.0}
 $
 `
@@ -138,7 +138,7 @@ func TestGroupedStructStaticFieldNeedsName(t *testing.T) {
 struct Bad:
   (#a, #): int = 1
 $
-@ main ||:
+@ main || do
   x: int = 1
 $
 `)
@@ -152,7 +152,7 @@ func TestGroupedStructFieldsRejectBareNameList(t *testing.T) {
 struct Bad:
   bname, state: string
 $
-@ main ||:
+@ main || do
   x: int = 1
 $
 `)
@@ -169,7 +169,7 @@ func TestGroupedStructFieldsIdentifierDefault(t *testing.T) {
 struct C:
   (a, b): int = TINT_WHITE
 $
-@ main ||:
+@ main || do
   c: C = C{}
 $
 `)
@@ -192,7 +192,7 @@ func TestGroupedTupleDefaultRejected(t *testing.T) {
 struct Bad:
   (a, b): int = (1, 2)
 $
-@ main ||:
+@ main || do
   x: int = 1
 $
 `)
@@ -206,7 +206,7 @@ func TestGroupedStructMixedDefaults(t *testing.T) {
 struct S:
   (a = 1, b, c = 2): int
 $
-@ main ||:
+@ main || do
   s: S = S{}
 $
 `)
@@ -233,7 +233,7 @@ func TestGroupedStructBaseAndOverrideDefaults(t *testing.T) {
 struct S:
   (a, b, c = 2): int = 3
 $
-@ main ||:
+@ main || do
   s: S = S{}
 $
 `)
@@ -253,10 +253,10 @@ $
 
 func TestGroupedParamsOutsideTypeAndDefaults(t *testing.T) {
 	src := `program p
-@ f |(a, b): string, (x, y): int = 3, (m = 1.0, n = 2.0): float| void:
+@ f |(a, b):string, (x, y):int = 3, (m = 1.0, n = 2.0):float| void do
   print(a)
 $
-@ main ||:
+@ main || do
   f("a", "b", 1, 2, 1.0, 2.0)
 $
 `
@@ -296,10 +296,10 @@ $
 
 func TestGroupedParamTupleDefaultRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ f |(a, b): int = (1, 2)| void:
+@ f |(a, b):int = (1, 2)| void do
   print(a)
 $
-@ main ||:
+@ main || do
   f(1, 2)
 $
 `)
@@ -310,10 +310,10 @@ $
 
 func TestGroupedParamMixedDefaultsRequireTrailingDefaults(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ f |(a = 1, b, c = 2): int| void:
+@ f |(a = 1, b, c = 2):int| void do
   print(a)
 $
-@ main ||:
+@ main || do
   f(1, 2)
 $
 `)
@@ -324,10 +324,10 @@ $
 
 func TestGroupedParamMixedDefaultsWithBase(t *testing.T) {
 	ast, errs := parseGroupingSource(t, `program p
-@ f |(a = 1, b, c = 2): int = 3| void:
+@ f |(a = 1, b, c = 2):int = 3| void do
   print(a)
 $
-@ main ||:
+@ main || do
   f()
 $
 `)
@@ -348,10 +348,10 @@ $
 
 func TestGroupedParamsLegacyInsideTypeIsRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ f |(a, b: int)| void:
+@ f |(a, b:int)| void do
   print(a)
 $
-@ main ||:
+@ main || do
   f(1, 2)
 $
 `)
@@ -386,7 +386,7 @@ func firstNodeOfType(n *ASTNode, nodeType NodeType) *ASTNode {
 
 func TestGroupedLocalDeclarationExpands(t *testing.T) {
 	ast, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (wx, wy, ws = 1.0, wrotx): float = 0.0
 $
 `)
@@ -426,7 +426,7 @@ $
 
 func TestGroupedLocalPerNameInitializers(t *testing.T) {
 	ast, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (a = 1, b = 2, c = 3): int
   (x, y, z = 2): int = 3
 $
@@ -471,7 +471,7 @@ $
 
 func TestGroupedLocalMissingInitializerRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (x = 1.0, y): float
 $
 `)
@@ -482,7 +482,7 @@ $
 
 func TestGroupedLocalNoInitializersRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (x, y): float
 $
 `)
@@ -493,7 +493,7 @@ $
 
 func TestGroupedLocalTupleInitializerRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (x, y): float = (1.0, 2.0)
 $
 `)
@@ -505,7 +505,7 @@ $
 func TestGroupedLocalOutsideFunctionRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
 (x, y): float = 0.0
-@ main ||:
+@ main || do
   print(eps)
 $
 `)
@@ -516,7 +516,7 @@ $
 
 func TestGroupedLocalDuplicateRejected(t *testing.T) {
 	_, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (a, a): int = 0
 $
 `)
@@ -527,7 +527,7 @@ $
 
 func TestGroupedLocalComplexTypes(t *testing.T) {
 	ast, errs := parseGroupingSource(t, `program p
-@ main ||:
+@ main || do
   (a, b): array[array[int]] = []
   (c, d): dict<string,int> = <"k": 1>
   (e, f): int* = null
@@ -563,10 +563,10 @@ $
 
 func TestGroupedLocalMultiReturnRejected(t *testing.T) {
 	_, errs := ParseLint(Tokenize(`program p
-@ two || int, int:
+@ two || int, int do
   return 1, 2
 $
-@ main ||:
+@ main || do
   (a, b): int = two()
 $
 `))

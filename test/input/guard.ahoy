@@ -7,12 +7,12 @@ struct Ext:
 	b: int
 $
 
-@ check :: |v:int| int:
+@ check |v:int| int do
 	guard v >= 0 else return -1 $
 	return v * 2
 $
 
-@ main ||:
+@ main || do
 	expected: []
 	a: check(5)
 	print(a)

@@ -23,7 +23,7 @@ func writeRegistryPackage(t *testing.T, dir, name, version string) {
 	if err := os.WriteFile(filepath.Join(pkgDir, "ahoy.toml"), []byte(manifest), 0644); err != nil {
 		t.Fatal(err)
 	}
-	src := fmt.Sprintf("program %s\n@ util || int:\n\treturn 1\n$\n", name)
+	src := fmt.Sprintf("program %s\n@ util || int do\n\treturn 1\n$\n", name)
 	if err := os.WriteFile(filepath.Join(pkgDir, "util.ahoy"), []byte(src), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ root = %q
 
 	// Mutating the registry copy must invalidate the lock.
 	src := filepath.Join(reg, "util", "1.2.0", "util.ahoy")
-	if err := os.WriteFile(src, []byte("program util\n@ util || int:\n\treturn 2\n$\n"), 0644); err != nil {
+	if err := os.WriteFile(src, []byte("program util\n@ util || int do\n\treturn 2\n$\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := validateLock(project, m, loaded); err == nil || !strings.Contains(err.Error(), "stale") {
@@ -130,7 +130,7 @@ func registryTarball(t *testing.T, name, version string) []byte {
 	tw := tar.NewWriter(gz)
 	files := map[string]string{
 		"ahoy.toml": fmt.Sprintf("[package]\nname = %q\nversion = %q\n", name, version),
-		"util.ahoy": fmt.Sprintf("program %s\n@ util || int:\n\treturn 1\n$\n", name),
+		"util.ahoy": fmt.Sprintf("program %s\n@ util || int do\n\treturn 1\n$\n", name),
 	}
 	for path, content := range files {
 		h := &tar.Header{Name: path, Mode: 0644, Size: int64(len(content))}

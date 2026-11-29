@@ -38,24 +38,24 @@ func TestFormatOptionsDefaults(t *testing.T) {
 }
 
 func TestFormatIndentsFunctionBody(t *testing.T) {
-	expectFormat(t, "function body", `@ greet ::|name:string|:
+	expectFormat(t, "function body", `@ greet |name:string| do
 ahoy("Hello")
 $
-`, `@ greet::|name: string|:
+`, `@ greet |name:string| do
   ahoy("Hello")
 $
 `)
 }
 
 func TestFormatIndentsNestedBlocks(t *testing.T) {
-	expectFormat(t, "nested", `@ check ::|num:int|:
+	expectFormat(t, "nested", `@ check |num:int| do
 if num > 0 then
 loop i:0 to num do
 ahoy(i)
 $
 $
 $
-`, `@ check::|num: int|:
+`, `@ check |num:int| do
   if num > 0 then
     loop i:0 to num do ahoy(i) $
   $
@@ -70,15 +70,15 @@ x: int
 y: float
 $
 contract C:
-f |x: int| int
+f |x:int| int
 $
 struct S:
 x: int
 $
-@ (self S) f |x: int| int:
+@ (self S) f |x:int| int do
 return self.x + x
 $
-@ main ||:
+@ main || do
 xs: array[int] = [1, 2, 3]
 v: view[int] = xs.view(0, 2)
 p: P = P.new()
@@ -90,13 +90,13 @@ struct:soa P:
   y: float
 $
 contract C:
-  f |x: int| int
+  f |x:int| int
 $
 struct S:
   x: int
 $
-@ (self S) f |x: int| int: return self.x + x $
-@ main ||:
+@ (self S) f |x:int| int do return self.x + x $
+@ main || do
   xs: array[int] = [1, 2, 3]
   v: view[int] = xs.view(0, 2)
   p: P = P.new()
@@ -106,56 +106,56 @@ $
 }
 
 func TestFormatGroupedParameters(t *testing.T) {
-	expectFormat(t, "grouped parameters", `@ draw |(p0,p1,p2:float),p3:int| void:
+	expectFormat(t, "grouped parameters", `@ draw |(p0,p1,p2:float),p3:int| void do
 print(p0)
 $
-@ sum |(a, b, c: int)| int:
+@ sum |(a, b, c:int)| int do
 return a + b + c
 $
-`, `@ draw |(p0, p1, p2): float, p3: int| void:
+`, `@ draw |(p0, p1, p2):float, p3:int| void do
   print(p0)
 $
-@ sum |(a, b, c): int| int: return a + b + c $
+@ sum |(a, b, c):int| int do return a + b + c $
 `)
 }
 
 func TestFormatKeepsFunctionTypeHeaderBodyIndented(t *testing.T) {
-	expectFormat(t, "function type signature", `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void, physics:fn|array[Node], int, float, Renderer| -> void| void:
+	expectFormat(t, "function type signature", `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void, physics:fn|array[Node], int, float, Renderer| -> void| void do
   loop i:0 to nodes.length do
     print(i)
   $
 $
-`, `@ attach |nodes:array[Node], ready: fn|array[Node], int| -> void, physics: fn|array[Node], int, float, Renderer| -> void| void:
+`, `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void, physics:fn|array[Node], int, float, Renderer| -> void| void do
   loop i:0 to nodes.length do print(i) $
 $
 `)
 }
 
 func TestFormatGroupsAdjacentFunctionParams(t *testing.T) {
-	expectFormat(t, "param groups", `@ node_textbox |name: string, text: string, w: float, h: float| void:
+	expectFormat(t, "param groups", `@ node_textbox |name:string, text:string, w:float, h:float| void do
   print(name)
 $
-`, `@ node_textbox |(name, text): string, (w, h): float| void:
+`, `@ node_textbox |(name, text):string, (w, h):float| void do
   print(name)
 $
 `)
 }
 
 func TestFormatGroupsFunctionParamDefaults(t *testing.T) {
-	expectFormat(t, "param default groups", `@ f |a: int = 0, b: int = 0, c: int = 1, d: int = 2| void:
+	expectFormat(t, "param default groups", `@ f |a:int = 0, b:int = 0, c:int = 1, d:int = 2| void do
   return
 $
-`, `@ f |(a, b, c = 1, d = 2): int = 0| void:
+`, `@ f |(a, b, c = 1, d = 2):int = 0| void do
   return
 $
 `)
 }
 
 func TestFormatGroupsFunctionParamSameDefault(t *testing.T) {
-	expectFormat(t, "param same default", `@ f |a: int = 0, b: int = 0| void:
+	expectFormat(t, "param same default", `@ f |a:int = 0, b:int = 0| void do
   return
 $
-`, `@ f |(a, b): int = 0| void:
+`, `@ f |(a, b):int = 0| void do
   return
 $
 `)
@@ -167,13 +167,13 @@ func TestFormatGroupsMixedDefaults(t *testing.T) {
   y: int
   z: int = 2
 $
-@ f |a: int, b: int = 3, c: int = 4| void:
+@ f |a:int, b:int = 3, c:int = 4| void do
   return
 $
 `, `struct S:
   (x = 1, y, z = 2): int
 $
-@ f |(a, b = 3, c = 4): int| void:
+@ f |(a, b = 3, c = 4):int| void do
   return
 $
 `)
@@ -290,7 +290,7 @@ $
 }
 
 func TestFormatIgnoresBlockSyntaxInComments(t *testing.T) {
-	expectFormat(t, "comment code sample", `? @ spin |x:int| void:
+	expectFormat(t, "comment code sample", `? @ spin |x:int| void do
 ?   x: 0
 ? $
 ? ---------------------------------------------------------------------------
@@ -299,7 +299,7 @@ enum:int Kind:
   0 plain
   1 sprite
 $
-`, `? @ spin |x:int| void:
+`, `? @ spin |x:int| void do
 ?   x: 0
 ? $
 ? ---------------------------------------------------------------------------
@@ -312,19 +312,19 @@ $
 }
 
 func TestFormatGroupsLocalZeroInitializers(t *testing.T) {
-	expectFormat(t, "local zero groups", `@ f ||:
+	expectFormat(t, "local zero groups", `@ f || do
   x: float = 0.0
   y: float = 0.0
   z: float = 0.0
 $
-`, `@ f ||:
+`, `@ f || do
   (x, y, z): float = 0.0
 $
 `)
 }
 
 func TestFormatDoesNotGroupLocalDistinctOrComputedValues(t *testing.T) {
-	expectFormat(t, "local distinct and computed stay separate", `@ f ||:
+	expectFormat(t, "local distinct and computed stay separate", `@ f || do
   x: float = 0.1
   y: float = 0.2
   w00: float = r00 * c00 + r01 * c10
@@ -333,7 +333,7 @@ func TestFormatDoesNotGroupLocalDistinctOrComputedValues(t *testing.T) {
   m01: float = 0.0
   m11: float = 1.0
 $
-`, `@ f ||:
+`, `@ f || do
   x: float = 0.1
   y: float = 0.2
   w00: float = r00 * c00 + r01 * c10
@@ -346,12 +346,12 @@ $
 }
 
 func TestFormatCanonicalisesManualLocalGroup(t *testing.T) {
-	expectFormat(t, "manual local group", `@ f ||:
+	expectFormat(t, "manual local group", `@ f || do
   (a = 1.0, b = 1.0, c = 2.0): float
   (x = 0.0, y = 0.0): float
   (p = 1, q = 2, r = 3): int
 $
-`, `@ f ||:
+`, `@ f || do
   (a, b, c = 2.0): float = 1.0
   (x, y): float = 0.0
   (p = 1, q = 2, r = 3): int
@@ -360,22 +360,22 @@ $
 }
 
 func TestFormatLocalGroupPreservesComment(t *testing.T) {
-	expectFormat(t, "local group comment", `@ f ||:
+	expectFormat(t, "local group comment", `@ f || do
   (a = 1.0, b = 1.0): float ? note
 $
-`, `@ f ||:
+`, `@ f || do
   (a, b): float = 1.0 ? note
 $
 `)
 }
 
 func TestFormatLocalGroupLeavesInvalidForms(t *testing.T) {
-	expectFormat(t, "invalid local groups unchanged", `@ f ||:
+	expectFormat(t, "invalid local groups unchanged", `@ f || do
   (a = 1.0, b): float
   (x, y): float = (1.0, 2.0)
   (m, n): float
 $
-`, `@ f ||:
+`, `@ f || do
   (a = 1.0, b): float
   (x, y): float = (1.0, 2.0)
   (m, n): float
@@ -409,7 +409,7 @@ $
 
 func TestFormatGroupedDeclarationsAreIdempotent(t *testing.T) {
 	inputs := []string{
-		"@ f |(a, b): int, (c, d): int = 3, (e = 1, f = 2): int| void:\n  return\n$\n",
+		"@ f |(a, b):int, (c, d):int = 3, (e = 1, f = 2):int| void do\n  return\n$\n",
 		"struct S:\n  (a, b): string\n  (c = 1, d = 2): int\n$\n",
 	}
 	for _, input := range inputs {
@@ -424,7 +424,7 @@ func TestFormatGroupedDeclarationsAreIdempotent(t *testing.T) {
 func TestFormatKeepsDollarAtOpeningLevel(t *testing.T) {
 	// Both single-statement blocks fit, so both inline and keep their body on
 	// the header line. Nested closers still sit at their opener's level.
-	expectFormat(t, "closers", `@ f ||:
+	expectFormat(t, "closers", `@ f || do
 if true then
 ahoy("a")
 $
@@ -432,7 +432,7 @@ loop i:0 to 1 do
 ahoy(i)
 $
 $
-`, `@ f ||:
+`, `@ f || do
   if true then ahoy("a") $
   loop i:0 to 1 do ahoy(i) $
 $
@@ -440,12 +440,12 @@ $
 }
 
 func TestFormatCollapsesShortSingleStatementIf(t *testing.T) {
-	expectFormat(t, "collapse if", `@ f ||:
+	expectFormat(t, "collapse if", `@ f || do
 if x > 0 then
 print("pos")
 $
 $
-`, `@ f ||:
+`, `@ f || do
   if x > 0 then print("pos") $
 $
 `)
@@ -453,7 +453,7 @@ $
 
 func TestFormatExpandsLongSingleStatementIf(t *testing.T) {
 	long := strings.Repeat("a", DefaultFormatMaxWidth)
-	input := "@ f ||:\nif x > 0 then\nprint|\"" + long + "\"|\n$\n$\n"
+	input := "@ f || do\nif x > 0 then\nprint|\"" + long + "\"|\n$\n$\n"
 	got := FormatSource(input)
 	if strings.Contains(got, "then print|") {
 		t.Errorf("a block longer than %d columns should not be joined:\n%s", DefaultFormatMaxWidth, got)
@@ -464,7 +464,7 @@ func TestFormatExpandsLongSingleStatementIf(t *testing.T) {
 }
 
 func TestFormatIfWidthBoundary(t *testing.T) {
-	input := `@ f ||:
+	input := `@ f || do
 if x > 0 then
 return 1
 $
@@ -491,12 +491,12 @@ $
 }
 
 func TestFormatCollapsesShortLoop(t *testing.T) {
-	expectFormat(t, "short loop", `@ f ||:
+	expectFormat(t, "short loop", `@ f || do
 loop i:0 to 2 do
 print(i)
 $
 $
-`, `@ f ||:
+`, `@ f || do
   loop i:0 to 2 do print(i) $
 $
 `)
@@ -504,7 +504,7 @@ $
 
 func TestFormatExpandsLongLoop(t *testing.T) {
 	long := strings.Repeat("a", DefaultFormatLoopMaxWidth)
-	input := "@ f ||:\nloop i:0 to 2 do\nprint|\"" + long + "\"|\n$\n$\n"
+	input := "@ f || do\nloop i:0 to 2 do\nprint|\"" + long + "\"|\n$\n$\n"
 	got := FormatSource(input)
 	if strings.Contains(got, "do print|") {
 		t.Errorf("a loop longer than %d columns should not be joined:\n%s", DefaultFormatLoopMaxWidth, got)
@@ -515,28 +515,28 @@ func TestFormatExpandsLongLoop(t *testing.T) {
 }
 
 func TestFormatCollapsesWhileAndUntilLoops(t *testing.T) {
-	expectFormat(t, "while loop", `@ f ||:
+	expectFormat(t, "while loop", `@ f || do
 loop while a do
 print(a)
 $
 $
-`, `@ f ||:
+`, `@ f || do
   loop while a do print(a) $
 $
 `)
-	expectFormat(t, "until loop", `@ f ||:
+	expectFormat(t, "until loop", `@ f || do
 loop until a do
 print(a)
 $
 $
-`, `@ f ||:
+`, `@ f || do
   loop until a do print(a) $
 $
 `)
 }
 
 func TestFormatLoopWidthIsConfigurable(t *testing.T) {
-	input := `@ f ||:
+	input := `@ f || do
 loop i:0 to 2 do
 print(i)
 $
@@ -558,13 +558,13 @@ $
 }
 
 func TestFormatDoesNotCollapseMultiLineIfBody(t *testing.T) {
-	expectFormat(t, "multi-line if body", `@ f ||:
+	expectFormat(t, "multi-line if body", `@ f || do
 if a then
 x: 1
 y: 2
 $
 $
-`, `@ f ||:
+`, `@ f || do
   if a then
     x: 1
     y: 2
@@ -575,7 +575,7 @@ $
 
 func TestFormatNeverCollapsesVoidFunctionWithBody(t *testing.T) {
 	// The parser rejects `void: print(a) $`, so the `$` stays on its own line.
-	got := FormatSource("@ f |a:int| void:\nprint(a)\n$\n")
+	got := FormatSource("@ f |a:int| void do\nprint(a)\n$\n")
 	if strings.Contains(got, "void: print(a) $") {
 		t.Errorf("a void function must not be collapsed with a trailing $:\n%s", got)
 	}
@@ -585,7 +585,7 @@ func TestFormatNeverCollapsesVoidFunctionWithBody(t *testing.T) {
 }
 
 func TestFormatKeepsSwitchCasesIndented(t *testing.T) {
-	expectFormat(t, "switch", `@ f ||:
+	expectFormat(t, "switch", `@ f || do
 switch x:
 on 1:
 print("one")
@@ -594,7 +594,7 @@ _:
 print("other")
 $
 $
-`, `@ f ||:
+`, `@ f || do
   switch x:
     on 1: print("one")
     on 2: print("two")
@@ -606,7 +606,7 @@ $
 
 func TestFormatCollapsesSwitchArmBodies(t *testing.T) {
 	expectFormat(t, "switch arms inline", `? Display names for the bone-joint picker and scene files.
-@ joint_type_name |t:int| string:
+@ joint_type_name |t:int| string do
 	switch t:
 		on BoneJoint.bone_hinge:
 			return "hinge";
@@ -622,7 +622,7 @@ func TestFormatCollapsesSwitchArmBodies(t *testing.T) {
 	$
 $
 `, `? Display names for the bone-joint picker and scene files.
-@ joint_type_name |t: int| string:
+@ joint_type_name |t:int| string do
   switch t:
     on BoneJoint.bone_hinge: return "hinge";
     on BoneJoint.bone_slider: return "slider";
@@ -639,7 +639,7 @@ func TestFormatExpandsLongSwitchArm(t *testing.T) {
 	long := strings.Repeat("a", DefaultFormatSwitchMaxWidth)
 
 	// Expanded input.
-	input := "@ f ||:\nswitch x:\non 5:\nreturn \"" + long + "\"\n$\n$\n"
+	input := "@ f || do\nswitch x do\non 5:\nreturn \"" + long + "\"\n$\n$\n"
 	got := FormatSource(input)
 	if strings.Contains(got, `on 5: return "`) {
 		t.Errorf("an arm longer than %d columns should not be joined:\n%s", DefaultFormatSwitchMaxWidth, got)
@@ -649,7 +649,7 @@ func TestFormatExpandsLongSwitchArm(t *testing.T) {
 	}
 
 	// The same arm written inline must expand to exactly the same shape.
-	inline := "@ f ||:\nswitch x:\non 5: return \"" + long + "\"\n$\n$\n"
+	inline := "@ f || do\nswitch x do\non 5: return \"" + long + "\"\n$\n$\n"
 	got = FormatSource(inline)
 	if strings.Contains(got, `on 5: return "`) {
 		t.Errorf("a long inline arm should be expanded:\n%s", got)
@@ -660,7 +660,7 @@ func TestFormatExpandsLongSwitchArm(t *testing.T) {
 }
 
 func TestFormatSwitchWidthIsConfigurable(t *testing.T) {
-	input := `@ f ||:
+	input := `@ f || do
 switch x:
 on 1:
 return "one"
@@ -683,14 +683,14 @@ $
 }
 
 func TestFormatKeepsMultiLineSwitchArm(t *testing.T) {
-	expectFormat(t, "multi-line arm", `@ f ||:
+	expectFormat(t, "multi-line arm", `@ f || do
 switch x:
 on 1:
 print("one")
 print("uno")
 $
 $
-`, `@ f ||:
+`, `@ f || do
   switch x:
     on 1:
       print("one")
@@ -702,13 +702,13 @@ $
 
 func TestFormatCollapsesSwitchArmStructLiteral(t *testing.T) {
 	// Colons inside a struct literal must not be mistaken for a declaration.
-	expectFormat(t, "arm struct literal", `@ f ||:
+	expectFormat(t, "arm struct literal", `@ f || do
 switch x:
 on 1:
 return Texture2D{id: 0, width: 0}
 $
 $
-`, `@ f ||:
+`, `@ f || do
   switch x:
     on 1: return Texture2D{id: 0, width: 0}
   $
@@ -719,13 +719,13 @@ $
 func TestFormatSwitchArmWithDeclarationStaysExpanded(t *testing.T) {
 	// Joining a declaration onto an arm header could change how the body is
 	// parsed, so the formatter keeps that arm expanded.
-	expectFormat(t, "arm declaration", `@ f ||:
+	expectFormat(t, "arm declaration", `@ f || do
 switch x:
 on 1:
 y: 2
 $
 $
-`, `@ f ||:
+`, `@ f || do
   switch x:
     on 1:
       y: 2
@@ -738,7 +738,7 @@ func TestFormatInlineEnumAndStructDoNotIndentFollowingCode(t *testing.T) {
 	expectFormat(t, "inline declarations", `program p
 enum Kind: RECT, SHAPE2D, BUTTON2D, LABEL
 struct Point: x:int, y:int
-@ main ||:
+@ main || do
 k: Kind = Kind.RECT
 p: Point = Point{x: 1, y: 2}
 print(p.x)
@@ -746,7 +746,7 @@ $
 `, `program p
 enum Kind: RECT, SHAPE2D, BUTTON2D, LABEL
 struct Point: x: int, y: int
-@ main ||:
+@ main || do
   k: Kind = Kind.RECT
   p: Point = Point{x: 1, y: 2}
   print(p.x)
@@ -755,7 +755,7 @@ $
 }
 
 func TestFormatWhenElse(t *testing.T) {
-	input := `@ pick || int:
+	input := `@ pick || int do
 when NEVER_DEFINED_XYZ then
 return 1
 $
@@ -763,7 +763,7 @@ else
 return 2
 $
 $
-@ main ||:
+@ main || do
 expected: []
 when NEVER_DEFINED_XYZ then
 print("defined path")
@@ -777,13 +777,13 @@ v: pick()
 print(v)
 $
 `
-	want := `@ pick || int:
+	want := `@ pick || int do
   when NEVER_DEFINED_XYZ then
     return 1
   $
   else return 2 $
 $
-@ main ||:
+@ main || do
   expected: []
   when NEVER_DEFINED_XYZ then
     print("defined path")
@@ -804,7 +804,7 @@ $
 }
 
 func TestFormatPerBranchCloserKeepsIfChain(t *testing.T) {
-	expectFormat(t, "per-branch elif closer", `@ f ||:
+	expectFormat(t, "per-branch elif closer", `@ f || do
   x: int = 1
   if x is 1 then
     x = 2
@@ -816,7 +816,7 @@ func TestFormatPerBranchCloserKeepsIfChain(t *testing.T) {
   $
   return
 $
-`, `@ f ||:
+`, `@ f || do
   x: int = 1
   if x is 1 then
     x = 2
@@ -828,7 +828,7 @@ $
 }
 
 func TestFormatWhenElseInsideIf(t *testing.T) {
-	want := `@ f |a: int| void:
+	want := `@ f |a:int| void do
   if a is 1 then
     when RELEASE then
       print(1)
@@ -838,7 +838,7 @@ func TestFormatWhenElseInsideIf(t *testing.T) {
   print(3)
 $
 `
-	input := `@ f |a: int| void:
+	input := `@ f |a:int| void do
   if a is 1 then
     when RELEASE then
       print(1)
@@ -857,7 +857,7 @@ $
 }
 
 func TestFormatPowerOperator(t *testing.T) {
-	expectFormat(t, "power", `@ main ||:
+	expectFormat(t, "power", `@ main || do
 print(2 ** 3)
 a: 2 ** 3
 print(2 ** 3 ** 2)
@@ -865,7 +865,7 @@ if 2 ** 3 > 7 then
 print("big")
 $
 $
-`, `@ main ||:
+`, `@ main || do
   print(2 ** 3)
   a: 2 ** 3
   print(2 ** 3 ** 2)
@@ -877,7 +877,7 @@ $
 func TestFormatNestedElseIsStable(t *testing.T) {
 	// Collapsing `else body $` closes the if-chain, so the statements after it
 	// must stay at the enclosing block's level on every format pass.
-	input := `@ main ||:
+	input := `@ main || do
 if a is 1 then
 if a is 3 then
 print("inner then")
@@ -896,7 +896,7 @@ print("after inner")
 $
 $
 `
-	want := `@ main ||:
+	want := `@ main || do
   if a is 1 then
     if a is 3 then print("inner then") $
   else print("outer else") $
@@ -916,7 +916,7 @@ $
 }
 
 func TestFormatElifStaysAtIfLevel(t *testing.T) {
-	input := `@ main ||:
+	input := `@ main || do
 if c is 1 then
 if c is 3 then
 print("inner then")
@@ -930,7 +930,7 @@ $
 expected.push("outer elif")
 $
 `
-	want := `@ main ||:
+	want := `@ main || do
   if c is 1 then
     if c is 3 then print("inner then") $
     print("outer then")
@@ -948,14 +948,14 @@ $
 
 func TestFormatKeepsElseAtIfLevel(t *testing.T) {
 	// `else` must not be indented past its `if`, and its short body joins.
-	expectFormat(t, "else", `@ f ||:
+	expectFormat(t, "else", `@ f || do
 if a then
 print("a")
 else
 print("b")
 $
 $
-`, `@ f ||:
+`, `@ f || do
   if a then
     print("a")
   else print("b") $
@@ -964,14 +964,14 @@ $
 }
 
 func TestFormatNormalisesSpacing(t *testing.T) {
-	expectFormat(t, "spacing", `@ f ||:
+	expectFormat(t, "spacing", `@ f || do
 x:1
 y : 2
 z: 3+4
 w: a,b
 count:array[int]= [1,2]
 $
-`, `@ f ||:
+`, `@ f || do
   x: 1
   y: 2
   z: 3 + 4
@@ -982,13 +982,13 @@ $
 }
 
 func TestFormatKeepsCompoundAssignments(t *testing.T) {
-	expectFormat(t, "compound", `@ f ||:
+	expectFormat(t, "compound", `@ f || do
 x: 0
 x += 1
 x -= 2
 x *= 3
 $
-`, `@ f ||:
+`, `@ f || do
   x: 0
   x += 1
   x -= 2
@@ -998,7 +998,7 @@ $
 }
 
 func TestFormatWritesLoopCounterWithoutSpace(t *testing.T) {
-	got := FormatSource("@ f ||:\nloop i:0 to 2 do\nprint(i)\n$\n$\n")
+	got := FormatSource("@ f || do\nloop i:0 to 2 do\nprint(i)\n$\n$\n")
 	if !strings.Contains(got, "loop i:0 to 2 do") {
 		t.Errorf("a loop counter keeps its colon tight, got:\n%s", got)
 	}
@@ -1006,12 +1006,12 @@ func TestFormatWritesLoopCounterWithoutSpace(t *testing.T) {
 
 func TestFormatPreservesComments(t *testing.T) {
 	expectFormat(t, "comments", `? leading comment
-@ f ||:
+@ f || do
 ? inside the body
 x: 1 ? trailing
 $
 `, `? leading comment
-@ f ||:
+@ f || do
   ? inside the body
   x: 1 ? trailing
 $
@@ -1019,7 +1019,7 @@ $
 }
 
 func TestFormatCollapsesBlankRuns(t *testing.T) {
-	expectFormat(t, "blank lines", `@ f ||:
+	expectFormat(t, "blank lines", `@ f || do
 
 
 x: 1
@@ -1030,7 +1030,7 @@ y: 2
 
 
 $
-`, `@ f ||:
+`, `@ f || do
 
   x: 1
 
@@ -1040,11 +1040,11 @@ $
 }
 
 func TestFormatDropsLeadingAndTrailingBlankLines(t *testing.T) {
-	expectFormat(t, "edges", "\n\n@ f ||:\n  x: 1\n$\n\n\n", "@ f ||:\n  x: 1\n$\n")
+	expectFormat(t, "edges", "\n\n@ f || do\n  x: 1\n$\n\n\n", "@ f || do\n  x: 1\n$\n")
 }
 
 func TestFormatConvertsTabs(t *testing.T) {
-	got := FormatSource("@ f ||:\n\tx: 1\n$\n")
+	got := FormatSource("@ f || do\n\tx: 1\n$\n")
 	if strings.Contains(got, "\t") {
 		t.Errorf("tabs must be replaced by spaces, got %q", got)
 	}
@@ -1054,7 +1054,7 @@ func TestFormatConvertsTabs(t *testing.T) {
 }
 
 func TestFormatEndsWithSingleNewline(t *testing.T) {
-	got := FormatSource("@ f ||:\n  x: 1\n$")
+	got := FormatSource("@ f || do\n  x: 1\n$")
 	if !strings.HasSuffix(got, "$\n") || strings.HasSuffix(got, "\n\n") {
 		t.Errorf("expected exactly one trailing newline, got %q", got)
 	}
@@ -1062,14 +1062,14 @@ func TestFormatEndsWithSingleNewline(t *testing.T) {
 
 func TestFormatIsIdempotent(t *testing.T) {
 	inputs := []string{
-		"@ f ||:\nif a then\nprint(1)\n$\n$\n",
-		"@ f ||:\nswitch x:\non 1:\nprint(1)\n$\n$\n",
-		"? c\n@ f ||:\nx:1\nloop i:0 to 2 do\nprint(i)\n$\n$\n",
-		"@ f |a:int| void:\nprint(a)\n$\n",
-		"@ f ||:\nx += 1\ny:array[int]= [1,2]\n$\n",
-		"@ get_texture || Texture2D:\nif index < 0 or index >= textures.length then\nreturn Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}\n$\n$\n",
-		"@ joint_type_name |t:int| string:\n\tswitch t:\n\t\ton BoneJoint.bone_hinge:\n\t\t\treturn \"hinge\";\n\t\t_: return \"fixed\";\n\t$\n$\n",
-		"@ f ||:\nloop i:0 to 2 do print(i) $\n$\n",
+		"@ f || do\nif a then\nprint(1)\n$\n$\n",
+		"@ f || do\nswitch x do\non 1:\nprint(1)\n$\n$\n",
+		"? c\n@ f || do\nx:1\nloop i:0 to 2 do\nprint(i)\n$\n$\n",
+		"@ f |a:int| void do\nprint(a)\n$\n",
+		"@ f || do\nx += 1\ny do array[int]= [1,2]\n$\n",
+		"@ get_texture || Texture2D do\nif index < 0 or index >= textures.length then\nreturn Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}\n$\n$\n",
+		"@ joint_type_name |t:int| string do\n\tswitch t do\n\t\ton BoneJoint.bone_hinge:\n\t\t\treturn \"hinge\";\n\t\t_: return \"fixed\";\n\t$\n$\n",
+		"@ f || do\nloop i:0 to 2 do print(i) $\n$\n",
 	}
 	for _, input := range inputs {
 		once := FormatSource(input)
@@ -1082,7 +1082,7 @@ func TestFormatIsIdempotent(t *testing.T) {
 
 func TestFormatKeepsStringsIntact(t *testing.T) {
 	// Spacing rules must not reach inside string literals.
-	got := FormatSource("@ f ||:\n  a: \"x  ,  y\"\n  b: f\"{a}+{a}\"\n$\n")
+	got := FormatSource("@ f || do\n  a: \"x  ,  y\"\n  b: f\"{a}+{a}\"\n$\n")
 	if !strings.Contains(got, `"x  ,  y"`) {
 		t.Errorf("a string literal was rewritten, got:\n%s", got)
 	}
@@ -1092,7 +1092,7 @@ func TestFormatKeepsStringsIntact(t *testing.T) {
 }
 
 func TestFormatKeepsCommentTextIntact(t *testing.T) {
-	got := FormatSource("@ f ||:\n  ? keep   this   spacing\n$\n")
+	got := FormatSource("@ f || do\n  ? keep   this   spacing\n$\n")
 	if !strings.Contains(got, "? keep   this   spacing") {
 		t.Errorf("comment text was rewritten, got:\n%s", got)
 	}
@@ -1104,23 +1104,23 @@ contract C:
 note || string:
 return "default"
 $
-value |x: int| int:
+value |x:int| int:
 return x
 $
 $
-@ main ||:
+@ main || do
 c: C
 $
 `, `program p
 contract C:
-  note || string:
+  note || string do
     return "default"
   $
-  value |x: int| int:
+  value |x:int| int do
     return x
   $
 $
-@ main ||:
+@ main || do
   c: C
 $
 `)
@@ -1131,14 +1131,14 @@ func TestFormatPointerReceiver(t *testing.T) {
 struct Counter:
 n: int
 $
-@ (c Counter*) inc || void:
+@ (c Counter*) inc || void do
 c.n = c.n + 1
 $
 `, `program p
 struct Counter:
   n: int
 $
-@ (c Counter*) inc || void:
+@ (c Counter*) inc || void do
   c.n = c.n + 1
 $
 `)
@@ -1146,19 +1146,19 @@ $
 
 func TestFormatUserIfExample(t *testing.T) {
 	// The inline form is 117 columns at this indentation, under the 120 limit.
-	expectFormat(t, "user if example", `@ get_texture || Texture2D:
+	expectFormat(t, "user if example", `@ get_texture || Texture2D do
 	if index < 0 or index >= textures.length then
 		return Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}
 	$
 $
-`, `@ get_texture || Texture2D:
+`, `@ get_texture || Texture2D do
   if index < 0 or index >= textures.length then return Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0} $
 $
 `)
 }
 
 func TestFormatPreservesSemicolonInInlinedBody(t *testing.T) {
-	got := FormatSource("@ f ||:\nswitch x:\non 1:\nreturn \"one\";\n$\n$\n")
+	got := FormatSource("@ f || do\nswitch x do\non 1:\nreturn \"one\";\n$\n$\n")
 	if !strings.Contains(got, `on 1: return "one";`) {
 		t.Errorf("the body's semicolon should be preserved, got:\n%s", got)
 	}
@@ -1167,7 +1167,7 @@ func TestFormatPreservesSemicolonInInlinedBody(t *testing.T) {
 func TestFormatCustomIndent(t *testing.T) {
 	options := DefaultFormatOptions()
 	options.Indent = "    "
-	got := FormatSourceWithOptions("@ f ||:\n\tif a then\n\t\treturn 1\n\t$\n$\n", options)
+	got := FormatSourceWithOptions("@ f || do\n\tif a then\n\t\treturn 1\n\t$\n$\n", options)
 	if !strings.Contains(got, "    if a then return 1 $") {
 		t.Errorf("custom indent was not used, got:\n%s", got)
 	}

@@ -14,7 +14,7 @@ struct Ext:
 	b: int
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	e: Ext = Ext{a: 1.5, b: 2}

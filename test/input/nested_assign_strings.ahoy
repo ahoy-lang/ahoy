@@ -14,7 +14,7 @@ struct Item:
 	value: int
 $
 
-@ bump_all |items:array[Item], amount:int| int:
+@ bump_all |items:array[Item], amount:int| int do
 	? a parameter whose name is also a local in another function used to be
 	? typed from that other function (the push then failed to compile)
 	loop i:0 to items.length do
@@ -25,7 +25,7 @@ $
 	return items.length
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	? assignment to an outer variable from inside loop -> if used to emit a

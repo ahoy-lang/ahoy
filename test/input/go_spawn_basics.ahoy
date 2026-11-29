@@ -3,13 +3,13 @@ program go_spawn_basics
 ? Two tasks fill independent arrays, then an explicit ahoy_wait() joins
 ? them. Both results are visible and exact; this is the core GO-1 case.
 
-@ fill |a:array[int], base:int| void:
+@ fill |a:array[int], base:int| void do
 	loop i:0 to 50 do
 		a[i] = base + i
 	$
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	a: array[int] = []

@@ -1,14 +1,14 @@
-? Test function with :: syntax
-@ add:: |(x, y): int| int, int: return x + y, x $
+? Test function with do syntax
+@ add |(x, y):int| 2*int do return x + y, x $
 x_input: 10; y_input: 20
-_, _ = add(x_input, y_input)
+_, _ := add(x_input, y_input)
 
 world: "World"
 name: "Alice"
-@ greet:: |(name, world): string| string: return f"Hello {name}" $
+@ greet |(name, world):string| string do return f"Hello {name}" $
 greeted: greet(world, name)
 
-@ duplicate_params |line: string| void:
+@ duplicate_params |line:string| void do
   print("no return")
 $
 

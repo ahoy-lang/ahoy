@@ -151,7 +151,7 @@ xs.index_of|v|          first index whose slot equals v, else -1 (slot
                         identity, like has; compare strings by value
                         with find_index|it: it is "x"| instead)
 xs.reduce|init, f|      left fold over int slots: f(acc, el), e.g.
-                        xs.reduce|0, (acc:int, v:int): acc + v|
+                        xs.reduce(0, (acc:int, v:int) do acc + v)
 xs.insert|i, v|         shift right and store (grows like push); same array
 xs.join|sep|            concatenate the string slots with sep between
 xs.append|v|            alias of push

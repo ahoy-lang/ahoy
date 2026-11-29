@@ -13,12 +13,12 @@ import (
 // should report the Ahoy source file and line it came from. Both are user-visible
 // parts of source-level debugging, so they are verified together here.
 const debugProbeSource = `program dbgprobe
-@ deep |xs:array[int], i:int| int:
+@ deep |xs:array[int], i:int| int do
     v: int = xs[i]
     return v
 $
 
-@ main ||:
+@ main || do
     xs: array[int] = [1, 2, 3]
     bad: int = deep(xs, 9)
     print(bad)

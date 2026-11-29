@@ -11,11 +11,11 @@ struct Card:
 	attack: int
 $
 
-@ add_card |db:array[Card], n:string, a:int| void:
+@ add_card |db:array[Card], n:string, a:int| void do
 	db.push(Card{name: n, attack: a})
 $
 
-@ main ||:
+@ main || do
 	expected: []
 
 	db: array[Card] = []
