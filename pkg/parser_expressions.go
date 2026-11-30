@@ -976,9 +976,6 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			// Also check declaredVars (for variables declared with = or :=)
 			if !exists {
 				if _, ok := p.declaredVars[varName]; ok {
-					for k, v := range p.declaredVars {
-						fmt.Printf("  - %s at line %d\n", k, v)
-					}
 					// Variable was declared, get its type
 					if t, ok := p.variableTypes[varName]; ok {
 						existingType = t
@@ -1397,9 +1394,13 @@ func (p *Parser) parseBlock() *ASTNode {
 			p.advance()
 			continue
 		}
+		oldPos := p.pos
 		stmt := p.parseStatement()
 		if stmt != nil {
 			block.Children = append(block.Children, stmt)
+		}
+		if p.pos == oldPos && p.current().Type != TOKEN_EOF {
+			p.advance()
 		}
 	}
 
@@ -1517,7 +1518,7 @@ func (p *Parser) parseBlockUntilEnd(constructName string, startLine int) *ASTNod
 		pendingDedent = false
 
 		// Safety check: if position hasn't advanced, force advance to prevent infinite loop
-		if p.pos == oldPos && p.current().Type != TOKEN_EOF && p.current().Type == TOKEN_END {
+		if p.pos == oldPos && p.current().Type != TOKEN_EOF {
 			p.advance()
 		}
 	}

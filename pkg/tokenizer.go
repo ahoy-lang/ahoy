@@ -201,8 +201,19 @@ var keywords = map[string]TokenType{
 	"error":    TOKEN_STRING_TYPE,
 }
 
-// Tokenize converts source code into tokens
+// Tokenize converts source code into tokens. Library callers that need lexical
+// diagnostics should use TokenizeWithDiagnostics; Tokenize intentionally keeps
+// the historical signature and simply discards them.
 func Tokenize(input string) []Token {
+	tokens, _ := TokenizeWithDiagnostics(input)
+	return tokens
+}
+
+// TokenizeWithDiagnostics tokenizes source without writing to stdout. Stdout is
+// the LSP transport when this package is embedded in a language server, so
+// lexical problems must be returned as data rather than printed.
+func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
+	var lexicalErrors []ParseError
 	lineCount := strings.Count(input, "\n") + 1
 	// Pre-allocate the token slice. Bell's engine+demos measure ~7.5 tokens
 	// per non-empty line; 20/line over-allocated by ~2.7x (34MB vs 12MB for
@@ -570,7 +581,11 @@ func Tokenize(input string) []Token {
 				}
 			// Remove TOKEN_QUESTION case - now handled as comment marker above
 			default:
-				fmt.Printf("Unknown character: %c at line %d, column %d\n", content[i], lineNum+1, i+1)
+				lexicalErrors = append(lexicalErrors, ParseError{
+					Message: fmt.Sprintf("Unknown character %q at line %d, column %d", content[i], lineNum+1, i+1),
+					Line:    lineNum + 1,
+					Column:  i + 1,
+				})
 			}
 			i++
 		}
@@ -586,7 +601,7 @@ func Tokenize(input string) []Token {
 	}
 
 	tokens = append(tokens, Token{Type: TOKEN_EOF})
-	return tokens
+	return tokens, lexicalErrors
 }
 
 // trimLineSpace trims the ASCII whitespace that can appear around a source

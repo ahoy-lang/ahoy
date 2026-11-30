@@ -1,6 +1,7 @@
 package ahoy
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -498,6 +499,11 @@ type Parser struct {
 	lastFuncName      string
 	lastFuncStartLine int
 	lastFuncCloseLine int
+
+	// parseCtx is optional. Embedded tools such as the LSP use it to abandon a
+	// superseded or over-budget parse without leaving a goroutine spinning.
+	parseCtx   context.Context
+	budgetTick uint64
 }
 
 // astChunk is one fixed-size block of AST nodes. Nodes are allocated from a
@@ -514,6 +520,7 @@ const astChunkSize = 1024
 // The parser creates hundreds of thousands of nodes on a large program; one
 // heap object per node was a large share of parse allocations and GC work.
 func (p *Parser) newNode(n ASTNode) *ASTNode {
+	p.checkParseBudget()
 	if p.astChunk == nil || p.astChunk.used == len(p.astChunk.nodes) {
 		c := &astChunk{nodes: make([]ASTNode, astChunkSize)}
 		if p.recycleAST {
@@ -535,6 +542,7 @@ func (p *Parser) newNode(n ASTNode) *ASTNode {
 // live in lint.go.
 
 func (p *Parser) current() Token {
+	p.checkParseBudget()
 	if p.pos >= len(p.tokens) {
 		return Token{Type: TOKEN_EOF}
 	}

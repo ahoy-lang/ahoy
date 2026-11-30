@@ -1,6 +1,9 @@
 package ahoy
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // lintASTChunkPool recycles node storage for validation parses whose AST is
 // discarded immediately after checking. Public parse entry points never put
@@ -119,11 +122,35 @@ func ParseWithPath(tokens []Token, sourceFilePath string) *ASTNode {
 // names from imported files would otherwise be reported as undefined, and
 // generating those suggestions is expensive.
 func ParseSyntaxWithPath(tokens []Token, sourceFilePath string) (*ASTNode, []ParseError) {
+	return ParseSyntaxWithPathContext(context.Background(), tokens, sourceFilePath)
+}
+
+// ParseSyntaxWithPathContext is the cancellable syntax-only entry point used
+// by long-lived editor tools. Cancellation is reported as a parse diagnostic
+// and a nil AST; callers can also inspect their context's Err.
+func ParseSyntaxWithPathContext(ctx context.Context, tokens []Token, sourceFilePath string) (ast *ASTNode, diagnostics []ParseError) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parser := newParser(tokens, sourceFilePath, true)
-	ast := parser.parseProgram()
+	parser.parseCtx = ctx
+	defer func() {
+		if r := recover(); r != nil {
+			if cancelled, ok := r.(parseCancellation); ok {
+				ast = nil
+				diagnostics = append(parser.Errors, ParseError{Message: "Parsing cancelled: " + cancelled.err.Error(), Line: 1, Column: 1})
+				return
+			}
+			panic(r)
+		}
+	}()
+	parser.checkParseBudgetNow()
+	ast = parser.parseProgram()
+	parser.checkParseBudgetNow()
 	stampErrorFiles(parser.Errors, sourceFilePath)
 	stampNodeFiles(ast, sourceFilePath)
-	return ast, parser.Errors
+	diagnostics = parser.Errors
+	return ast, diagnostics
 }
 
 func ParseLint(tokens []Token) (*ASTNode, []ParseError) {
@@ -131,7 +158,11 @@ func ParseLint(tokens []Token) (*ASTNode, []ParseError) {
 }
 
 func ParseLintWithPath(tokens []Token, sourceFilePath string) (*ASTNode, []ParseError) {
-	return parseLint(tokens, sourceFilePath, nil, nil)
+	return ParseLintWithPathContext(context.Background(), tokens, sourceFilePath)
+}
+
+func ParseLintWithPathContext(ctx context.Context, tokens []Token, sourceFilePath string) (*ASTNode, []ParseError) {
+	return parseLintContext(ctx, tokens, sourceFilePath, nil, nil)
 }
 
 // ParseLintWithPathInProgram is ParseLintWithPath for a file that belongs to a
@@ -149,17 +180,29 @@ func ParseLintWithPathInProgram(tokens []Token, sourceFilePath string, programNa
 // function-valued struct field called from another file) looks undefined even
 // though code generation merges the whole package. nil means "only this file".
 func ParseLintWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
-	return parseLintTypes(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+	return ParseLintWithPathInProgramTypesContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+}
+
+func ParseLintWithPathInProgramTypesContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
+	return parseLintTypesContext(ctx, tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
 }
 
 // parseLint builds a validation parser, parses, runs the semantic checks, and
 // stamps the source file onto the resulting diagnostics.
 func parseLint(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry) (*ASTNode, []ParseError) {
-	return parseLintTypes(tokens, sourceFilePath, programNames, programMethods, nil, nil)
+	return parseLintContext(context.Background(), tokens, sourceFilePath, programNames, programMethods)
+}
+
+func parseLintContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry) (*ASTNode, []ParseError) {
+	return parseLintTypesContext(ctx, tokens, sourceFilePath, programNames, programMethods, nil, nil)
 }
 
 func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
-	return parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, false)
+	return parseLintTypesContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+}
+
+func parseLintTypesContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
+	return parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, false, ctx)
 }
 
 // ValidateSemanticsWithPathInProgramTypes runs the same parse and semantic
@@ -168,13 +211,27 @@ func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string
 // diagnostics; reusing node chunks avoids allocating and GC'ing a second full
 // AST for every source file on cold builds.
 func ValidateSemanticsWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) []ParseError {
-	_, diagnostics := parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, true)
+	_, diagnostics := parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, true, context.Background())
 	return diagnostics
 }
 
-func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, recycleAST bool) (*ASTNode, []ParseError) {
+func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, recycleAST bool, ctx context.Context) (ast *ASTNode, diagnostics []ParseError) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parser := newParser(tokens, sourceFilePath, true)
+	parser.parseCtx = ctx
 	parser.recycleAST = recycleAST
+	defer func() {
+		if r := recover(); r != nil {
+			if cancelled, ok := r.(parseCancellation); ok {
+				ast = nil
+				diagnostics = append(parser.Errors, ParseError{Message: "Parsing cancelled: " + cancelled.err.Error(), Line: 1, Column: 1})
+				return
+			}
+			panic(r)
+		}
+	}()
 	if recycleAST {
 		defer recycleLintParserAST(parser)
 	}
@@ -184,7 +241,8 @@ func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames 
 			parser.programNames[name] = true
 		}
 	}
-	ast := parser.parseProgram()
+	parser.checkParseBudgetNow()
+	ast = parser.parseProgram()
 	// Seed the sibling files' type tables. Local declarations win so a file's
 	// own diagnostics still point at the right definition.
 	for name, def := range programStructs {
@@ -198,7 +256,9 @@ func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames 
 		}
 	}
 	parser.checkSemantics(ast, programNames, programMethods)
+	parser.checkParseBudgetNow()
 	stampErrorFiles(parser.Errors, sourceFilePath)
 	stampNodeFiles(ast, sourceFilePath)
-	return ast, parser.Errors
+	diagnostics = parser.Errors
+	return ast, diagnostics
 }

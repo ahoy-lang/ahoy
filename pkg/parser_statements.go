@@ -1703,10 +1703,14 @@ func (p *Parser) parseSwitchCaseBlock(startLine int) *ASTNode {
 			continue
 		}
 
-		// Parse statement
+		// Parse statement and guarantee forward progress on malformed input.
+		oldPos := p.pos
 		stmt := p.parseStatement()
 		if stmt != nil {
 			block.Children = append(block.Children, stmt)
+		}
+		if p.pos == oldPos && p.current().Type != TOKEN_EOF {
+			p.advance()
 		}
 	}
 
@@ -2759,9 +2763,13 @@ func (p *Parser) parseLabelDeclaration() *ASTNode {
 			p.advance()
 			continue
 		}
+		oldPos := p.pos
 		stmt := p.parseStatement()
 		if stmt != nil {
 			block.Children = append(block.Children, stmt)
+		}
+		if p.pos == oldPos && p.current().Type != TOKEN_EOF {
+			p.advance()
 		}
 	}
 
