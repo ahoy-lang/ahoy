@@ -45,13 +45,6 @@ func runTypedIRSEABackend(ast *ahoy.ASTNode, sourceFile string, packageASTs []*a
 	if cCode == "" {
 		return fmt.Errorf("typed IR emitted an empty translation unit")
 	}
-	// Sea skips most system headers and does not yet model every type from
-	// imported project headers. Fail explicitly instead of surfacing an opaque
-	// parser error from inside the C compiler.
-	if strings.Contains(cCode, "#include \"") {
-		return fmt.Errorf("typed-ir-backend=sea does not support programs with imported C headers yet; use -typed-ir-backend c11")
-	}
-
 	outputDir := typedIROutputDir(sourceFile, outputOverride)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return err
@@ -76,7 +69,15 @@ func runTypedIRSEABackend(ast *ahoy.ASTNode, sourceFile string, packageASTs []*a
 		HeaderCache:     os.Getenv("SEA_NO_HEADER_CACHE") == "",
 		ProgressFile:    os.Getenv("SEA_PROGRESS_FILE"),
 		NoDefaultRaylib: true,
-		IncludePaths:    seaIncludePaths(filepath.Dir(sourceFile)),
+		IncludePaths:    seaIncludePaths(sourceFile),
+		Libraries:       seaLibraries(sourceFile),
+	}
+	// The C11 emitter writes quoted includes relative to the home directory,
+	// not to the virtual unity path. Sea resolves quoted includes relative to
+	// SourceFile, so rewrite them to absolute paths it can always find.
+	cCode = resolveSeaIncludes(cCode, sourceFile)
+	if dump := os.Getenv("AHOY_SEA_DUMP_C"); dump != "" {
+		_ = os.WriteFile(dump, []byte(cCode), 0o644)
 	}
 	if err := sea.CompileToExecutable(cCode, exe, opts); err != nil {
 		return fmt.Errorf("sea: %w", err)
@@ -90,18 +91,131 @@ func runTypedIRSEABackend(ast *ahoy.ASTNode, sourceFile string, packageASTs []*a
 	return cmd.Run()
 }
 
-// seaIncludePaths mirrors the include roots the Sea CLI uses for Bell builds,
-// resolved relative to the Ahoy source directory so -sea stays self-contained.
-func seaIncludePaths(sourceDir string) []string {
-	paths := []string{sourceDir}
-	for _, p := range []string{
-		"repos",
-		"repos/raylib/src",
-		"repos/box2d/include",
-		"repos/box3d/include",
-		"repos/SDL3/include",
-	} {
-		paths = append(paths, filepath.Join(sourceDir, p))
+// seaIncludePaths returns include roots for the Ahoy project containing
+// sourceFile. Both quoted and angle includes in generated C depend on them.
+func seaIncludePaths(sourceFile string) []string {
+	abs, err := filepath.Abs(sourceFile)
+	if err != nil {
+		abs = sourceFile
 	}
-	return paths
+	dir := filepath.Dir(abs)
+	home, _ := os.UserHomeDir()
+	candidates := []string{dir}
+	for i := 0; i < 3; i++ {
+		dir = filepath.Dir(dir)
+		candidates = append(candidates, dir)
+	}
+	for _, root := range candidates {
+		for _, sub := range []string{
+			"repos", "repos/raylib/src", "repos/box2d/include",
+			"repos/box3d/include", "repos/SDL3/include",
+			"ahoy/repos/raylib/src", "ahoy/repos/box2d/include",
+			"ahoy/repos/box3d/include", "ahoy/repos/SDL3/include",
+		} {
+			candidates = append(candidates, filepath.Join(root, sub))
+		}
+	}
+	if home != "" {
+		candidates = append(candidates, home)
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, p := range candidates {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// seaLibraries returns the static libraries Bell's generated C links against.
+// Missing optional libraries are skipped so self-contained programs still
+// build without the engine checkout.
+func seaLibraries(sourceFile string) []string {
+	abs, _ := filepath.Abs(sourceFile)
+	dir := filepath.Dir(abs)
+	roots := []string{dir}
+	for i := 0; i < 3; i++ {
+		dir = filepath.Dir(dir)
+		roots = append(roots, dir)
+	}
+	libs := []string{}
+	appendIfExists := func(paths ...string) {
+		for _, p := range paths {
+			if _, err := os.Stat(p); err == nil {
+				libs = append(libs, p)
+				return
+			}
+		}
+	}
+	for _, rel := range []string{
+		"repos/raylib/src/libraylib.a",
+		"ahoy/repos/raylib/src/libraylib.a",
+		"repos/SDL3/build/libSDL3.a",
+		"repos/box2d/lib/linux/libbox2d.a",
+		"repos/box3d/lib/linux/libbox3d.a",
+	} {
+		for _, base := range roots {
+			appendIfExists(filepath.Join(base, rel))
+		}
+	}
+	return append(libs, "-lm", "-lpthread", "-ldl", "-lrt", "-lX11", "-lXext", "-lXrandr", "-lXcursor", "-lXi", "-lXinerama", "-lXxf86vm", "-lXfixes")
+}
+
+// resolveSeaIncludes normalizes quoted #include paths to absolute paths and
+// removes duplicate include lines. The typed-IR emitter may write either a
+// path relative to the home root or an already-absolute path depending on
+// whether the translation unit came from the emitter cache.
+func resolveSeaIncludes(src, sourceFile string) string {
+	lines := strings.Split(src, "\n")
+	abs, _ := filepath.Abs(sourceFile)
+	bases := []string{"/"}
+	if home, err := os.UserHomeDir(); err == nil {
+		bases = append([]string{home}, bases...)
+	}
+	bases = append(bases, filepath.Dir(abs))
+	seen := map[string]bool{}
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if !strings.HasPrefix(trim, "#include") {
+			kept = append(kept, line)
+			continue
+		}
+		key := trim
+		if strings.HasPrefix(trim, "#include \"") && strings.HasSuffix(trim, "\"") {
+			path := strings.TrimSuffix(strings.TrimPrefix(trim, "#include \""), "\"")
+			if filepath.IsAbs(path) {
+				key = filepath.Clean(path)
+			} else {
+				candidate := path
+				for strings.HasPrefix(candidate, "../") {
+					candidate = strings.TrimPrefix(candidate, "../")
+				}
+				for _, base := range bases {
+					for _, try := range []string{filepath.Join(base, candidate), filepath.Join(base, path)} {
+						if _, err := os.Stat(try); err == nil {
+							candidate = try
+							break
+						}
+					}
+					if filepath.IsAbs(candidate) {
+						break
+					}
+				}
+				if filepath.IsAbs(candidate) {
+					key = filepath.Clean(candidate)
+					line = "#include \"" + key + "\""
+				}
+			}
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
