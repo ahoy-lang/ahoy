@@ -87,6 +87,13 @@ lowered, optimized and verified `Program`:
   short-circuit logic). Unsupported IR constructs fail with a source-positioned
   error. With `-r` the compiler emits `<program>.ll`, builds it with
   `clang -O0`, and runs it.
+- `sea` — a native executable produced by importing `ahoy-sea-compiler` as a Go
+  library. The typed-IR C11 translation unit is emitted in memory and compiled
+  in-process by Sea's single-pass backend; no `.c` file or `ccompiler` subprocess
+  is involved. This is opt-in (`-typed-ir -typed-ir-backend sea`), targets
+  Linux/ELF, and currently requires self-contained programs: imported C headers
+  fail with an explicit message instead of an opaque parser error. TCC remains
+  the embedded default compiler for all other builds.
 - `wasm` — a WebAssembly binary for the scalar subset (integers, floats, bools,
   locals, calls, branches, loops, defer and print). The compiler writes
   `<program>.wasm` plus a small Node runner providing the print imports; `-r`

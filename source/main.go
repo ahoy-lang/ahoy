@@ -1693,7 +1693,7 @@ func main() {
 	coldReloadFlag := flag.Bool("coldreload", false, "Enable cold reload (auto-recompile and restart on file changes) - development only")
 	singleTUFlag := flag.Bool("single-tu", false, "Force single-translation-unit codegen (legacy fallback)")
 	typedIRFlag := flag.Bool("typed-ir", false, "Use the experimental typed-IR -> portable C11 backend (legacy codegen remains the default)")
-	typedIRBackendFlag := flag.String("typed-ir-backend", "c11", "Typed IR emitter: c11 (default) or llvm-ir (scalar subset, needs clang)")
+	typedIRBackendFlag := flag.String("typed-ir-backend", "c11", "Typed IR backend: c11 (default), llvm-ir, wasm, or sea (native, Linux/ELF)")
 	outputNameFlag := flag.String("o", "", "Override output executable name (default: input file basename)")
 	outputDirFlag := flag.String("output-dir", "", "Directory for generated C/header files (default: output)")
 	arenaRoutingFlag := flag.String("arena-routing", "off", "Arena routing level: off|temps|locals|all")
@@ -1816,19 +1816,24 @@ func main() {
 	}
 
 	// The typed C11 backend can feed the sea compiler and both reload modes.
-	// Only the LLVM IR backend has no C translation unit for those paths.
-	if *typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag)) &&
+	// LLVM IR, WASM and the in-process Sea driver have no patchable C
+	// translation unit for those paths.
+	if *typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag) || isSEAIRBackendName(*typedIRBackendFlag)) &&
 		(*hotReloadFlag || *coldReloadFlag || *seaFlag) {
-		fmt.Println("Error: -typed-ir with an LLVM IR or WASM backend cannot be combined with -hotreload, -coldreload, or -sea")
+		fmt.Println("Error: this typed-IR backend cannot be combined with -hotreload, -coldreload, or -sea")
 		fmt.Println("Those modes need a C translation unit; use the default c11 backend.")
 		os.Exit(1)
 	}
 	if !*typedIRFlag && *typedIRBackendFlag != "c11" {
 		fmt.Fprintln(os.Stderr, "Note: -typed-ir-backend only applies with -typed-ir; ignoring it for this build")
 	}
-	if _, err := typedir.BackendByName(*typedIRBackendFlag); err != nil && *typedIRFlag {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		os.Exit(1)
+	// The Sea backend produces a native executable rather than a byte stream,
+	// so it is a driver like LLVM/WASM, not a Backend.Emit implementation.
+	if *typedIRFlag && !isSEAIRBackendName(*typedIRBackendFlag) {
+		if _, err := typedir.BackendByName(*typedIRBackendFlag); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
 	}
 
 	// -token-pass selects a sea C backend; without -sea no sea compiler
@@ -2090,31 +2095,32 @@ func main() {
 	}
 
 	fastFlags := fastRunFlags{
-		SourceFile:   sourceFile,
-		AbsPath:      absPath,
-		OutputName:   *outputNameFlag,
-		OutputDir:    *outputDirFlag,
-		Target:       *targetFlag,
-		Inc:          *incFlag,
-		Run:          *runFlag,
-		EmitC:        *emitCFlag,
-		HotReload:    *hotReloadFlag,
-		ColdReload:   *coldReloadFlag,
-		Sea:          *seaFlag,
-		TokenPass:    *tokenPassFlag,
-		Race:         *raceFlag,
-		Release:      *releaseFlag,
-		ShowLeaks:    *debugFlag,
-		Fast:         *fastFlag,
-		NoCrashLines: *noCrashLinesFlag,
-		NoSemantics:  *noSemanticsFlag,
-		Strict:       *strictFlag,
-		Profile:      *profCompFlag,
-		TypedIR:      *typedIRFlag,
+		SourceFile:     sourceFile,
+		AbsPath:        absPath,
+		OutputName:     *outputNameFlag,
+		OutputDir:      *outputDirFlag,
+		Target:         *targetFlag,
+		Inc:            *incFlag,
+		Run:            *runFlag,
+		EmitC:          *emitCFlag,
+		HotReload:      *hotReloadFlag,
+		ColdReload:     *coldReloadFlag,
+		Sea:            *seaFlag,
+		TokenPass:      *tokenPassFlag,
+		Race:           *raceFlag,
+		Release:        *releaseFlag,
+		ShowLeaks:      *debugFlag,
+		Fast:           *fastFlag,
+		NoCrashLines:   *noCrashLinesFlag,
+		NoSemantics:    *noSemanticsFlag,
+		Strict:         *strictFlag,
+		Profile:        *profCompFlag,
+		TypedIR:        *typedIRFlag,
+		TypedIRBackend: *typedIRBackendFlag,
 	}
 	// The LLVM backend writes LLVM IR rather than the C files tracked by the
 	// executable cache, so it must not consume a cached legacy/typed C build.
-	if !(*typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag))) {
+	if !(*typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag) || isSEAIRBackendName(*typedIRBackendFlag))) {
 		if code, handled := runFastCachedBuild(fastFlags); handled {
 			os.Exit(code)
 		}
@@ -2309,7 +2315,7 @@ func main() {
 	if *typedIRFlag {
 		genBackend = "typed-ir"
 	}
-	if *typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag)) {
+	if *typedIRFlag && (isLLVMIRBackendName(*typedIRBackendFlag) || isWASMIRBackendName(*typedIRBackendFlag) || isSEAIRBackendName(*typedIRBackendFlag)) {
 		packageASTs := []*ahoy.ASTNode{}
 		for _, imported := range genPackages {
 			for _, importedFile := range imported.Files {
@@ -2319,10 +2325,13 @@ func main() {
 			}
 		}
 		var alternateErr error
-		if isLLVMIRBackendName(*typedIRBackendFlag) {
+		switch {
+		case isLLVMIRBackendName(*typedIRBackendFlag):
 			alternateErr = runTypedIRLLVMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
-		} else {
+		case isWASMIRBackendName(*typedIRBackendFlag):
 			alternateErr = runTypedIRWASMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
+		default:
+			alternateErr = runTypedIRSEABackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
 		}
 		if alternateErr != nil {
 			fmt.Fprintf(os.Stderr, "Typed IR backend error: %v\n", alternateErr)
