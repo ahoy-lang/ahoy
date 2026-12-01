@@ -1382,6 +1382,7 @@ $
 - The `main` function is the entry point
 - Global variables are NOT allowed in program files - declare them in the `main` function
 - Constants (`::`) ARE allowed in global scope
+- A file without a `program` declaration is a script: its top-level statements are the entry point. A file may have top-level executable statements **or** `@ main`, not both. Top-level declarations (constants and variables) are fine alongside `@ main`; the compiler reports an error if both entry forms are present instead of silently dropping one.
 
 ### Importing C Headers
 

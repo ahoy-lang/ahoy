@@ -182,10 +182,60 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 			}
 		}
 	}
+	// A file has one entry point. When @ main exists (locally or in a sibling
+	// file of the same program), top-level executable statements are
+	// unreachable: codegen emits main() -> ahoy_main() and never calls the
+	// top-level body. Reject the ambiguity instead of silently dropping it.
+	if c.p.functions["main"] != nil {
+		if stmt := firstTopLevelExecutable(ast); stmt != nil {
+			c.errorAt(stmt, "file defines @ main and also has top-level statements; move the top-level code into main or remove @ main")
+		}
+	}
 	for _, child := range ast.Children {
 		c.checkTopLevel(child)
 	}
 	p.Errors = append(p.Errors, c.errors...)
+}
+
+// firstTopLevelExecutable returns the first top-level statement that would run
+// as script code, or nil when the file only contains declarations. It recurses
+// through `when` blocks because a compile-time arm can hold executable code
+// too, while a `when` that only declares functions/constants stays valid
+// alongside main.
+func firstTopLevelExecutable(ast *ASTNode) *ASTNode {
+	if ast == nil {
+		return nil
+	}
+	for _, child := range ast.Children {
+		if found := firstExecutableIn(child); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func firstExecutableIn(node *ASTNode) *ASTNode {
+	if node == nil {
+		return nil
+	}
+	switch node.Type {
+	case NODE_FUNCTION, NODE_CONSTANT_DECLARATION, NODE_STRUCT_DECLARATION,
+		NODE_ENUM_DECLARATION, NODE_SUM_DECLARATION, NODE_ALIAS_DECLARATION,
+		NODE_DISTINCT_DECLARATION, NODE_CONTRACT_DECLARATION,
+		NODE_PROGRAM_DECLARATION, NODE_IMPORT_STATEMENT,
+		NODE_VARIABLE_DECLARATION:
+		// Declarations (and globals, initialized at the start of ahoy_main).
+		return nil
+	case NODE_WHEN_STATEMENT, NODE_BLOCK:
+		for _, child := range node.Children {
+			if found := firstExecutableIn(child); found != nil {
+				return found
+			}
+		}
+		return nil
+	default:
+		return node
+	}
 }
 
 // DeclaredNames returns the top-level names an AST declares: functions, structs,
