@@ -913,6 +913,15 @@ func (b *builder) collectGlobals(ast *ahoy.ASTNode) error {
 }
 
 func (b *builder) collectStructs(ast *ahoy.ASTNode) error {
+	// Register every struct name first. Fields can reference structs declared
+	// later in the same program (Assets holds array[MeshLibItem]); resolving
+	// in file order made those look like unknown C structs and produced
+	// struct/cstruct mismatches in the typed IR.
+	type pendingStruct struct {
+		node *ahoy.ASTNode
+		def  *StructDef
+	}
+	var pending []pendingStruct
 	for _, node := range topLevelDeclarations(ast) {
 		if node.Type != ahoy.NODE_STRUCT_DECLARATION {
 			continue
@@ -921,20 +930,25 @@ func (b *builder) collectStructs(ast *ahoy.ASTNode) error {
 			return b.errorf(node, "duplicate struct %q", node.Value)
 		}
 		def := &StructDef{Name: node.Value, Position: b.pos(node), IsSoa: node.DataType == "soa"}
+		b.structs[node.Value] = def
+		b.program.Structs = append(b.program.Structs, def)
+		pending = append(pending, pendingStruct{node: node, def: def})
+	}
+	for _, p := range pending {
 		seen := map[string]bool{}
-		for _, field := range node.Children {
+		for _, field := range p.node.Children {
 			if field.Value == "" || seen[field.Value] {
-				return b.errorf(field, "duplicate or unnamed field in struct %q", node.Value)
+				return b.errorf(field, "duplicate or unnamed field in struct %q", p.node.Value)
 			}
 			fieldType := field.DataType
-			if def.IsSoa && strings.HasPrefix(fieldType, "soa_col[") && strings.HasSuffix(fieldType, "]") {
+			if p.def.IsSoa && strings.HasPrefix(fieldType, "soa_col[") && strings.HasSuffix(fieldType, "]") {
 				fieldType = strings.TrimSuffix(strings.TrimPrefix(fieldType, "soa_col["), "]")
 			}
 			typ, err := b.resolveType(fieldType)
 			if err != nil || !typ.IsValueType() {
-				return b.errorf(field, "unsupported field type %q in struct %q", field.DataType, node.Value)
+				return b.errorf(field, "unsupported field type %q in struct %q", field.DataType, p.node.Value)
 			}
-			if def.IsSoa {
+			if p.def.IsSoa {
 				typ = ArrayType(typ)
 			}
 			var defaultExpr *Expr
@@ -944,10 +958,8 @@ func (b *builder) collectStructs(ast *ahoy.ASTNode) error {
 				}
 			}
 			seen[field.Value] = true
-			def.Fields = append(def.Fields, StructField{Name: field.Value, Type: typ, Default: defaultExpr, Position: b.pos(field)})
+			p.def.Fields = append(p.def.Fields, StructField{Name: field.Value, Type: typ, Default: defaultExpr, Position: b.pos(field)})
 		}
-		b.structs[node.Value] = def
-		b.program.Structs = append(b.program.Structs, def)
 	}
 	return nil
 }
@@ -1721,6 +1733,11 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 			return nil, b.errorf(node, "iteration over %s matches no codegen behavior", container.Type)
 		}
 		elementType := container.Type.Element()
+		if elementType == TypeAny {
+			// Untyped arrays are intptr_t slots in the legacy runtime; give
+			// the element a concrete IR type instead of rejecting every use.
+			elementType = TypeInt
+		}
 		b.pushScope()
 		b.declare(node.Children[0].Value, elementType)
 		body, err := b.lowerStmts(node.Children[2].Children)
@@ -2105,6 +2122,13 @@ func (b *builder) lowerExpr(node *ahoy.ASTNode) (*Expr, error) {
 		if node.Value == "reflect" {
 			return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeReflect, Value: "reflect", Position: b.pos(node)}), nil
 		}
+		// Locals and parameters shadow type names. Imported C headers contain
+		// structs with generic names (SDL/raylib have one called `data`);
+		// checking the type tables first turned a local `data: string` into
+		// an int-typed struct reference.
+		if typ, ok := b.lookup(node.Value); ok {
+			return b.newExpr(Expr{Kind: ExprVar, Type: typ, Value: node.Value, Position: b.pos(node)}), nil
+		}
 		if _, isEnum := b.enums[node.Value]; isEnum {
 			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
@@ -2120,21 +2144,17 @@ func (b *builder) lowerExpr(node *ahoy.ASTNode) (*Expr, error) {
 		if _, isCStruct := b.cstructs[node.Value]; isCStruct {
 			return b.newExpr(Expr{Kind: ExprVar, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 		}
-		typ, ok := b.lookup(node.Value)
-		if !ok {
-			trimmed := strings.TrimSpace(node.Value)
-			if len(trimmed) > 0 && trimmed[0] >= 'A' && trimmed[0] <= 'Z' {
-				// Enum/define constants from imported C headers.
-				return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt, Value: trimmed, Position: b.pos(node)}), nil
-			}
-			if len(trimmed) > 0 {
-				// Imported package function used as a value (thunk).
-				return b.newExpr(Expr{Kind: ExprFuncRef, Type: CStructType("AhoyFn", "AhoyFn"),
-					Value: trimmed, Position: b.pos(node)}), nil
-			}
-			return nil, b.errorf(node, "unknown local %q", node.Value)
+		trimmed := strings.TrimSpace(node.Value)
+		if len(trimmed) > 0 && trimmed[0] >= 'A' && trimmed[0] <= 'Z' {
+			// Enum/define constants from imported C headers.
+			return b.newExpr(Expr{Kind: ExprLiteral, Type: TypeInt, Value: trimmed, Position: b.pos(node)}), nil
 		}
-		return b.newExpr(Expr{Kind: ExprVar, Type: typ, Value: node.Value, Position: b.pos(node)}), nil
+		if len(trimmed) > 0 {
+			// Imported package function used as a value (thunk).
+			return b.newExpr(Expr{Kind: ExprFuncRef, Type: CStructType("AhoyFn", "AhoyFn"),
+				Value: trimmed, Position: b.pos(node)}), nil
+		}
+		return nil, b.errorf(node, "unknown local %q", node.Value)
 	case ahoy.NODE_BINARY_OP:
 		return b.lowerBinary(node)
 	case ahoy.NODE_UNARY_OP:
