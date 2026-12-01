@@ -2651,7 +2651,8 @@ func (c *checker) rejectNestedCall(arg *ASTNode, outer string) {
 // produces NODE_CALL for both, so the name is what tells them apart.
 func isCastName(name string) bool {
 	switch name {
-	case "int", "float", "char", "string":
+	case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+		"float", "double", "f32", "f64", "char", "string":
 		return true
 	}
 	return false
@@ -4153,6 +4154,16 @@ func (c *checker) checkBitwiseOperands(node *ASTNode, op string) {
 			continue
 		}
 		t := c.p.inferType(n)
+		// The parser's inference tables are not always populated on the
+		// lint-only path. The checker's own scope types know local declarations.
+		if n.Type == NODE_IDENTIFIER && (t == "" || t == "unknown") {
+			for i := len(c.scopeTypes) - 1; i >= 0; i-- {
+				if declared, ok := c.scopeTypes[i][n.Value]; ok {
+					t = declared
+					break
+				}
+			}
+		}
 		if !operandIsKnown(t) {
 			continue
 		}
