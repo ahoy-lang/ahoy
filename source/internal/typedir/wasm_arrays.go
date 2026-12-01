@@ -6,7 +6,10 @@ import (
 )
 
 // WASM array runtime. Arrays live in linear memory as [len:i32][cap:i32][data],
-// backed by a bump allocator. Element size and load/store opcodes follow the
+// backed by a bump allocator. This backend targets wasm32, where pointers and
+// size_t are 32-bit, so i32 counts are already pointer-sized here (unlike the
+// LLVM backend, which uses i64); a wasm64 target would need i64 imports and a
+// new linear-memory layout. Element size and load/store opcodes follow the
 // element type so f64 (and string-pointer) arrays work alongside int arrays.
 
 var wasmArrayOps = []string{"new", "len", "get", "set", "push", "print"}

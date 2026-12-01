@@ -210,7 +210,7 @@ func (p *Parser) parseStatement() *ASTNode {
 		}
 		// Tuple bindings: name, name := ..., name: Type, other: Type := ...,
 		// or shared-type groups (a, b): Type, c: Type := ...
-		if nextType == TOKEN_COMMA || p.looksLikeTypedTupleBinding() {
+		if nextType == TOKEN_COMMA || p.looksLikeTypedTupleBinding() || p.looksLikeTupleSwitchBinding() {
 			return p.parseTupleAssignment()
 		}
 		// Labels were removed with goto (see TOKEN_GOTO): parse the block

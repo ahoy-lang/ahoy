@@ -17,6 +17,7 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 		"abs": "abs", "min": "min", "max": "max", "clamp": "clamp",
 		"lerp": "lerp", "sign": "sign", "floor": "floor", "ceil": "ceil",
 		"round": "round", "sqrt": "sqrt", "pow": "pow", "hypot": "hypot",
+		"randi": "randi", "randf": "randf",
 		"mod": "mod", "sin": "sin", "cos": "cos", "tan": "tan",
 		"asin": "asin", "acos": "acos", "atan": "atan", "atan2": "atan2",
 		"fmod": "fmod", "ln": "ln", "exp": "exp",
@@ -46,6 +47,7 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 	},
 	"rand": {
 		"int": "rand", "rand_int": "rand", "range": "rand_range",
+		"i": "randi", "f": "randf",
 	},
 	// Bump arenas for compiler-shaped programs (token/node arenas, scope
 	// marks, bulk reset). The runtime is the same one the generated program

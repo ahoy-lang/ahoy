@@ -37,7 +37,7 @@ $
 $
 
 @ (s array[Box]) count || int do
-	return s.length
+	return int(s.length)
 $
 
 @ main || do

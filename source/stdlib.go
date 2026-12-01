@@ -21,14 +21,14 @@ type StdlibFunc struct {
 // ArrayMethods contains all array method implementations
 var ArrayMethods = map[string]StdlibFunc{
 	"length": {
-		Name: "ahoy_array_length", Category: "array", MethodName: "length", ReturnType: "int",
+		Name: "ahoy_array_length", Category: "array", MethodName: "length", ReturnType: "size_t",
 		Params: "arr:array", Doc: "Returns the number of elements in the array",
-		Code: "int ahoy_array_length(AhoyArray* arr) {\n    return arr->length;\n}\n",
+		Code: "size_t ahoy_array_length(AhoyArray* arr) {\n    return arr->length;\n}\n",
 	},
 	"push": {
 		Name: "ahoy_array_push", Category: "array", MethodName: "push", ReturnType: "array",
 		Params: "arr:array, value:any", Doc: "Adds an element to the end of the array",
-		Code: "AhoyArray* ahoy_array_push(AhoyArray* arr, intptr_t value, AhoyValueType type) {\n    if (arr == NULL) return NULL;\n    AhoyArena* __aa = ahoy_arena_array_arena(arr);\n    if (arr->length >= arr->capacity) {\n        int __oldcap = arr->capacity;\n        arr->capacity = arr->capacity == 0 ? 4 : arr->capacity * 2;\n        if (__aa) {\n            arr->data = ahoy_arena_realloc(__aa, arr->data, __oldcap * sizeof(intptr_t), arr->capacity * sizeof(intptr_t));\n            arr->types = ahoy_arena_realloc(__aa, arr->types, __oldcap * sizeof(AhoyValueType), arr->capacity * sizeof(AhoyValueType));\n        } else {\n            arr->data = realloc(arr->data, arr->capacity * sizeof(intptr_t));\n            arr->types = realloc(arr->types, arr->capacity * sizeof(AhoyValueType));\n        }\n    }\n    arr->data[arr->length] = value;\n    arr->types[arr->length] = type;\n    arr->length++;\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_array_push(AhoyArray* arr, intptr_t value, AhoyValueType type) {\n    if (arr == NULL) return NULL;\n    AhoyArena* __aa = ahoy_arena_array_arena(arr);\n    if (arr->length >= arr->capacity) {\n        size_t __oldcap = arr->capacity;\n        if (arr->capacity > SIZE_MAX / 2) ahoy_alloc_fail(\"array too large\");\n        arr->capacity = arr->capacity == 0 ? 4 : arr->capacity * 2;\n        size_t __bytes = ahoy_checked_mul((size_t)arr->capacity, sizeof(intptr_t));\n        size_t __typeBytes = ahoy_checked_mul((size_t)arr->capacity, sizeof(AhoyValueType));\n        if (__aa) {\n            arr->data = ahoy_arena_realloc(__aa, arr->data, ahoy_checked_mul((size_t)__oldcap, sizeof(intptr_t)), __bytes);\n            arr->types = ahoy_arena_realloc(__aa, arr->types, ahoy_checked_mul((size_t)__oldcap, sizeof(AhoyValueType)), __typeBytes);\n        } else {\n            arr->data = ahoy_checked_realloc(arr->data, __bytes);\n            arr->types = ahoy_checked_realloc(arr->types, __typeBytes);\n        }\n    }\n    arr->data[arr->length] = value;\n    arr->types[arr->length] = type;\n    arr->length++;\n    return arr;\n}\n",
 	},
 	"pop": {
 		Name: "ahoy_array_pop", Category: "array", MethodName: "pop", ReturnType: "any",
@@ -38,7 +38,7 @@ var ArrayMethods = map[string]StdlibFunc{
 	"total": {
 		Name: "ahoy_array_total", Category: "array", MethodName: "total", ReturnType: "int",
 		Params: "arr:array", Doc: "Returns the sum of all numeric elements",
-		Code: "int ahoy_array_total(AhoyArray* arr) {\n    int total = 0;\n    for (int i = 0; i < arr->length; i++) {\n        total += (int)arr->data[i];\n    }\n    return total;\n}\n",
+		Code: "int ahoy_array_total(AhoyArray* arr) {\n    int total = 0;\n    for (size_t i = 0; i < arr->length; i++) {\n        total += (int)arr->data[i];\n    }\n    return total;\n}\n",
 	},
 	"has": {
 		Name: "ahoy_array_has", Category: "array", MethodName: "has", ReturnType: "bool",
@@ -58,12 +58,12 @@ var ArrayMethods = map[string]StdlibFunc{
 	"reverse": {
 		Name: "ahoy_array_reverse", Category: "array", MethodName: "reverse", ReturnType: "array",
 		Params: "arr:array", Doc: "Reverses the array in place",
-		Code: "AhoyArray* ahoy_array_reverse(AhoyArray* arr) {\n    for (int i = 0; i < arr->length / 2; i++) {\n        intptr_t temp = arr->data[i];\n        arr->data[i] = arr->data[arr->length - 1 - i];\n        arr->data[arr->length - 1 - i] = temp;\n    }\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_array_reverse(AhoyArray* arr) {\n    for (size_t i = 0; i < arr->length / 2; i++) {\n        intptr_t temp = arr->data[i];\n        arr->data[i] = arr->data[arr->length - 1 - i];\n        arr->data[arr->length - 1 - i] = temp;\n    }\n    return arr;\n}\n",
 	},
 	"shuffle": {
 		Name: "ahoy_array_shuffle", Category: "array", MethodName: "shuffle", ReturnType: "array",
 		Params: "arr:array", Doc: "Randomly shuffles the array",
-		Code: "AhoyArray* ahoy_array_shuffle(AhoyArray* arr) {\n    for (int i = arr->length - 1; i > 0; i--) {\n        int j = rand() % (i + 1);\n        intptr_t temp = arr->data[i];\n        arr->data[i] = arr->data[j];\n        arr->data[j] = temp;\n    }\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_array_shuffle(AhoyArray* arr) {\n    if (arr == NULL || arr->length < 2) return arr;\n    for (size_t i = arr->length - 1; i > 0; i--) {\n        size_t j = rand() % (i + 1);\n        intptr_t temp = arr->data[i];\n        arr->data[i] = arr->data[j];\n        arr->data[j] = temp;\n    }\n    return arr;\n}\n",
 	},
 	"pick": {
 		Name: "ahoy_array_pick", Category: "array", MethodName: "pick", ReturnType: "any",
@@ -73,12 +73,12 @@ var ArrayMethods = map[string]StdlibFunc{
 	"fill": {
 		Name: "ahoy_array_fill", Category: "array", MethodName: "fill", ReturnType: "array",
 		Params: "arr:array, value:any, count:int", Doc: "Fills the array with the specified value",
-		Code: "AhoyArray* ahoy_array_fill(AhoyArray* arr, intptr_t value, AhoyValueType type, int count) {\n    if (count <= 0) return arr;\n    if (arr->capacity < count) {\n        int __oldcap = arr->capacity;\n        arr->capacity = count;\n        AhoyArena* __aa = ahoy_arena_array_arena(arr);\n        if (__aa) {\n            arr->data = ahoy_arena_realloc(__aa, arr->data, __oldcap * sizeof(intptr_t), arr->capacity * sizeof(intptr_t));\n            arr->types = ahoy_arena_realloc(__aa, arr->types, __oldcap * sizeof(AhoyValueType), arr->capacity * sizeof(AhoyValueType));\n        } else {\n            arr->data = realloc(arr->data, arr->capacity * sizeof(intptr_t));\n            arr->types = realloc(arr->types, arr->capacity * sizeof(AhoyValueType));\n        }\n    }\n    for (int i = 0; i < count; i++) {\n        arr->data[i] = value;\n        arr->types[i] = type;\n    }\n    arr->length = count;\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_array_fill(AhoyArray* arr, intptr_t value, AhoyValueType type, int count) {\n    if (count <= 0) return arr;\n    if (arr->capacity < count) {\n        size_t __oldcap = arr->capacity;\n        arr->capacity = count;\n        size_t __bytes = ahoy_checked_mul((size_t)count, sizeof(intptr_t));\n        size_t __typeBytes = ahoy_checked_mul((size_t)count, sizeof(AhoyValueType));\n        AhoyArena* __aa = ahoy_arena_array_arena(arr);\n        if (__aa) {\n            arr->data = ahoy_arena_realloc(__aa, arr->data, ahoy_checked_mul((size_t)__oldcap, sizeof(intptr_t)), __bytes);\n            arr->types = ahoy_arena_realloc(__aa, arr->types, ahoy_checked_mul((size_t)__oldcap, sizeof(AhoyValueType)), __typeBytes);\n        } else {\n            arr->data = ahoy_checked_realloc(arr->data, __bytes);\n            arr->types = ahoy_checked_realloc(arr->types, __typeBytes);\n        }\n    }\n    for (size_t i = 0; i < count; i++) {\n        arr->data[i] = value;\n        arr->types[i] = type;\n    }\n    arr->length = count;\n    return arr;\n}\n",
 	},
 	"remove": {
 		Name: "ahoy_array_remove", Category: "array", MethodName: "remove", ReturnType: "array",
 		Params: "arr:array, index:int", Doc: "Removes the element at the specified index",
-		Code: "AhoyArray* ahoy_array_remove(AhoyArray* arr, int index) {\n    if (arr == NULL || index < 0 || index >= arr->length) return arr;\n    for (int i = index; i < arr->length - 1; i++) {\n        arr->data[i] = arr->data[i + 1];\n        arr->types[i] = arr->types[i + 1];\n    }\n    arr->length--;\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_array_remove(AhoyArray* arr, int index) {\n    if (arr == NULL || index < 0 || index >= arr->length) return arr;\n    for (size_t i = index; i < arr->length - 1; i++) {\n        arr->data[i] = arr->data[i + 1];\n        arr->types[i] = arr->types[i + 1];\n    }\n    arr->length--;\n    return arr;\n}\n",
 	},
 }
 
@@ -92,7 +92,7 @@ var DictMethods = map[string]StdlibFunc{
 	"clear": {
 		Name: "ahoy_dict_clear", Category: "dict", MethodName: "clear", ReturnType: "void",
 		Params: "d:dict", Doc: "Removes all entries from the dictionary",
-		Code: "void ahoy_dict_clear(HashMap* dict) {\n    if (dict == NULL) return;\n    for (int i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            HashMapEntry* temp = entry;\n            entry = entry->next;\n            free(temp->key);\n            free(temp);\n        }\n        dict->buckets[i] = NULL;\n    }\n    dict->size = 0;\n}\n",
+		Code: "void ahoy_dict_clear(HashMap* dict) {\n    if (dict == NULL) return;\n    for (size_t i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            HashMapEntry* temp = entry;\n            entry = entry->next;\n            free(temp->key);\n            free(temp);\n        }\n        dict->buckets[i] = NULL;\n    }\n    dict->size = 0;\n}\n",
 	},
 	"has": {
 		Name: "ahoy_dict_has", Category: "dict", MethodName: "has", ReturnType: "bool",
@@ -102,22 +102,22 @@ var DictMethods = map[string]StdlibFunc{
 	"has_all": {
 		Name: "ahoy_dict_has_all", Category: "dict", MethodName: "has_all", ReturnType: "bool",
 		Params: "d:dict, keys:array[string]", Doc: "Checks if all keys exist",
-		Code: "int ahoy_dict_has_all(HashMap* dict, AhoyArray* keys) {\n    if (dict == NULL || keys == NULL) return 0;\n    for (int i = 0; i < keys->length; i++) {\n        char* key = (char*)(intptr_t)keys->data[i];\n        if (hashMapGet(dict, key) == NULL) return 0;\n    }\n    return 1;\n}\n",
+		Code: "int ahoy_dict_has_all(HashMap* dict, AhoyArray* keys) {\n    if (dict == NULL || keys == NULL) return 0;\n    for (size_t i = 0; i < keys->length; i++) {\n        char* key = (char*)(intptr_t)keys->data[i];\n        if (hashMapGet(dict, key) == NULL) return 0;\n    }\n    return 1;\n}\n",
 	},
 	"keys": {
 		Name: "ahoy_dict_keys", Category: "dict", MethodName: "keys", ReturnType: "array[string]",
 		Params: "d:dict", Doc: "Returns all keys",
-		Code: "AhoyArray* ahoy_dict_keys(HashMap* dict) {\n    AhoyArray* arr = malloc(sizeof(AhoyArray));\n    arr->length = 0;\n    arr->capacity = dict->size;\n    arr->data = malloc(arr->capacity * sizeof(int));\n    for (int i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            arr->data[arr->length++] = (int)(intptr_t)entry->key;\n            entry = entry->next;\n        }\n    }\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_dict_keys(HashMap* dict) {\n    AhoyArray* arr = ahoy_checked_malloc(sizeof(AhoyArray));\n    arr->length = 0;\n    arr->capacity = dict->size;\n    arr->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)arr->capacity, sizeof(intptr_t)));\n    for (size_t i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            arr->data[arr->length++] = (int)(intptr_t)entry->key;\n            entry = entry->next;\n        }\n    }\n    return arr;\n}\n",
 	},
 	"values": {
 		Name: "ahoy_dict_values", Category: "dict", MethodName: "values", ReturnType: "array",
 		Params: "d:dict", Doc: "Returns all values",
-		Code: "AhoyArray* ahoy_dict_values(HashMap* dict) {\n    AhoyArray* arr = malloc(sizeof(AhoyArray));\n    arr->length = 0;\n    arr->capacity = dict->size;\n    arr->data = malloc(arr->capacity * sizeof(int));\n    for (int i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            arr->data[arr->length++] = (int)(intptr_t)entry->value;\n            entry = entry->next;\n        }\n    }\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_dict_values(HashMap* dict) {\n    AhoyArray* arr = ahoy_checked_malloc(sizeof(AhoyArray));\n    arr->length = 0;\n    arr->capacity = dict->size;\n    arr->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)arr->capacity, sizeof(intptr_t)));\n    for (size_t i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            arr->data[arr->length++] = (int)(intptr_t)entry->value;\n            entry = entry->next;\n        }\n    }\n    return arr;\n}\n",
 	},
 	"sort": {
 		Name: "ahoy_dict_sort", Category: "dict", MethodName: "sort", ReturnType: "dict",
 		Params: "d:dict", Doc: "Sorts dictionary by keys",
-		Code: "int __ahoy_compare_keys(const void* a, const void* b) {\n    return strcmp((char*)a, (char*)b);\n}\n\nHashMap* ahoy_dict_sort(HashMap* dict) {\n    if (dict == NULL || dict->size == 0) return dict;\n    char** keys = malloc(dict->size * sizeof(char*));\n    int idx = 0;\n    for (int i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            keys[idx++] = entry->key;\n            entry = entry->next;\n        }\n    }\n    qsort(keys, dict->size, sizeof(char*), __ahoy_compare_keys);\n    HashMap* sorted = createHashMap(dict->capacity);\n    for (int i = 0; i < dict->size; i++) {\n        void* value = hashMapGet(dict, keys[i]);\n        hashMapPut(sorted, keys[i], value);\n    }\n    free(keys);\n    return sorted;\n}\n",
+		Code: "int __ahoy_compare_keys(const void* a, const void* b) {\n    return strcmp((char*)a, (char*)b);\n}\n\nHashMap* ahoy_dict_sort(HashMap* dict) {\n    if (dict == NULL || dict->size == 0) return dict;\n    char** keys = ahoy_checked_malloc(ahoy_checked_mul((size_t)dict->size, sizeof(char*)));\n    size_t idx = 0;\n    for (size_t i = 0; i < dict->capacity; i++) {\n        HashMapEntry* entry = dict->buckets[i];\n        while (entry != NULL) {\n            keys[idx++] = entry->key;\n            entry = entry->next;\n        }\n    }\n    qsort(keys, dict->size, sizeof(char*), __ahoy_compare_keys);\n    HashMap* sorted = createHashMap(dict->capacity);\n    for (size_t i = 0; i < dict->size; i++) {\n        void* value = hashMapGet(dict, keys[i]);\n        hashMapPut(sorted, keys[i], value);\n    }\n    free(keys);\n    return sorted;\n}\n",
 	},
 	"stable_sort": {
 		Name: "ahoy_dict_stable_sort", Category: "dict", MethodName: "stable_sort", ReturnType: "dict",
@@ -127,7 +127,7 @@ var DictMethods = map[string]StdlibFunc{
 	"merge": {
 		Name: "ahoy_dict_merge", Category: "dict", MethodName: "merge", ReturnType: "dict",
 		Params: "d:dict, other:dict", Doc: "Merges two dictionaries",
-		Code: "HashMap* ahoy_dict_merge(HashMap* dict1, HashMap* dict2) {\n    if (dict1 == NULL) return dict2;\n    if (dict2 == NULL) return dict1;\n    HashMap* merged = createHashMap(dict1->capacity + dict2->capacity);\n    for (int i = 0; i < dict1->capacity; i++) {\n        HashMapEntry* entry = dict1->buckets[i];\n        while (entry != NULL) {\n            hashMapPut(merged, entry->key, entry->value);\n            entry = entry->next;\n        }\n    }\n    for (int i = 0; i < dict2->capacity; i++) {\n        HashMapEntry* entry = dict2->buckets[i];\n        while (entry != NULL) {\n            hashMapPut(merged, entry->key, entry->value);\n            entry = entry->next;\n        }\n    }\n    return merged;\n}\n",
+		Code: "HashMap* ahoy_dict_merge(HashMap* dict1, HashMap* dict2) {\n    if (dict1 == NULL) return dict2;\n    if (dict2 == NULL) return dict1;\n    HashMap* merged = createHashMap(dict1->capacity + dict2->capacity);\n    for (size_t i = 0; i < dict1->capacity; i++) {\n        HashMapEntry* entry = dict1->buckets[i];\n        while (entry != NULL) {\n            hashMapPut(merged, entry->key, entry->value);\n            entry = entry->next;\n        }\n    }\n    for (size_t i = 0; i < dict2->capacity; i++) {\n        HashMapEntry* entry = dict2->buckets[i];\n        while (entry != NULL) {\n            hashMapPut(merged, entry->key, entry->value);\n            entry = entry->next;\n        }\n    }\n    return merged;\n}\n",
 	},
 }
 
@@ -136,12 +136,12 @@ var StringMethods = map[string]StdlibFunc{
 	"dup": {
 		Name: "ahoy_string_dup", Category: "string", MethodName: "dup", ReturnType: "string",
 		Params: "s:string", Doc: "Duplicates a string",
-		Code: "char* ahoy_string_dup(const char* src) {\n    if (!src) return NULL;\n    char* dest = malloc(strlen(src) + 1);\n    strcpy(dest, src);\n    return dest;\n}\n",
+		Code: "char* ahoy_string_dup(const char* src) {\n    if (!src) return NULL;\n    char* dest = ahoy_checked_malloc(ahoy_checked_add(strlen(src), 1));\n    strcpy(dest, src);\n    return dest;\n}\n",
 	},
 	"dupe": {
 		Name: "ahoy_string_dupe", Category: "string", MethodName: "dupe", ReturnType: "string",
 		Params: "s:string", Doc: "Duplicates a string (canonical spelling; dup is deprecated alias)",
-		Code: "char* ahoy_string_dupe(const char* src) {\n    if (!src) return NULL;\n    char* dest = malloc(strlen(src) + 1);\n    strcpy(dest, src);\n    return dest;\n}\n",
+		Code: "char* ahoy_string_dupe(const char* src) {\n    if (!src) return NULL;\n    char* dest = ahoy_checked_malloc(ahoy_checked_add(strlen(src), 1));\n    strcpy(dest, src);\n    return dest;\n}\n",
 	},
 	"length": {
 		Name: "ahoy_string_length", Category: "string", MethodName: "length", ReturnType: "int",
@@ -161,7 +161,7 @@ var StringMethods = map[string]StdlibFunc{
 	"replace": {
 		Name: "ahoy_string_replace", Category: "string", MethodName: "replace", ReturnType: "string",
 		Params: "s:string, old:string, new:string", Doc: "Replaces occurrences",
-		Code: "char* ahoy_string_replace(const char* str, const char* old, const char* new_str) {\n    if (!str || !old || !new_str) return ahoy_string_dup(str);\n    int count = 0;\n    const char* tmp = str;\n    while ((tmp = strstr(tmp, old))) {\n        count++;\n        tmp += strlen(old);\n    }\n    int old_len = strlen(old);\n    int new_len = strlen(new_str);\n    int result_len = strlen(str) + count * (new_len - old_len);\n    char* result = malloc(result_len + 1);\n    char* ptr = result;\n    while (*str) {\n        if (strstr(str, old) == str) {\n            strcpy(ptr, new_str);\n            ptr += new_len;\n            str += old_len;\n        } else {\n            *ptr++ = *str++;\n        }\n    }\n    *ptr = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_replace(const char* str, const char* old, const char* new_str) {\n    if (!str || !old || !new_str) return ahoy_string_dup(str);\n    int count = 0;\n    const char* tmp = str;\n    while ((tmp = strstr(tmp, old))) {\n        count++;\n        tmp += strlen(old);\n    }\n    int old_len = strlen(old);\n    int new_len = strlen(new_str);\n    int result_len = strlen(str) + count * (new_len - old_len);\n    char* result = ahoy_checked_malloc(ahoy_checked_add((size_t)result_len, 1));\n    char* ptr = result;\n    while (*str) {\n        if (strstr(str, old) == str) {\n            strcpy(ptr, new_str);\n            ptr += new_len;\n            str += old_len;\n        } else {\n            *ptr++ = *str++;\n        }\n    }\n    *ptr = '\\0';\n    return result;\n}\n",
 	},
 	"contains": {
 		Name: "ahoy_string_contains", Category: "string", MethodName: "contains", ReturnType: "bool",
@@ -171,7 +171,7 @@ var StringMethods = map[string]StdlibFunc{
 	"strip": {
 		Name: "ahoy_string_strip", Category: "string", MethodName: "strip", ReturnType: "string",
 		Params: "s:string", Doc: "Removes whitespace",
-		Code: "char* ahoy_string_strip(const char* str) {\n    if (!str) return NULL;\n    while (*str && isspace(*str)) str++;\n    if (!*str) return ahoy_string_dup(\"\");\n    const char* end = str + strlen(str) - 1;\n    while (end > str && isspace(*end)) end--;\n    int len = end - str + 1;\n    char* result = malloc(len + 1);\n    strncpy(result, str, len);\n    result[len] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_strip(const char* str) {\n    if (!str) return NULL;\n    while (*str && isspace(*str)) str++;\n    if (!*str) return ahoy_string_dup(\"\");\n    const char* end = str + strlen(str) - 1;\n    while (end > str && isspace(*end)) end--;\n    int len = end - str + 1;\n    char* result = ahoy_checked_malloc(ahoy_checked_add((size_t)len, 1));\n    strncpy(result, str, len);\n    result[len] = '\\0';\n    return result;\n}\n",
 	},
 	"count": {
 		Name: "ahoy_string_count", Category: "string", MethodName: "count", ReturnType: "int",
@@ -181,17 +181,17 @@ var StringMethods = map[string]StdlibFunc{
 	"lpad": {
 		Name: "ahoy_string_lpad", Category: "string", MethodName: "lpad", ReturnType: "string",
 		Params: "s:string, length:int, pad:string", Doc: "Left-pads string",
-		Code: "char* ahoy_string_lpad(const char* str, int length, const char* pad) {\n    if (!str || !pad) return ahoy_string_dup(str);\n    int str_len = strlen(str);\n    if (str_len >= length) return ahoy_string_dup(str);\n    int pad_len = length - str_len;\n    char* result = malloc(length + 1);\n    int pad_char_len = strlen(pad);\n    for (int i = 0; i < pad_len; i++) {\n        result[i] = pad[i % pad_char_len];\n    }\n    strcpy(result + pad_len, str);\n    return result;\n}\n",
+		Code: "char* ahoy_string_lpad(const char* str, int length, const char* pad) {\n    if (!str || !pad) return ahoy_string_dup(str);\n    int str_len = strlen(str);\n    if (str_len >= length) return ahoy_string_dup(str);\n    int pad_len = length - str_len;\n    char* result = ahoy_checked_malloc(ahoy_checked_add((size_t)length, 1));\n    int pad_char_len = strlen(pad);\n    for (int i = 0; i < pad_len; i++) {\n        result[i] = pad[i % pad_char_len];\n    }\n    strcpy(result + pad_len, str);\n    return result;\n}\n",
 	},
 	"rpad": {
 		Name: "ahoy_string_rpad", Category: "string", MethodName: "rpad", ReturnType: "string",
 		Params: "s:string, length:int, pad:string", Doc: "Right-pads string",
-		Code: "char* ahoy_string_rpad(const char* str, int length, const char* pad) {\n    if (!str || !pad) return ahoy_string_dup(str);\n    int str_len = strlen(str);\n    if (str_len >= length) return ahoy_string_dup(str);\n    int pad_len = length - str_len;\n    char* result = malloc(length + 1);\n    strcpy(result, str);\n    int pad_char_len = strlen(pad);\n    for (int i = 0; i < pad_len; i++) {\n        result[str_len + i] = pad[i % pad_char_len];\n    }\n    result[length] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_rpad(const char* str, int length, const char* pad) {\n    if (!str || !pad) return ahoy_string_dup(str);\n    int str_len = strlen(str);\n    if (str_len >= length) return ahoy_string_dup(str);\n    int pad_len = length - str_len;\n    char* result = ahoy_checked_malloc(ahoy_checked_add((size_t)length, 1));\n    strcpy(result, str);\n    int pad_char_len = strlen(pad);\n    for (int i = 0; i < pad_len; i++) {\n        result[str_len + i] = pad[i % pad_char_len];\n    }\n    result[length] = '\\0';\n    return result;\n}\n",
 	},
 	"pad": {
 		Name: "ahoy_string_pad", Category: "string", MethodName: "pad", ReturnType: "string",
 		Params: "s:string, length:int, pad:string", Doc: "Center-pads string",
-		Code: "char* ahoy_string_pad(const char* str, int length, const char* pad) {\n    if (!str || !pad) return ahoy_string_dup(str);\n    int str_len = strlen(str);\n    if (str_len >= length) return ahoy_string_dup(str);\n    int total_pad = length - str_len;\n    int left_pad = total_pad / 2;\n    int right_pad = total_pad - left_pad;\n    char* result = malloc(length + 1);\n    int pad_char_len = strlen(pad);\n    for (int i = 0; i < left_pad; i++) {\n        result[i] = pad[i % pad_char_len];\n    }\n    strcpy(result + left_pad, str);\n    for (int i = 0; i < right_pad; i++) {\n        result[left_pad + str_len + i] = pad[i % pad_char_len];\n    }\n    result[length] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_pad(const char* str, int length, const char* pad) {\n    if (!str || !pad) return ahoy_string_dup(str);\n    int str_len = strlen(str);\n    if (str_len >= length) return ahoy_string_dup(str);\n    int total_pad = length - str_len;\n    int left_pad = total_pad / 2;\n    int right_pad = total_pad - left_pad;\n    char* result = ahoy_checked_malloc(ahoy_checked_add((size_t)length, 1));\n    int pad_char_len = strlen(pad);\n    for (int i = 0; i < left_pad; i++) {\n        result[i] = pad[i % pad_char_len];\n    }\n    strcpy(result + left_pad, str);\n    for (int i = 0; i < right_pad; i++) {\n        result[left_pad + str_len + i] = pad[i % pad_char_len];\n    }\n    result[length] = '\\0';\n    return result;\n}\n",
 	},
 	"match": {
 		Name: "ahoy_string_match", Category: "string", MethodName: "match", ReturnType: "bool",
@@ -206,27 +206,27 @@ var StringMethods = map[string]StdlibFunc{
 	"camel_case": {
 		Name: "ahoy_string_camel_case", Category: "string", MethodName: "camel_case", ReturnType: "string",
 		Params: "s:string", Doc: "Converts to camelCase",
-		Code: "char* ahoy_string_camel_case(const char* str) {\n    if (!str) return NULL;\n    char* result = malloc(strlen(str) + 1);\n    int j = 0;\n    bool capitalize_next = false;\n    bool first = true;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '_' || str[i] == '-') {\n            capitalize_next = true;\n        } else if (capitalize_next) {\n            result[j++] = toupper(str[i]);\n            capitalize_next = false;\n        } else if (first) {\n            result[j++] = tolower(str[i]);\n            first = false;\n        } else {\n            result[j++] = str[i];\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_camel_case(const char* str) {\n    if (!str) return NULL;\n    char* result = ahoy_checked_malloc(ahoy_checked_add(strlen(str), 1));\n    int j = 0;\n    bool capitalize_next = false;\n    bool first = true;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '_' || str[i] == '-') {\n            capitalize_next = true;\n        } else if (capitalize_next) {\n            result[j++] = toupper(str[i]);\n            capitalize_next = false;\n        } else if (first) {\n            result[j++] = tolower(str[i]);\n            first = false;\n        } else {\n            result[j++] = str[i];\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
 	},
 	"snake_case": {
 		Name: "ahoy_string_snake_case", Category: "string", MethodName: "snake_case", ReturnType: "string",
 		Params: "s:string", Doc: "Converts to snake_case",
-		Code: "char* ahoy_string_snake_case(const char* str) {\n    if (!str) return NULL;\n    char* result = malloc(strlen(str) * 2 + 1);\n    int j = 0;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '-') {\n            result[j++] = '_';\n        } else if (isupper(str[i]) && i > 0) {\n            result[j++] = '_';\n            result[j++] = tolower(str[i]);\n        } else {\n            result[j++] = tolower(str[i]);\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_snake_case(const char* str) {\n    if (!str) return NULL;\n    char* result = ahoy_checked_malloc(ahoy_checked_add(ahoy_checked_mul(strlen(str), 2), 1));\n    int j = 0;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '-') {\n            result[j++] = '_';\n        } else if (isupper(str[i]) && i > 0) {\n            result[j++] = '_';\n            result[j++] = tolower(str[i]);\n        } else {\n            result[j++] = tolower(str[i]);\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
 	},
 	"pascal_case": {
 		Name: "ahoy_string_pascal_case", Category: "string", MethodName: "pascal_case", ReturnType: "string",
 		Params: "s:string", Doc: "Converts to PascalCase",
-		Code: "char* ahoy_string_pascal_case(const char* str) {\n    if (!str) return NULL;\n    char* result = malloc(strlen(str) + 1);\n    int j = 0;\n    bool capitalize_next = true;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '_' || str[i] == '-') {\n            capitalize_next = true;\n        } else if (capitalize_next) {\n            result[j++] = toupper(str[i]);\n            capitalize_next = false;\n        } else {\n            result[j++] = tolower(str[i]);\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_pascal_case(const char* str) {\n    if (!str) return NULL;\n    char* result = ahoy_checked_malloc(ahoy_checked_add(strlen(str), 1));\n    int j = 0;\n    bool capitalize_next = true;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '_' || str[i] == '-') {\n            capitalize_next = true;\n        } else if (capitalize_next) {\n            result[j++] = toupper(str[i]);\n            capitalize_next = false;\n        } else {\n            result[j++] = tolower(str[i]);\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
 	},
 	"kebab_case": {
 		Name: "ahoy_string_kebab_case", Category: "string", MethodName: "kebab_case", ReturnType: "string",
 		Params: "s:string", Doc: "Converts to kebab-case",
-		Code: "char* ahoy_string_kebab_case(const char* str) {\n    if (!str) return NULL;\n    char* result = malloc(strlen(str) * 2 + 1);\n    int j = 0;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '_') {\n            result[j++] = '-';\n        } else if (isupper(str[i]) && i > 0) {\n            result[j++] = '-';\n            result[j++] = tolower(str[i]);\n        } else {\n            result[j++] = tolower(str[i]);\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
+		Code: "char* ahoy_string_kebab_case(const char* str) {\n    if (!str) return NULL;\n    char* result = ahoy_checked_malloc(ahoy_checked_add(ahoy_checked_mul(strlen(str), 2), 1));\n    int j = 0;\n    for (int i = 0; str[i]; i++) {\n        if (str[i] == ' ' || str[i] == '_') {\n            result[j++] = '-';\n        } else if (isupper(str[i]) && i > 0) {\n            result[j++] = '-';\n            result[j++] = tolower(str[i]);\n        } else {\n            result[j++] = tolower(str[i]);\n        }\n    }\n    result[j] = '\\0';\n    return result;\n}\n",
 	},
 	"split": {
 		Name: "ahoy_string_split", Category: "string", MethodName: "split", ReturnType: "array[string]",
 		Params: "s:string, delimiter:string", Doc: "Splits string by delimiter",
-		Code: "char** ahoy_string_split(const char* str, const char* delim) {\n    if (!str || !delim) return NULL;\n    char* str_copy = ahoy_string_dup(str);\n    int count = 1;\n    for (const char* p = str; *p; p++) {\n        if (strstr(p, delim) == p) count++;\n    }\n    char** result = malloc((count + 1) * sizeof(char*));\n    char* token = strtok(str_copy, delim);\n    int i = 0;\n    while (token != NULL) {\n        result[i++] = ahoy_string_dup(token);\n        token = strtok(NULL, delim);\n    }\n    result[i] = NULL;\n    free(str_copy);\n    return result;\n}\n",
+		Code: "char** ahoy_string_split(const char* str, const char* delim) {\n    if (!str || !delim) return NULL;\n    char* str_copy = ahoy_string_dup(str);\n    int count = 1;\n    for (const char* p = str; *p; p++) {\n        if (strstr(p, delim) == p) count++;\n    }\n    char** result = ahoy_checked_malloc(ahoy_checked_mul((size_t)(count + 1), sizeof(char*)));\n    char* token = strtok(str_copy, delim);\n    int i = 0;\n    while (token != NULL) {\n        result[i++] = ahoy_string_dup(token);\n        token = strtok(NULL, delim);\n    }\n    result[i] = NULL;\n    free(str_copy);\n    return result;\n}\n",
 	},
 	"contains_ci": {
 		Name: "ahoy_string_contains_ci", Category: "string", MethodName: "contains_ci", ReturnType: "bool",
@@ -246,22 +246,22 @@ var StringMethods = map[string]StdlibFunc{
 	"byte_slice": {
 		Name: "ahoy_string_byte_slice", Category: "string", MethodName: "byte_slice", ReturnType: "string",
 		Params: "s:string, a:int, b:int", Doc: "UTF-8-safe slice: positions snap down to lead bytes",
-		Code: "char* ahoy_string_byte_slice(const char* text, int a, int b) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t s0 = ahoy_string_snap(base, len, a < 0 ? 0 : (size_t)a);\n    size_t s1 = ahoy_string_snap(base, len, b < 0 ? 0 : (size_t)b);\n    if (s1 < s0) s1 = s0;\n    char* out = malloc(s1 - s0 + 1);\n    memcpy(out, base + s0, s1 - s0);\n    out[s1 - s0] = 0;\n    return out;\n}\n",
+		Code: "char* ahoy_string_byte_slice(const char* text, int a, int b) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t s0 = ahoy_string_snap(base, len, a < 0 ? 0 : (size_t)a);\n    size_t s1 = ahoy_string_snap(base, len, b < 0 ? 0 : (size_t)b);\n    if (s1 < s0) s1 = s0;\n    char* out = ahoy_checked_malloc(ahoy_checked_add(s1 - s0, 1));\n    memcpy(out, base + s0, s1 - s0);\n    out[s1 - s0] = 0;\n    return out;\n}\n",
 	},
 	"prefix": {
 		Name: "ahoy_string_prefix", Category: "string", MethodName: "prefix", ReturnType: "string",
 		Params: "s:string, n:int", Doc: "First n bytes snapped down to a UTF-8 boundary",
-		Code: "char* ahoy_string_prefix(const char* text, int n) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t k = ahoy_string_snap(base, len, n < 0 ? 0 : (size_t)n);\n    char* out = malloc(k + 1);\n    memcpy(out, base, k);\n    out[k] = 0;\n    return out;\n}\n",
+		Code: "char* ahoy_string_prefix(const char* text, int n) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t k = ahoy_string_snap(base, len, n < 0 ? 0 : (size_t)n);\n    char* out = ahoy_checked_malloc(ahoy_checked_add(k, 1));\n    memcpy(out, base, k);\n    out[k] = 0;\n    return out;\n}\n",
 	},
 	"insert_at": {
 		Name: "ahoy_string_insert_at", Category: "string", MethodName: "insert_at", ReturnType: "string",
 		Params: "s:string, pos:int, code:int", Doc: "Insert codepoint at byte pos (snapped); encodes as UTF-8",
-		Code: "char* ahoy_string_insert_at(const char* text, int pos, int ch) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t at = ahoy_string_snap(base, len, pos < 0 ? 0 : (size_t)pos);\n    char enc[4]; int nb = 1;\n    if (ch < 0) ch = 0;\n    if (ch < 0x80) { enc[0] = (char)ch; nb = 1; }\n    else if (ch < 0x800) { enc[0] = (char)(0xC0 | (ch >> 6)); enc[1] = (char)(0x80 | (ch & 0x3F)); nb = 2; }\n    else if (ch < 0x10000) { enc[0] = (char)(0xE0 | (ch >> 12)); enc[1] = (char)(0x80 | ((ch >> 6) & 0x3F)); enc[2] = (char)(0x80 | (ch & 0x3F)); nb = 3; }\n    else { enc[0] = '?'; nb = 1; }\n    char* out = malloc(len + (size_t)nb + 1);\n    memcpy(out, base, at);\n    memcpy(out + at, enc, (size_t)nb);\n    memcpy(out + at + (size_t)nb, base + at, len - at + 1);\n    return out;\n}\n",
+		Code: "char* ahoy_string_insert_at(const char* text, int pos, int ch) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t at = ahoy_string_snap(base, len, pos < 0 ? 0 : (size_t)pos);\n    char enc[4]; int nb = 1;\n    if (ch < 0) ch = 0;\n    if (ch < 0x80) { enc[0] = (char)ch; nb = 1; }\n    else if (ch < 0x800) { enc[0] = (char)(0xC0 | (ch >> 6)); enc[1] = (char)(0x80 | (ch & 0x3F)); nb = 2; }\n    else if (ch < 0x10000) { enc[0] = (char)(0xE0 | (ch >> 12)); enc[1] = (char)(0x80 | ((ch >> 6) & 0x3F)); enc[2] = (char)(0x80 | (ch & 0x3F)); nb = 3; }\n    else { enc[0] = '?'; nb = 1; }\n    char* out = ahoy_checked_malloc(ahoy_checked_add(ahoy_checked_add(len, (size_t)nb), 1));\n    memcpy(out, base, at);\n    memcpy(out + at, enc, (size_t)nb);\n    memcpy(out + at + (size_t)nb, base + at, len - at + 1);\n    return out;\n}\n",
 	},
 	"delete_range": {
 		Name: "ahoy_string_delete_range", Category: "string", MethodName: "delete_range", ReturnType: "string",
 		Params: "s:string, a:int, b:int", Doc: "Delete byte range [a,b) snapped to UTF-8 boundaries",
-		Code: "char* ahoy_string_delete_range(const char* text, int a, int b) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t s0 = ahoy_string_snap(base, len, a < 0 ? 0 : (size_t)a);\n    size_t s1 = ahoy_string_snap(base, len, b < 0 ? 0 : (size_t)b);\n    if (s1 < s0) s1 = s0;\n    char* out = malloc(len - (s1 - s0) + 1);\n    memcpy(out, base, s0);\n    memcpy(out + s0, base + s1, len - s1 + 1);\n    return out;\n}\n",
+		Code: "char* ahoy_string_delete_range(const char* text, int a, int b) {\n    const char* base = text ? text : \"\";\n    size_t len = strlen(base);\n    size_t s0 = ahoy_string_snap(base, len, a < 0 ? 0 : (size_t)a);\n    size_t s1 = ahoy_string_snap(base, len, b < 0 ? 0 : (size_t)b);\n    if (s1 < s0) s1 = s0;\n    char* out = ahoy_checked_malloc(ahoy_checked_add(len - (s1 - s0), 1));\n    memcpy(out, base, s0);\n    memcpy(out + s0, base + s1, len - s1 + 1);\n    return out;\n}\n",
 	},
 	"utf8_len": {
 		Name: "ahoy_string_utf8_len", Category: "string", MethodName: "utf8_len", ReturnType: "int",
@@ -308,7 +308,9 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	"sleep":           {Name: "sleep", Category: "builtin", MethodName: "sleep", ReturnType: "void", Params: "milliseconds:int", Doc: "Pauses execution"},
 	"exit":            {Name: "exit", Category: "builtin", MethodName: "exit", ReturnType: "void", Params: "code:int", Doc: "Exits with code"},
 	"rand":            {Name: "rand", Category: "builtin", MethodName: "rand", ReturnType: "int", Params: "", Doc: "Returns random integer"},
-	"rand_range":      {Name: "rand_range", Category: "builtin", MethodName: "rand_range", ReturnType: "int", Params: "min:int, max:int", Doc: "Returns random in range"},
+	"rand_range":      {Name: "rand_range", Category: "builtin", MethodName: "rand_range", ReturnType: "int", Params: "min:int, max:int", Doc: "Returns random integer in range (inclusive)"},
+	"randi":           {Name: "randi", Category: "builtin", MethodName: "randi", ReturnType: "int", Params: "lo:int, hi:int", Doc: "Random integer in [lo, hi] (inclusive)"},
+	"randf":           {Name: "randf", Category: "builtin", MethodName: "randf", ReturnType: "float", Params: "lo:float, hi:float", Doc: "Random float in [lo, hi]"},
 	// The math builtins.
 	"abs":      {Name: "abs", Category: "builtin", MethodName: "abs", ReturnType: "float", Params: "x:float", Doc: "The absolute value"},
 	"min":      {Name: "min", Category: "builtin", MethodName: "min", ReturnType: "float", Params: "a:float, b:float", Doc: "The smaller of two numbers"},

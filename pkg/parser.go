@@ -561,9 +561,6 @@ func (p *Parser) peek(offset int) Token {
 // object literal body. Besides `name:` / `"name":`, an identifier followed by
 // a comma or `}` is the shorthand `Point{x, y}`.
 func (p *Parser) looksLikeObjectFields() bool {
-	if p.current().Type == TOKEN_DOT && p.peek(1).Type == TOKEN_DOT {
-		return true // struct update spread: V{..base}
-	}
 	if p.current().Type == TOKEN_STRING {
 		return p.peek(1).Type == TOKEN_ASSIGN
 	}
@@ -998,6 +995,15 @@ func (p *Parser) inferType(node *ASTNode) string {
 		// Remove "struct:" prefix if present
 		objectType = strings.TrimPrefix(objectType, "struct:")
 
+		// Container counts are pointer-sized in the runtime (size_t), so
+		// `arr.length`, `view.length`, `buf.length` and `dict.size` must read
+		// as a wide integer. Storing one in an `int` is now a checker error
+		// instead of a silent 64->32 truncation.
+		if (node.Value == "length" || node.Value == "len" || node.Value == "size") &&
+			(isCollectionTypeName(objectType) || strings.HasPrefix(objectType, "soa_col[")) {
+			return "size_t"
+		}
+
 		// Look up the struct definition
 		structDef, exists := p.structs[objectType]
 		if !exists {
@@ -1106,7 +1112,7 @@ func (p *Parser) inferType(node *ASTNode) string {
 			if p.soaStructs[recv] {
 				switch node.Value {
 				case "length", "len":
-					return "int"
+					return "size_t"
 				case "push", "clear", "destroy":
 					return "void"
 				}
@@ -1120,7 +1126,7 @@ func (p *Parser) inferType(node *ASTNode) string {
 				}
 				switch node.Value {
 				case "length", "len":
-					return "int"
+					return "size_t"
 				case "push", "clear":
 					return "void"
 				case "view":
@@ -1129,7 +1135,7 @@ func (p *Parser) inferType(node *ASTNode) string {
 			}
 		}
 		// Non-owning views: `xs.view(lo, hi)` keeps xs's element type;
-		// `.length()`/`.len()` answer int.
+		// `.length()`/`.len()` answer a pointer-sized count.
 		if node.Value == "view" && len(node.Children) > 0 {
 			recv := p.inferType(node.Children[0])
 			if strings.HasPrefix(recv, "view[") && strings.HasSuffix(recv, "]") {
@@ -1143,8 +1149,9 @@ func (p *Parser) inferType(node *ASTNode) string {
 			}
 		}
 		if (node.Value == "length" || node.Value == "len") && len(node.Children) > 0 {
-			if strings.HasPrefix(p.inferType(node.Children[0]), "view[") {
-				return "int"
+			recv := p.inferType(node.Children[0])
+			if isCollectionTypeName(recv) || strings.HasPrefix(recv, "soa_col[") {
+				return "size_t"
 			}
 		}
 		return "unknown"
@@ -1159,6 +1166,12 @@ func (p *Parser) inferType(node *ASTNode) string {
 	case NODE_CALL:
 		// Handle function calls - infer return type from function signature
 		funcName := node.Value
+
+		// Container lengths are pointer-sized runtime values. Keep len()
+		// wide so assigning it to int requires an explicit narrowing cast.
+		if (funcName == "len" || funcName == "length") && len(node.Children) > 0 {
+			return "size_t"
+		}
 
 		// Buffer builtins carry their lane in the spelling; grow keeps
 		// its source's lane. The checker leans on these for lane rules.
@@ -1326,8 +1339,21 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 		return true
 	}
 
-	// Allow int to float conversion
+	// Allow int to float conversion for assignments and returns. Call
+	// arguments are held to strict numeric types in argumentTypesCompatible.
 	if expectedType == "float" && actualType == "int" {
+		return true
+	}
+
+	// A pointer-sized/64-bit integer never fits in a 32-bit integer without
+	// losing bits. This is the C interop trap where `size_t`/`intptr_t` from
+	// a header silently became a truncated `int`. Require an explicit cast
+	// (int(value)) so narrowing is visible at the call site. Widening in the
+	// other direction stays implicit.
+	if isNarrowAhoyIntType(expectedType) && isWideAhoyIntType(actualType) {
+		return false
+	}
+	if isWideAhoyIntType(expectedType) && isNarrowAhoyIntType(actualType) {
 		return true
 	}
 
@@ -1404,8 +1430,9 @@ func (p *Parser) collectionTypeMatches(expectedType, actualType string) bool {
 		return false
 	}
 
-	// The literal carries no element type - the annotation supplies it.
-	if actualArgs == "" {
+	// A bare container name (`array`, `dict`) is an untyped wildcard. So is a
+	// literal that carries no element type - the annotation supplies it.
+	if expectedArgs == "" || actualArgs == "" {
 		return true
 	}
 

@@ -150,7 +150,10 @@ func cloneCodeGenerator(src *CodeGenerator) *CodeGenerator {
 	dst.parsedCHeaders = copyMap(src.parsedCHeaders)
 	dst.escapedFiles = copyMap(src.escapedFiles)
 
-	// Per-function state is rebuilt by generateFunction.
+	// Per-function state is rebuilt by generateFunction. `variables` is
+	// function-local too: workers assign into it while generating bodies
+	// (functionValueType reads it), so sharing the parent map is a data race.
+	dst.variables = copyMap(src.variables)
 	dst.functionVars = nil
 	dst.dictSourcedVars = nil
 	dst.dictSourcedKeys = nil

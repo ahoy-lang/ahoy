@@ -71,7 +71,8 @@ $
 @ main || do
 	xs: array[int] = [1, 2, 3]
 	print(xs)
-	n: int = xs.length()
+	nl: xs.length()
+	n: int = int(nl)
 	print(n)
 	xs.push(4)
 	print(xs)
@@ -1073,7 +1074,8 @@ $
 	ps: P = P.new()
 	ps.push(1, 2)
 	ps.push(3, 4)
-	n: int = ps.length()
+	nl: ps.length()
+	n: int = int(nl)
 	print(n, ps.x[0], ps.y[1])
 	ps.x[0] = 7
 	print(ps.x[0])
@@ -1109,7 +1111,8 @@ $
 	xs.pop()
 	xs.clear()
 	u: string = p.b.upper()
-	n: int = xs.length()
+	nl: xs.length()
+	n: int = int(nl)
 	print(s, u, n)
 $
 `
@@ -1222,11 +1225,13 @@ func TestTypedIRBufferAndViewParity(t *testing.T) {
 	b: buffer[int] = buffer_int(3)
 	b[0] = 7
 	b[1] = 9
-	n: int = len(b)
+	nl: len(b)
+	n: int = int(nl)
 	print(b[0], n)
 	xs: array[int] = [1, 2, 3, 4]
 	v: view[int] = xs.view(1, 3)
-	m: int = v.length()
+	ml: v.length()
+	m: int = int(ml)
 	print(v[0], m)
 	v[0] = 42
 	print(xs[1])
@@ -1436,7 +1441,8 @@ func TestTypedIRDictParityWithCodegen(t *testing.T) {
 	x: int = d["a"]
 	print(x)
 	d["c"]: 3
-	n: int = d.length
+	nl: d.length
+	n: int = int(nl)
 	print(n)
 	print(d)
 	d["b"] = 7

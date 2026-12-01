@@ -100,6 +100,7 @@ func FormatSource(source string) string {
 func FormatSourceWithOptions(source string, options FormatOptions) string {
 	options = options.withDefaults()
 	lines := normaliseLines(source, options.Indent)
+	lines = collapseOwnedBodyLines(lines)
 	assignIndent(lines)
 	lines = groupSignatureLines(lines)
 	lines = groupStructFieldLines(lines, options)
@@ -111,6 +112,8 @@ func FormatSourceWithOptions(source string, options FormatOptions) string {
 	lines = expandWideCalls(lines, options)
 	lines = collapseSwitchArms(lines, options)
 	lines = collapseBlocks(lines, options)
+	lines = expandWideSignatures(lines, options)
+	lines = expandWideStringAssignments(lines, options)
 	return renderLines(lines, options.Indent)
 }
 
@@ -141,6 +144,11 @@ type fLine struct {
 func normaliseLines(source, indent string) []*fLine {
 	raw := strings.Split(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
 	out := make([]*fLine, 0, len(raw))
+	// A wrapped function signature spans several lines: the `|...|` opened
+	// on a `@ name |` line closes on a later continuation. Remember that
+	// state so colons in the continuation stay tight and its indent survives.
+	sigParams := false
+	sigDeclIndent := 0
 	for _, line := range raw {
 		line = strings.ReplaceAll(line, "\t", indent)
 		line = strings.TrimRight(line, " ")
@@ -156,6 +164,16 @@ func normaliseLines(source, indent string) []*fLine {
 		}
 
 		text := strings.TrimSpace(line)
+		inParams := sigParams
+		if strings.HasPrefix(text, "@") {
+			inParams = topLevelSignaturePipes(text) == 1
+			sigParams = inParams
+			if sigParams {
+				sigDeclIndent = sourceIndent
+			}
+		} else if sigParams && topLevelSignaturePipes(text) > 0 {
+			sigParams = false
+		}
 		selfClosing := false
 		if text == "$" {
 			out = append(out, &fLine{text: "$", closer: true, sourceIndent: sourceIndent})
@@ -165,19 +183,24 @@ func normaliseLines(source, indent string) []*fLine {
 			text = strings.TrimSpace(strings.TrimSuffix(text, "$"))
 			selfClosing = true
 		}
-		text = normaliseSpacing(text)
+		text = normaliseSpacing(text, inParams)
 		if text == "" {
 			out = append(out, &fLine{blank: true})
 			continue
 		}
-		out = append(out, &fLine{text: text, selfClosing: selfClosing, sourceIndent: sourceIndent})
+		f := &fLine{text: text, selfClosing: selfClosing, sourceIndent: sourceIndent}
+		if inParams && !strings.HasPrefix(text, "@") {
+			f.keepIndent = true
+			f.fixedIndent = sigDeclIndent + 1
+		}
+		out = append(out, f)
 	}
 	return out
 }
 
 // normaliseSpacing rewrites the spacing of one line. String literals and
 // comments are copied through untouched.
-func normaliseSpacing(line string) string {
+func normaliseSpacing(line string, inParams bool) string {
 	if strings.HasPrefix(line, "?") {
 		return line // a comment line is left exactly as written
 	}
@@ -264,7 +287,7 @@ func normaliseSpacing(line string) string {
 			// Parameter annotations are tight: |p0:int, p1:string|. This
 			// applies to both `name: T` and grouped `(a, b): T` parameters,
 			// but not to ordinary declarations outside the parameter list.
-			if insideParameterList(runes, i) || insideLambdaParams(runes, i) || beforeTupleWalrus(runes, i) {
+			if inParams || insideParameterList(runes, i) || insideLambdaParams(runes, i) || beforeTupleWalrus(runes, i) {
 				trimTrailingSpace(&b)
 				b.WriteString(":")
 				for i+1 < len(runes) && runes[i+1] == ' ' {
@@ -585,6 +608,51 @@ func stripExplicitVoid(text string) string {
 		return text
 	}
 	return string([]rune(text)[:close+1]) + " " + strings.TrimLeft(after, " ")
+}
+
+// collapseOwnedBodyLines joins a one-statement block body that already
+// carries its own `$` onto its header before indentation is assigned:
+//
+//	if cond then
+//	  stmt $
+//
+// becomes `if cond then stmt $`. Doing this before assignIndent keeps the
+// following lines at the right level.
+func collapseOwnedBodyLines(lines []*fLine) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if i+1 < len(lines) && !line.blank && !line.closer && !line.selfClosing &&
+			blockHeaderKind(line.text) {
+			body := lines[i+1]
+			if body.selfClosing && !body.blank && !opensBlock(body.text) &&
+				body.sourceIndent == line.sourceIndent+1 {
+				joined := strings.TrimSpace(line.text) + " " + strings.TrimSpace(body.text)
+				if len([]rune(joined)) <= callMaxWidth {
+					out = append(out, &fLine{
+						text: joined, indent: line.indent, selfClosing: true,
+						sourceIndent: line.sourceIndent,
+					})
+					i++ // consume the body line
+					continue
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// blockHeaderKind reports whether a line is a control-flow block header that
+// may carry its single statement on the same line.
+func blockHeaderKind(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{"if ", "elif ", "else", "when ", "loop ", "while ", "until "} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // collapseReturnTypeRepetition shortens runs of identical return types in a
@@ -1120,6 +1188,11 @@ func assignIndent(lines []*fLine) {
 		}
 		if line.keepIndent {
 			line.indent = line.fixedIndent
+			// A wrapped signature's last continuation still carries the body
+			// marker; keep its assigned indent but open the block it declares.
+			if !line.selfClosing && opensBlock(strings.TrimSpace(line.text)) {
+				stack = append(stack, fFrame{kind: frameBlock, sourceIndent: line.sourceIndent})
+			}
 			continue
 		}
 		trimmed := strings.TrimSpace(line.text)
@@ -1636,6 +1709,51 @@ func signatureClosePipeIndex(text string) int {
 	return close
 }
 
+// topLevelSignaturePipes counts the declaration's parameter pipes on a line,
+// ignoring pipes inside strings, brackets and fn|...| function types. One pipe
+// means an unclosed parameter list (the signature wraps onto later lines).
+func topLevelSignaturePipes(line string) int {
+	runes := []rune(line)
+	inString := rune(0)
+	depth, fnDepth, count := 0, 0, 0
+	for i, ch := range runes {
+		if inString != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`', '\'':
+			inString = ch
+		case '(', '[':
+			depth++
+		case ')', ']':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			if depth > 0 {
+				continue
+			}
+			if fnDepth > 0 {
+				fnDepth--
+				continue
+			}
+			if previousWordIsFn(runes, i) {
+				fnDepth++
+				continue
+			}
+			count++
+		}
+	}
+	return count
+}
+
 func previousWordIsFn(runes []rune, pipe int) bool {
 	j := pipe - 1
 	for j >= 0 && runes[j] == ' ' {
@@ -1661,11 +1779,28 @@ func isLambdaBodyDo(text string, idx int) bool {
 	code, _ := splitComment(text)
 	runes := []rune(code)
 	for i := 0; i < idx && i < len(runes); i++ {
-		if runes[i] == '=' {
+		if isAssignmentEquals(runes, i) {
 			return true
 		}
 	}
 	return false
+}
+
+// isAssignmentEquals reports whether the '=' at i is an assignment operator
+// rather than part of a comparison or compound operator. `<=`, `>=`, `==`,
+// `!=`, `+=` etc. must not make a `do` look like a lambda body: a condition
+// loop such as `loop while n <= 999 do` still opens an indented block.
+func isAssignmentEquals(runes []rune, i int) bool {
+	if i < 0 || i >= len(runes) || runes[i] != '=' {
+		return false
+	}
+	if i+1 < len(runes) && runes[i+1] == '=' {
+		return false
+	}
+	if i > 0 && strings.ContainsRune("=!<>+-*/%&|^", runes[i-1]) {
+		return false
+	}
+	return true
 }
 
 // hasTopLevelKeywordOutsideStrings is like hasKeywordOutsideStrings, but it
@@ -2450,13 +2585,35 @@ func expandWideCalls(lines []*fLine, options FormatOptions) []*fLine {
 		}
 		prefix := code[:start]
 		suffix := code[end+1:]
-		out = append(out, &fLine{text: prefix + string(open) + parts[0] + ",", indent: line.indent})
-		for _, part := range parts[1:] {
+		out = append(out, &fLine{text: prefix + string(open), indent: line.indent})
+
+		// Pack as many arguments as fit on each continuation line instead
+		// of spending one line per argument.
+		width := callMaxWidth - (line.indent+1)*len(options.Indent)
+		if width < 20 {
+			width = 20
+		}
+		group := make([]string, 0, 4)
+		flush := func() {
+			if len(group) == 0 {
+				return
+			}
 			out = append(out, &fLine{
-				text: part + ",", indent: line.indent + 1,
+				text: strings.Join(group, ", ") + ",", indent: line.indent + 1,
 				fixedIndent: line.indent + 1, keepIndent: true,
 			})
+			group = group[:0]
 		}
+		for _, part := range parts {
+			candidate := strings.Join(append(append([]string(nil), group...), part), ", ") + ","
+			if len([]rune(candidate)) > width && len(group) > 0 {
+				flush()
+				candidate = part + ","
+			}
+			group = append(group, part)
+		}
+		flush()
+
 		last := &fLine{text: string(close) + suffix, indent: line.indent, selfClosing: line.selfClosing}
 		if comment != "" {
 			last.text += " " + comment
@@ -2464,6 +2621,231 @@ func expandWideCalls(lines []*fLine, options FormatOptions) []*fLine {
 		out = append(out, last)
 	}
 	return out
+}
+
+// expandWideSignatures wraps a function declaration whose parameter pipe makes
+// the line wider than MaxWidth. The break is made on a top-level comma, so a
+// grouped parameter such as `(a, b):T` stays together on one continuation
+// line. The parser accepts newlines inside `|...|`, so the result round-trips.
+func expandWideSignatures(lines []*fLine, options FormatOptions) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for _, line := range lines {
+		if line.blank || line.closer || line.keepIndent {
+			out = append(out, line)
+			continue
+		}
+		code, comment := splitComment(line.text)
+		trimmed := strings.TrimSpace(code)
+		// Function-typed parameters contain their own pipe pair; splitting
+		// those needs a full type parser, so leave such signatures alone.
+		if !strings.HasPrefix(trimmed, "@") ||
+			strings.Contains(trimmed, "fn|") || strings.Contains(trimmed, "fn |") {
+			out = append(out, line)
+			continue
+		}
+		total := len([]rune(code)) + line.indent*len(options.Indent)
+		if comment != "" {
+			total += 1 + len([]rune(comment))
+		}
+		if total <= options.MaxWidth {
+			out = append(out, line)
+			continue
+		}
+		open, close, ok := signaturePipeBounds(code)
+		if !ok || close <= open+1 {
+			out = append(out, line)
+			continue
+		}
+		parts := splitTopLevel(code[open+1:close], ',')
+		if len(parts) < 2 {
+			out = append(out, line)
+			continue
+		}
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+		}
+		prefix, suffix := code[:open+1], code[close:]
+
+		// Reserve room for the closing pipe and body marker, which only the
+		// last group carries.
+		suffixWidth := len([]rune(suffix))
+		firstBudget := options.MaxWidth - line.indent*len(options.Indent) - len([]rune(prefix)) - suffixWidth
+		contBudget := options.MaxWidth - (line.indent+1)*len(options.Indent) - suffixWidth
+		if firstBudget < 20 {
+			firstBudget = 20
+		}
+		if contBudget < 20 {
+			contBudget = 20
+		}
+		groups := make([][]string, 0, 2)
+		cur := []string{}
+		curLen, budget := 0, firstBudget
+		for _, part := range parts {
+			add := len([]rune(part))
+			if len(cur) > 0 {
+				add += 2 // ", "
+			}
+			if len(cur) > 0 && curLen+add > budget {
+				groups = append(groups, cur)
+				cur, curLen, budget = nil, 0, contBudget
+				add = len([]rune(part))
+			}
+			cur = append(cur, part)
+			curLen += add
+		}
+		if len(cur) > 0 {
+			groups = append(groups, cur)
+		}
+		if len(groups) < 2 {
+			out = append(out, line)
+			continue
+		}
+		for i, group := range groups {
+			text := strings.Join(group, ", ")
+			if i == 0 {
+				text = prefix + text
+			}
+			if i < len(groups)-1 {
+				text += ","
+			} else {
+				text += suffix
+				if comment != "" {
+					text += " " + comment
+				}
+			}
+			wrapped := &fLine{text: text, indent: line.indent, selfClosing: line.selfClosing}
+			if i > 0 {
+				wrapped.indent = line.indent + 1
+				// Keep each continuation at its assigned level: later passes
+				// must not re-indent or re-wrap it.
+				wrapped.keepIndent = true
+				wrapped.fixedIndent = wrapped.indent
+			}
+			out = append(out, wrapped)
+		}
+	}
+	return out
+}
+
+// expandWideStringAssignments wraps an over-long string declaration. Ahoy
+// tokenizes line by line, so a quoted literal cannot span physical lines and
+// multi-line expressions are not accepted either. The only way to keep the
+// exact string value while staying within MaxWidth is to build it with `+=`
+// statements, split at the literal's own `\n` boundaries:
+//
+//	body: "line one\nline two\n"
+//
+// becomes
+//
+//	body: "line one\n"
+//	body += "line two\n"
+//
+// Only simple assignments to an identifier are rewritten; anything else is
+// left alone rather than risk changing the program's meaning.
+func expandWideStringAssignments(lines []*fLine, options FormatOptions) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for _, line := range lines {
+		if line.blank || line.closer || line.selfClosing || line.keepIndent {
+			out = append(out, line)
+			continue
+		}
+		code, comment := splitComment(line.text)
+		if len([]rune(code))+line.indent*len(options.Indent) <= options.MaxWidth {
+			out = append(out, line)
+			continue
+		}
+		q := strings.IndexByte(code, '"')
+		if q <= 0 || !strings.HasSuffix(code, "\"") ||
+			(q > 1 && code[q-1] == 'f' && !isWordByte(code[q-2])) {
+			// f-strings and literals followed by other code cannot be split.
+			out = append(out, line)
+			continue
+		}
+		inner := code[q+1 : len(code)-1]
+		chunks := splitStringAtNewlines(inner)
+		if len(chunks) < 2 {
+			out = append(out, line)
+			continue
+		}
+		lhs := strings.TrimSpace(code[:q])
+		name := lhs
+		if i := strings.IndexByte(lhs, ':'); i >= 0 {
+			name = strings.TrimSpace(lhs[:i])
+		}
+		eq := strings.IndexByte(lhs, '=')
+		if eq >= 0 {
+			name = strings.TrimSpace(lhs[:eq])
+		}
+		if !isFormatIdentifier(name) {
+			out = append(out, line)
+			continue
+		}
+		firstPrefix := strings.TrimSuffix(lhs, ":") + ": "
+		if eq >= 0 {
+			firstPrefix = strings.TrimSpace(lhs[:eq+1]) + " "
+		}
+
+		width := options.MaxWidth - line.indent*len(options.Indent)
+		if width < 20 {
+			width = 20
+		}
+		grouped := make([]string, 0, 2)
+		cur := ""
+		flush := func() {
+			if cur != "" {
+				grouped = append(grouped, cur)
+				cur = ""
+			}
+		}
+		for _, chunk := range chunks {
+			candidate := cur + chunk
+			lineLen := len([]rune(name + " += \"" + candidate + "\""))
+			if cur != "" && lineLen > width {
+				flush()
+				candidate = chunk
+			}
+			cur = candidate
+		}
+		flush()
+		if len(grouped) < 2 {
+			out = append(out, line)
+			continue
+		}
+		for i, group := range grouped {
+			text := name + " += \"" + group + "\""
+			if i == 0 {
+				text = firstPrefix + "\"" + group + "\""
+			}
+			if i == len(grouped)-1 && comment != "" {
+				text += " " + comment
+			}
+			out = append(out, &fLine{text: text, indent: line.indent, sourceIndent: line.sourceIndent})
+		}
+	}
+	return out
+}
+
+// splitStringAtNewlines splits a quoted string's source text after each real
+// `\n` escape. Escaped backslashes (`\\n`) are left alone.
+func splitStringAtNewlines(inner string) []string {
+	var chunks []string
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			continue
+		}
+		if i+1 < len(inner) && inner[i+1] == 'n' {
+			chunks = append(chunks, inner[start:i+2])
+			start = i + 2
+			i++
+			continue
+		}
+		i++ // skip the escaped character
+	}
+	if start < len(inner) {
+		chunks = append(chunks, inner[start:])
+	}
+	return chunks
 }
 
 // renderLines joins the lines, collapsing blank runs and trimming the ends.

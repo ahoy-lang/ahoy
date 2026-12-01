@@ -90,7 +90,7 @@ func TestLoopGuardKeepsChecksForOtherIndexes(t *testing.T) {
 	print(a[0])
 $
 `)
-	body := loopBodyContaining(t, c, "int __idx = j; AhoyBufferF32* __b = a;")
+	body := loopBodyContaining(t, c, "intptr_t __idx = j; AhoyBufferF32* __b = a;")
 	if !strings.Contains(body, "Buffer bounds violation") {
 		t.Fatalf("expected the unchecked-index store to keep its bounds check:\n%s", body)
 	}

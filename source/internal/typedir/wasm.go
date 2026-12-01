@@ -338,6 +338,7 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 	assign(fn.Defers)
 	// Reserve one i32 temp local per array literal in this function.
 	arrayTemps := 0
+	rangeLoops := 0 // one extra temp local per `to` loop for its snapshot bound
 	var countArrays func(*Expr)
 	countArrays = func(e *Expr) {
 		if e == nil {
@@ -357,6 +358,9 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 	countStmts = func(list []Stmt) {
 		for i := range list {
 			s := &list[i]
+			if s.Kind == StmtForRange {
+				rangeLoops++
+			}
 			countArrays(s.Expr)
 			countArrays(s.Index)
 			countArrays(s.Base)
@@ -380,9 +384,10 @@ func (g *wasmGen) function(fn *Function) ([]byte, error) {
 	for i := 0; i < arrayTemps; i++ {
 		g.locals = append(g.locals, wasmI32)
 	}
-	// Scratch locals for string values, print and concatenation. Locals are
-	// zero-initialized and cost nothing unless used.
-	for i := 0; i < 16; i++ {
+	// Scratch locals for string values, print, concatenation and snapshotted
+	// range-loop bounds. Locals are zero-initialized and cost nothing unless
+	// used.
+	for i := 0; i < 16+rangeLoops; i++ {
 		g.locals = append(g.locals, wasmI32)
 	}
 	ftIndex := len(g.moduleTypes)
@@ -1365,16 +1370,21 @@ func (g *wasmGen) forRange(s *Stmt) error {
 	g.op(0x21)
 	g.u32(idx)
 	g.bindings[len(g.bindings)-1][s.Name] = idx
+	// Snapshot the exclusive upper bound once in a temp local. Re-evaluating
+	// `end` in the condition would re-read a growing container every pass.
+	bound := g.tempLocal()
+	if _, err := g.expr(s.End); err != nil {
+		return err
+	}
+	g.localSet(bound)
 	g.op(0x02, 0x40)
 	g.op(0x03, 0x40)
 	g.loops = append(g.loops, wasmLoop{breakDepth: 1, continueDepth: 0})
 	g.pushBindings()
 	g.op(0x20)
 	g.u32(idx)
-	if _, err := g.expr(s.End); err != nil {
-		g.popBindings()
-		return err
-	}
+	g.op(0x20)
+	g.u32(bound)
 	g.op(0x48) // i32.lt_s
 	g.op(0x45)
 	g.op(0x0d)

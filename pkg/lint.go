@@ -170,8 +170,8 @@ func ParseLintWithPathContext(ctx context.Context, tokens []Token, sourceFilePat
 // as already defined, so a function that is used in one file and declared in
 // another is not reported as undefined. programMethods carries the other
 // files' methods the same way, so method calls validate across files.
-func ParseLintWithPathInProgram(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry) (*ASTNode, []ParseError) {
-	return parseLint(tokens, sourceFilePath, programNames, programMethods)
+func ParseLintWithPathInProgram(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return parseLint(tokens, sourceFilePath, programNames, programMethods, programFunctions...)
 }
 
 // ParseLintWithPathInProgramTypes is ParseLintWithPathInProgram plus the
@@ -179,30 +179,30 @@ func ParseLintWithPathInProgram(tokens []Token, sourceFilePath string, programNa
 // the sibling files' type tables a method declared away from its struct (or a
 // function-valued struct field called from another file) looks undefined even
 // though code generation merges the whole package. nil means "only this file".
-func ParseLintWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
-	return ParseLintWithPathInProgramTypesContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+func ParseLintWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return ParseLintWithPathInProgramTypesContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, programFunctions...)
 }
 
-func ParseLintWithPathInProgramTypesContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
-	return parseLintTypesContext(ctx, tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+func ParseLintWithPathInProgramTypesContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return parseLintTypesContext(ctx, tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, programFunctions...)
 }
 
 // parseLint builds a validation parser, parses, runs the semantic checks, and
 // stamps the source file onto the resulting diagnostics.
-func parseLint(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry) (*ASTNode, []ParseError) {
-	return parseLintContext(context.Background(), tokens, sourceFilePath, programNames, programMethods)
+func parseLint(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return parseLintContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programFunctions...)
 }
 
-func parseLintContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry) (*ASTNode, []ParseError) {
-	return parseLintTypesContext(ctx, tokens, sourceFilePath, programNames, programMethods, nil, nil)
+func parseLintContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return parseLintTypesContext(ctx, tokens, sourceFilePath, programNames, programMethods, nil, nil, programFunctions...)
 }
 
-func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
-	return parseLintTypesContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums)
+func parseLintTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return parseLintTypesContext(context.Background(), tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, programFunctions...)
 }
 
-func parseLintTypesContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) (*ASTNode, []ParseError) {
-	return parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, false, ctx)
+func parseLintTypesContext(ctx context.Context, tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, programFunctions ...map[string]*FunctionSignature) (*ASTNode, []ParseError) {
+	return parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, programFunctions, false, ctx)
 }
 
 // ValidateSemanticsWithPathInProgramTypes runs the same parse and semantic
@@ -210,12 +210,12 @@ func parseLintTypesContext(ctx context.Context, tokens []Token, sourceFilePath s
 // before returning. The compiler's whole-program validation only needs the
 // diagnostics; reusing node chunks avoids allocating and GC'ing a second full
 // AST for every source file on cold builds.
-func ValidateSemanticsWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition) []ParseError {
-	_, diagnostics := parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, true, context.Background())
+func ValidateSemanticsWithPathInProgramTypes(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, programFunctions ...map[string]*FunctionSignature) []ParseError {
+	_, diagnostics := parseLintTypesInternal(tokens, sourceFilePath, programNames, programMethods, programStructs, programEnums, programFunctions, true, context.Background())
 	return diagnostics
 }
 
-func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, recycleAST bool, ctx context.Context) (ast *ASTNode, diagnostics []ParseError) {
+func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames []string, programMethods map[string]map[string]*MethodEntry, programStructs map[string]*StructDefinition, programEnums map[string]*EnumDefinition, programFunctions []map[string]*FunctionSignature, recycleAST bool, ctx context.Context) (ast *ASTNode, diagnostics []ParseError) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -255,7 +255,7 @@ func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames 
 			parser.enums[name] = def
 		}
 	}
-	parser.checkSemantics(ast, programNames, programMethods)
+	parser.checkSemantics(ast, programNames, programMethods, programFunctions...)
 	parser.checkParseBudgetNow()
 	stampErrorFiles(parser.Errors, sourceFilePath)
 	stampNodeFiles(ast, sourceFilePath)

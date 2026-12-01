@@ -720,7 +720,8 @@ func (g *llvmGen) stmt(s *Stmt) error {
 				return err
 			}
 			lt, _ := llvmType(s.Expr.Type)
-			g.emit("call void @%s_set(ptr %s, i32 %s, %s %s)", name, arrayValue, index, lt, value)
+			index = g.index64(index, s.Index.Type)
+			g.emit("call void @%s_set(ptr %s, i64 %s, %s %s)", name, arrayValue, index, lt, value)
 			return nil
 		}
 		if s.Member != "" {
@@ -934,6 +935,33 @@ func (g *llvmGen) elemLLVMType(t Type) string {
 	return lt
 }
 
+// index64 converts an Ahoy index expression to the pointer-sized index used
+// by the array/view runtime helpers. The language `int` stays 32-bit for C
+// ABI compatibility; internal counts and indices are i64 on 64-bit targets.
+func (g *llvmGen) index64(v string, t Type) string {
+	switch t {
+	case TypeInt, TypeI8, TypeI16, TypeI32, TypeU8, TypeU16, TypeU32, TypeChar, TypeBool:
+		out := g.temp("idx64")
+		g.emit("%s = sext %s %s to i64", out, llvmIntType(t), v)
+		return out
+	}
+	return v
+}
+
+func llvmIntType(t Type) string {
+	if lt, err := llvmType(t); err == nil {
+		return lt
+	}
+	return "i32"
+}
+
+// len32 narrows a pointer-sized helper result back to the IR's int type.
+func (g *llvmGen) len32(v string) string {
+	out := g.temp("len32")
+	g.emit("%s = trunc i64 %s to i32", out, v)
+	return out
+}
+
 func (g *llvmGen) predicate(e *Expr) (string, error) {
 	if e.Value != "all" && e.Value != "any" && e.Value != "count_if" &&
 		e.Value != "filter" && e.Value != "find" {
@@ -949,10 +977,10 @@ func (g *llvmGen) predicate(e *Expr) (string, error) {
 		return "", err
 	}
 	length := g.temp("plen")
-	g.emit("%s = call i32 @%s_len(ptr %s)", length, name, base)
+	g.emit("%s = call i64 @%s_len(ptr %s)", length, name, base)
 	idx := g.temp("pidx")
-	g.emit("%s = alloca i32, align 4", idx)
-	g.emit("store i32 0, ptr %s, align 4", idx)
+	g.emit("%s = alloca i64, align 8", idx)
+	g.emit("store i64 0, ptr %s, align 8", idx)
 	arrayStruct := ""
 	if e.Value == "filter" {
 		arrayStruct = g.arrayTypes[g.arrayRuntimeType(arr.Type)]
@@ -989,14 +1017,14 @@ func (g *llvmGen) predicate(e *Expr) (string, error) {
 	g.br(condLabel)
 	g.markLabel(condLabel)
 	cur := g.temp("pcur")
-	g.emit("%s = load i32, ptr %s, align 4", cur, idx)
+	g.emit("%s = load i64, ptr %s, align 8", cur, idx)
 	cmp := g.temp("pcmp")
-	g.emit("%s = icmp slt i32 %s, %s", cmp, cur, length)
+	g.emit("%s = icmp slt i64 %s, %s", cmp, cur, length)
 	g.brCond(cmp, bodyLabel, endLabel)
 	g.markLabel(bodyLabel)
 	elemType, _ := llvmType(arr.Type.Element())
 	elem := g.temp("pelem")
-	g.emit("%s = call %s @%s_get(ptr %s, i32 %s)", elem, elemType, name, base, cur)
+	g.emit("%s = call %s @%s_get(ptr %s, i64 %s)", elem, elemType, name, base, cur)
 	g.bind(e.Param, llvmVar{name: strings.TrimPrefix(elem, "%"), typ: arr.Type.Element(), direct: true})
 	test, err := g.expr(e.Args[1])
 	if err != nil {
@@ -1041,8 +1069,8 @@ func (g *llvmGen) predicate(e *Expr) (string, error) {
 		g.emit("store %s %s, ptr %s, align 4", accType, next, acc)
 	}
 	step := g.temp("pstep")
-	g.emit("%s = add i32 %s, 1", step, cur)
-	g.emit("store i32 %s, ptr %s, align 4", step, idx)
+	g.emit("%s = add i64 %s, 1", step, cur)
+	g.emit("store i64 %s, ptr %s, align 8", step, idx)
 	g.br(condLabel)
 	g.markLabel(endLabel)
 	out := g.temp("presult")
@@ -1067,10 +1095,10 @@ func (g *llvmGen) forIn(s *Stmt) error {
 		return err
 	}
 	lenVal := g.temp("len")
-	g.emit("%s = call i32 @%s_len(ptr %s)", lenVal, name, array)
+	g.emit("%s = call i64 @%s_len(ptr %s)", lenVal, name, array)
 	index := g.temp("idx")
-	g.emit("%s = alloca i32, align 4", index)
-	g.emit("store i32 0, ptr %s, align 4", index)
+	g.emit("%s = alloca i64, align 8", index)
+	g.emit("store i64 0, ptr %s, align 8", index)
 	elemType, _ := llvmType(s.Type)
 	item := g.temp("item")
 	g.emit("%s = alloca %s, align 8", item, elemType)
@@ -1079,15 +1107,15 @@ func (g *llvmGen) forIn(s *Stmt) error {
 	g.emit("br label %%loopcond")
 	g.markLabel("loopcond")
 	cur := g.temp("cur")
-	g.emit("%s = load i32, ptr %s, align 4", cur, index)
+	g.emit("%s = load i64, ptr %s, align 8", cur, index)
 	cmp := g.temp("cmp")
-	g.emit("%s = icmp slt i32 %s, %s", cmp, cur, lenVal)
+	g.emit("%s = icmp slt i64 %s, %s", cmp, cur, lenVal)
 	g.brCond(cmp, "loopbody", "loopend")
 	g.markLabel("loopbody")
 	g.loops = append(g.loops, llvmLoop{breakLabel: "loopend", continueLabel: "loopinc"})
 	g.pushScope()
 	value := g.temp("value")
-	g.emit("%s = call %s @%s_get(ptr %s, i32 %s)", value, elemType, name, array, cur)
+	g.emit("%s = call %s @%s_get(ptr %s, i64 %s)", value, elemType, name, array, cur)
 	g.emit("store %s %s, ptr %s, align 8", elemType, value, item)
 	if err := g.stmts(s.Body); err != nil {
 		return err
@@ -1099,8 +1127,8 @@ func (g *llvmGen) forIn(s *Stmt) error {
 	}
 	g.markLabel("loopinc")
 	next := g.temp("next")
-	g.emit("%s = add i32 %s, 1", next, cur)
-	g.emit("store i32 %s, ptr %s, align 4", next, index)
+	g.emit("%s = add i64 %s, 1", next, cur)
+	g.emit("store i64 %s, ptr %s, align 8", next, index)
 	g.br("loopcond")
 	g.markLabel("loopend")
 	return nil
@@ -1120,14 +1148,18 @@ func (g *llvmGen) forRange(s *Stmt) error {
 		return err
 	}
 	g.store(local, s.Type, start)
-	condLabel, bodyLabel, incLabel, merge := g.label("forcond"), g.label("forbody"), g.label("forinc"), g.label("forend")
-	g.br(condLabel)
-	g.markLabel(condLabel)
-	current := g.load(llvmVar{name: local, typ: s.Type})
+	// Snapshot the exclusive upper bound in the preheader. Evaluating `end`
+	// inside the condition would re-read it each iteration, so a body that
+	// grows the iterated container could extend the loop forever. ForIn
+	// already snapshots its length; `loop while` is the dynamic opt-in.
 	end, err := g.expr(s.End)
 	if err != nil {
 		return err
 	}
+	condLabel, bodyLabel, incLabel, merge := g.label("forcond"), g.label("forbody"), g.label("forinc"), g.label("forend")
+	g.br(condLabel)
+	g.markLabel(condLabel)
+	current := g.load(llvmVar{name: local, typ: s.Type})
 	cmp := g.temp("cmp")
 	op := "icmp slt"
 	if isUnsigned(s.Type) {
@@ -1357,8 +1389,8 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 			return "", err
 		}
 		out := g.temp("dictlen")
-		g.emit("%s = call i32 @%s_len(ptr %s)", out, name, base)
-		return out, nil
+		g.emit("%s = call i64 @%s_len(ptr %s)", out, name, base)
+		return g.len32(out), nil
 	case ExprObjectLit:
 		return g.objectLiteral(e)
 	case ExprMember:
@@ -1381,7 +1413,9 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 			return "", err
 		}
 		out := g.temp("view")
-		g.emit("%s = call ptr @%s_new(ptr %s, i32 %s, i32 %s)", out, name, base, start, end)
+		start = g.index64(start, e.Args[1].Type)
+		end = g.index64(end, e.Args[2].Type)
+		g.emit("%s = call ptr @%s_new(ptr %s, i64 %s, i64 %s)", out, name, base, start, end)
 		return out, nil
 	case ExprBufferNew:
 		arrType := ArrayType(e.Type.Element())
@@ -1445,8 +1479,9 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 			return "", g.unsupported(e.Position, "array indexing on "+string(e.Args[0].Type))
 		}
 		lt, _ := llvmType(e.Type)
+		index = g.index64(index, e.Args[1].Type)
 		out := g.temp("elem")
-		g.emit("%s = call %s @%s_get(ptr %s, i32 %s)", out, lt, name, base, index)
+		g.emit("%s = call %s @%s_get(ptr %s, i64 %s)", out, lt, name, base, index)
 		return out, nil
 	case ExprLen:
 		base, err := g.expr(e.Args[0])
@@ -1463,8 +1498,8 @@ func (g *llvmGen) expr(e *Expr) (string, error) {
 			return "", g.unsupported(e.Position, "array length")
 		}
 		out := g.temp("len")
-		g.emit("%s = call i32 @%s_len(ptr %s)", out, name, base)
-		return out, nil
+		g.emit("%s = call i64 @%s_len(ptr %s)", out, name, base)
+		return g.len32(out), nil
 	case ExprCall:
 		return g.call(e)
 	default:

@@ -135,12 +135,11 @@ func (g *llvmGen) emitDictSupport(typ Type) {
 	g.emit("ret %s zeroinitializer", lt)
 	g.emit("}")
 
-	g.emit("define i32 @%s_len(ptr %%d) {", name)
+	g.emit("define i64 @%s_len(ptr %%d) {", name)
 	g.emit("entry:")
 	g.emit("%%lenp = getelementptr %%%s, ptr %%d, i32 0, i32 1", name)
 	g.emit("%%len = load i64, ptr %%lenp, align 8")
-	g.emit("%%ret = trunc i64 %%len to i32")
-	g.emit("ret i32 %%ret")
+	g.emit("ret i64 %%len")
 	g.emit("}")
 	g.emit("")
 }

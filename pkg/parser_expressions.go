@@ -1045,6 +1045,16 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 						targetScope[varName] = explicitType
 					}
 
+					// A size_t/ptrdiff_t/i64 value cannot fit a 32-bit int.
+					// Declarations historically skipped general type checks,
+					// so catch this narrowing here (assignments and call
+					// arguments go through checkTypeCompatibility).
+					if isNarrowAhoyIntType(explicitType) {
+						if inferred := p.inferType(value); isWideAhoyIntType(inferred) {
+							p.recordErrorAtLine(fmt.Sprintf("Type mismatch (line %d): can't store %s in %s without an explicit %s(...) conversion", line, inferred, explicitType, explicitType), line)
+						}
+					}
+
 					// Validate bool type - don't allow 0 or 1 literal assignments
 					if explicitType == "bool" && value.Type == NODE_NUMBER {
 						if value.Value == "0" || value.Value == "1" {

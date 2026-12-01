@@ -41,7 +41,7 @@ func TestLoopTempsFreedPerIteration(t *testing.T) {
 		t.Errorf("expected per-iteration free of split-result array shell")
 	}
 	// ...with its pieces (owned-strings deep free), not shell-only.
-	if !strings.Contains(out, "for(int __i=0; __i<parts->length; __i++)") {
+	if !strings.Contains(out, "for(size_t __i=0; __i<parts->length; __i++)") {
 		t.Errorf("expected per-iteration deep free of split pieces")
 	}
 	// Plain int array shell freed (no piece loop needed, but must be freed).
@@ -122,7 +122,7 @@ $
 		t.Errorf("expected strdup promotion for owned-read stored into outer var")
 	}
 	// hp's pieces are still freed (no immortalization regression).
-	if !strings.Contains(out, "for(int __i=0; __i<hp->length; __i++)") {
+	if !strings.Contains(out, "for(size_t __i=0; __i<hp->length; __i++)") {
 		t.Errorf("expected hp pieces to still be freed at block exit")
 	}
 }

@@ -137,6 +137,8 @@ the renderer's `frame_time`.
 ```
 rand||               the whole libc range
 rand_range|lo, hi|   inclusive on both ends (raylib GetRandomValue semantics)
+randi|lo, hi|        inclusive integer range, int bounds
+randf|lo, hi|        float range [lo, hi], float bounds
 ```
 
 Seeded once at program start, so every call shares one stream.

@@ -116,7 +116,7 @@ type checker struct {
 // programNames may be nil; it carries the top-level names declared by the other
 // files of the same program. programMethods carries the other files' methods
 // the same way, so method calls validate across files.
-func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMethods map[string]map[string]*MethodEntry) {
+func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMethods map[string]map[string]*MethodEntry, programFunctions ...map[string]*FunctionSignature) {
 	if ast == nil {
 		return
 	}
@@ -165,6 +165,20 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 			mangled := MangleMethodName(recv, name)
 			if _, exists := c.p.functions[mangled]; !exists {
 				c.p.functions[mangled] = e.Sig
+			}
+		}
+	}
+	// Signatures of free functions declared in sibling files. Local
+	// declarations win, so this file's own definition still drives its
+	// diagnostics. With these in place checkArguments validates cross-file
+	// calls the same way it validates local ones.
+	for _, funcs := range programFunctions {
+		for name, sig := range funcs {
+			if sig == nil {
+				continue
+			}
+			if _, exists := c.p.functions[name]; !exists {
+				c.p.functions[name] = sig
 			}
 		}
 	}
@@ -1223,6 +1237,14 @@ func (c *checker) checkStatement(node *ASTNode) {
 		declType := node.DataType
 		if declType == "" {
 			declType = c.inferVarType(childAt(node, 0))
+		}
+		if n, ok, ov := constantIntEval(childAt(node, 0)); ok {
+			lo, hi := constantIntRange(declType)
+			// A u64 literal above MaxInt64 is a valid uint64 bit pattern.
+			u64Literal := declType == "u64" && childAt(node, 0).Type == NODE_NUMBER
+			if (ov && !u64Literal) || n < lo || n > hi {
+				c.errorAt(node, "Constant expression for '%s' overflows %s — use a wider type or split the calculation", node.Value, declType)
+			}
 		}
 		if declType == "char" {
 			c.checkCharSlot(childAt(node, 0), "variable '"+node.Value+"'")
@@ -2424,24 +2446,26 @@ func (c *checker) checkCall(node *ASTNode) {
 		}
 	}
 	// Phase 5 hardening: buffer/grow allocation sizes must be sane.
+	checkSizeExpr := func(arg *ASTNode, label string) {
+		if safetyIsNegativeNumber(arg) {
+			c.warningAt(arg, "%s size is negative; pass 0 instead", label)
+		}
+		if n, ok, ov := constantIntEval(arg); ok {
+			if ov || n > 2147483647 {
+				c.errorAt(arg, "%s size constant expression overflows 32-bit int — check the calculation", label)
+			} else if n > 1073741824 {
+				c.errorAt(arg, "%s size %d is absurd (>1GiB); this is likely an overflowed length — check the calculation", label, n)
+			}
+		}
+	}
 	if name == "buffer" || name == "buffer_int" {
 		if len(node.Children) == 1 {
-			if safetyIsNegativeNumber(node.Children[0]) {
-				c.warningAt(node.Children[0], "%s size is negative; it clamps to empty today, but negative sizes corrupt allocators — pass 0 instead", name)
-			}
-			if safetyIsHugeNumber(node.Children[0]) {
-				c.errorAt(node.Children[0], "%s size %s is absurd (>1GiB); this is likely an overflowed length — check the calculation", name, node.Children[0].Value)
-			}
+			checkSizeExpr(node.Children[0], name)
 		}
 	}
 	if name == "grow" {
 		if len(node.Children) == 2 {
-			if safetyIsNegativeNumber(node.Children[1]) {
-				c.warningAt(node.Children[1], "grow size is negative; it clamps to empty today — pass 0 instead")
-			}
-			if safetyIsHugeNumber(node.Children[1]) {
-				c.errorAt(node.Children[1], "grow size %s is absurd (>1GiB); this is likely an overflowed length", node.Children[1].Value)
-			}
+			checkSizeExpr(node.Children[1], "grow")
 		}
 	}
 	// Unchecked single-capture of a fallible call: f() returns (v, err) but only v captured.
@@ -2648,15 +2672,20 @@ func checkableArgType(t string) bool {
 	}
 }
 
-// argumentTypesCompatible is deliberately conservative. It only rejects
-// combinations that codegen cannot safely represent: non-numeric types that
-// differ, or a distinct value flowing into a wider parameter. Unknown and
-// pointer types stay permissive because C interop relies on implicit casts.
+// argumentTypesCompatible validates a bound call argument. Numeric types are
+// strict (like Go/Rust/Swift): an int never silently becomes a float and vice
+// versa — use float(x) or int(x). Unknown and pointer types stay permissive
+// because C interop relies on implicit casts there.
 func argumentTypesCompatible(p *Parser, expected, actual string, arg *ASTNode) bool {
-	if p.checkTypeCompatibility(expected, actual, arg) {
-		return true
-	}
+	// Strict numeric arguments (Go/Rust/Swift style): an integer never
+	// silently becomes a float and vice versa at a call site. Assignments keep
+	// their legacy int->float rule; callers must spell conversions explicitly
+	// with float(x) or int(x). Width conversions within one family (u32 -> u64,
+	// float -> f32) keep their existing permissive rules.
 	if isNumericAhoyType(expected) && isNumericAhoyType(actual) {
+		return isIntAhoyType(expected) == isIntAhoyType(actual)
+	}
+	if p.checkTypeCompatibility(expected, actual, arg) {
 		return true
 	}
 	if isCollectionTypeName(expected) && isCollectionTypeName(actual) {
@@ -2680,8 +2709,42 @@ func argumentTypesCompatible(p *Parser, expected, actual string, arg *ASTNode) b
 }
 
 func isNumericAhoyType(t string) bool {
+	return isIntAhoyType(t) || isFloatAhoyType(t)
+}
+
+// isWideAhoyIntType covers pointer-sized and 64-bit integer spellings. A
+// value of one of these types must not silently narrow into a 32-bit int:
+// C's size_t/intptr_t and Ahoy's i64/u64 all lose their high bits that way.
+func isWideAhoyIntType(t string) bool {
 	switch strings.TrimSpace(t) {
-	case "int", "float", "double", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64":
+	case "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+		"i64", "u64", "int64_t", "uint64_t", "long", "unsigned long",
+		"long long", "unsigned long long":
+		return true
+	}
+	return false
+}
+
+func isNarrowAhoyIntType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "int", "i8", "i16", "i32", "u8", "u16", "u32":
+		return true
+	}
+	return false
+}
+
+func isIntAhoyType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFloatAhoyType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "float", "double", "f32", "f64":
 		return true
 	default:
 		return false
@@ -3833,31 +3896,9 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 	if c.p.soaStructs[typeName] {
 		return
 	}
-	// Struct update: `V{..base, x: 1}` copies fields from base. Codegen
-	// expands it; here we only validate that the spread has a compatible
-	// type so a wrong struct is reported at the literal.
-	for _, prop := range node.Children {
-		if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == "__spread" {
-			if len(prop.Children) == 0 {
-				c.errorAt(node, "struct update spread needs a value: write `V{..base}`")
-			} else {
-				base := prop.Children[0]
-				c.checkExpr(base)
-				if base.Type == NODE_IDENTIFIER {
-					if bt := c.lookupType(base.Value); bt != "" && NormalizeReceiverType(bt) != typeName {
-						c.errorAt(base, "struct update spread has type '%s', expected '%s'", bt, structDef.Name)
-					}
-				}
-			}
-		}
-	}
-
 	present := map[string]*ASTNode{}
 	for _, prop := range node.Children {
 		if prop == nil || prop.Type != NODE_OBJECT_PROPERTY {
-			continue
-		}
-		if prop.Value == "__spread" {
 			continue
 		}
 		if !c.p.structHasField(typeName, prop.Value) {
@@ -3866,24 +3907,6 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 		}
 		if len(prop.Children) > 0 {
 			present[prop.Value] = prop.Children[0]
-		}
-	}
-
-	// A struct update spread supplies every field of its own type.
-	hasSpread := false
-	for _, prop := range node.Children {
-		if prop != nil && prop.Type == NODE_OBJECT_PROPERTY && prop.Value == "__spread" {
-			hasSpread = true
-		}
-	}
-	if hasSpread {
-		for _, field := range structDef.Fields {
-			if field.IsStatic || field.IsConst {
-				continue
-			}
-			if _, ok := present[field.Name]; !ok {
-				present[field.Name] = nil
-			}
 		}
 	}
 
@@ -3903,7 +3926,7 @@ func (c *checker) checkObjectLiteral(node *ASTNode) {
 			}
 			continue
 		}
-		if value != nil && IsFunctionType(field.Type) {
+		if IsFunctionType(field.Type) {
 			if refName, ok := fnRefName(value); ok {
 				c.checkFnRef(value, refName, field.Type, "field '"+field.Name+"'")
 			}

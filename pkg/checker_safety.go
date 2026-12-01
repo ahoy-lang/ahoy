@@ -326,6 +326,104 @@ func safetyIsNegativeNumber(node *ASTNode) bool {
 	return false
 }
 
+// constantIntEval evaluates an integer constant expression made of number
+// literals, unary minus and + - * / %. The third result reports int64 overflow.
+// Callers check the value against the target type's range (a u32 literal such
+// as 4294967295 is valid even though it exceeds int32).
+func constantIntEval(node *ASTNode) (value int64, constant bool, overflow bool) {
+	if node == nil {
+		return 0, false, false
+	}
+	switch node.Type {
+	case NODE_NUMBER:
+		v := strings.TrimSpace(node.Value)
+		var n int64
+		var err error
+		if strings.HasPrefix(v, "0x") || strings.HasPrefix(v, "0X") {
+			n, err = strconv.ParseInt(v[2:], 16, 64)
+		} else {
+			n, err = strconv.ParseInt(v, 10, 64)
+		}
+		if err != nil {
+			// A value above MaxInt64 is still a known overflow.
+			if u, uerr := strconv.ParseUint(strings.TrimPrefix(strings.TrimPrefix(v, "0x"), "0X"), 10, 64); uerr == nil {
+				return int64(u), true, true
+			}
+			return 0, false, false
+		}
+		return n, true, false
+	case NODE_UNARY_OP:
+		if node.Value == "-" {
+			n, ok, ov := constantIntEval(childAt(node, 0))
+			if !ok || ov {
+				return n, ok, ov
+			}
+			if n == -9223372036854775807-1 {
+				return n, true, true
+			}
+			return -n, true, false
+		}
+	case NODE_BINARY_OP:
+		a, oka, ova := constantIntEval(childAt(node, 0))
+		b, okb, ovb := constantIntEval(childAt(node, 1))
+		if !oka || !okb {
+			return 0, false, false
+		}
+		if ova || ovb {
+			return 0, true, true
+		}
+		var r int64
+		ov := false
+		switch node.Value {
+		case "+":
+			r = a + b
+			ov = (a > 0 && b > 0 && r < 0) || (a < 0 && b < 0 && r > 0)
+		case "-":
+			r = a - b
+			ov = (a > 0 && b < 0 && r < 0) || (a < 0 && b > 0 && r > 0)
+		case "*":
+			r = a * b
+			ov = a != 0 && r/a != b
+		case "/":
+			if b == 0 {
+				return 0, false, false
+			}
+			r = a / b
+		case "%":
+			if b == 0 {
+				return 0, false, false
+			}
+			r = a % b
+		default:
+			return 0, false, false
+		}
+		return r, true, ov
+	}
+	return 0, false, false
+}
+
+// constantIntRange is the range of ahoy's fixed-width integer types.
+func constantIntRange(t string) (min, max int64) {
+	switch strings.TrimSpace(t) {
+	case "i8":
+		return -128, 127
+	case "u8":
+		return 0, 255
+	case "i16":
+		return -32768, 32767
+	case "u16":
+		return 0, 65535
+	case "u32":
+		return 0, 4294967295
+	case "i64", "u64":
+		// Stored as int64 bit patterns; the parser accepts the full uint64
+		// range for u64 (handled by the caller's literal check).
+		return -9223372036854775807 - 1, 9223372036854775807
+	default:
+		return -2147483648, 2147483647
+	}
+}
+
 func safetyIsHugeNumber(node *ASTNode) bool {
 	if node == nil || node.Type != NODE_NUMBER {
 		return false

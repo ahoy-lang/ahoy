@@ -179,10 +179,11 @@ func (pm *PackageManager) validateProgram(pkg *Package) {
 	programMethods := ahoy.CollectMethods(asts...)
 	programStructs := ahoy.CollectStructs(asts...)
 	programEnums := ahoy.CollectEnums(asts...)
+	programFunctions := ahoy.CollectFunctions(asts...)
 
 	for i := range pkg.Files {
 		file := &pkg.Files[i]
-		file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods, programStructs, programEnums)
+		file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods, programStructs, programEnums, programFunctions)
 	}
 }
 
@@ -191,7 +192,7 @@ func (pm *PackageManager) validateProgram(pkg *Package) {
 // PackageFile). Tokenizing is a small but measurable cost, and every file used
 // to be tokenized three times per build (load, per-package validation, and the
 // whole-program validation); reusing the stream removes two of the three.
-func validateSemanticsWithTokens(tokens []ahoy.Token, filePath string, programNames []string, programMethods map[string]map[string]*ahoy.MethodEntry, programStructs map[string]*ahoy.StructDefinition, programEnums map[string]*ahoy.EnumDefinition) (diagnostics []ahoy.ParseError) {
+func validateSemanticsWithTokens(tokens []ahoy.Token, filePath string, programNames []string, programMethods map[string]map[string]*ahoy.MethodEntry, programStructs map[string]*ahoy.StructDefinition, programEnums map[string]*ahoy.EnumDefinition, programFunctions map[string]*ahoy.FunctionSignature) (diagnostics []ahoy.ParseError) {
 	defer func() {
 		if r := recover(); r != nil {
 			// A crash in the validator must not take down compilation; report it
@@ -209,7 +210,7 @@ func validateSemanticsWithTokens(tokens []ahoy.Token, filePath string, programNa
 	// False positive: the editor's type index goes stale for symbols recently
 	// added to the ahoy module. `gopls check package.go`, `go build -a` and
 	// `go vet` all pass on this call, and source/semantics_test.go covers it.
-	diagnostics = ahoy.ValidateSemanticsWithPathInProgramTypes(tokens, filePath, programNames, programMethods, programStructs, programEnums)
+	diagnostics = ahoy.ValidateSemanticsWithPathInProgramTypes(tokens, filePath, programNames, programMethods, programStructs, programEnums, programFunctions)
 	return diagnostics
 }
 

@@ -24,6 +24,25 @@ This document describes the new loop syntax that has been implemented in Ahoy.
 - F-strings: `print|f"hello{i}\n"|` - String interpolation with variables
 - Support for both `then` keywords in if statements
 
+### Loop bounds are snapshotted
+
+`loop i:start to end do` evaluates `end` once before the first iteration, and
+`loop v in arr do` snapshots `arr.length` once. Appending to the array from
+inside the loop does **not** extend the current traversal — new elements wait
+for the next pass. This prevents an engine freeze when a loop body spawns more
+work into the very array it is walking (e.g. scene-tile spawning appending
+nodes).
+
+When you genuinely want the bound re-read every iteration, spell it as a
+condition loop:
+
+```ahoy
+loop while i < arr.length do
+	...
+	i += 1
+$
+```
+
 ### Block Terminator Rules for Loops
 
 **One-line loops with `do` keyword do NOT require `$`:**

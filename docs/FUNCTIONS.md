@@ -93,3 +93,26 @@ canonicalises the outside-type spelling. Defaults are rendered as:
 - some missing: `(a = 1, b, c = 2): int`
 - a repeated value: `(a, b, c = 2): int = 3`
 - all distinct: `(a = 1, b = 42, c = 69): int`
+
+## Call-site argument types
+
+Arguments are checked against the callee's parameter types, including calls to
+functions declared in another file of the same program. Numeric types are
+strict at call sites: an `int` is never silently converted to a `float` and a
+`float` is never silently converted to an `int` (Go/Rust/Swift style). Spell
+the conversion explicitly:
+
+```ahoy
+@ wants_float |x:float| void do
+	print(x)
+$
+
+@ main || do
+	wants_float(float(1))   ? ok
+	wants_float(1)          ? error: expects float but got int
+$
+```
+
+Assignments still allow `x: float = 1`; only call arguments are strict.
+Conversions within one numeric family (e.g. `u32` to `u64`, `float` to `f32`)
+keep their existing rules.

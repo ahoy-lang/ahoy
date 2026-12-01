@@ -1846,10 +1846,15 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 		if err != nil {
 			return err
 		}
+		// Snapshot the exclusive upper bound once. Re-evaluating it in the
+		// condition would let a body that grows the iterated container extend
+		// the loop forever; `loop while` is the dynamic opt-in.
+		bound := g.newTemp(stmt.Type)
+		g.line("%s %s = %s;", g.cType(stmt.Type), bound, end)
 		name := g.cLocal(stmt.Name)
 		g.pushScope()
 		g.declare(stmt.Name, name)
-		g.line("for (%s %s = %s; %s < %s; %s += 1) {", g.cType(stmt.Type), name, start, name, end, name)
+		g.line("for (%s %s = %s; %s < %s; %s += 1) {", g.cType(stmt.Type), name, start, name, bound, name)
 		g.indent++
 		g.pushScope()
 		g.emitHotReloadCheck()
@@ -1866,7 +1871,9 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 			return err
 		}
 		keyType, valueType := stmt.Expr.Type.DictParts()
-		g.line("for (size_t i = 0; i < %s->len; i++) {", dict)
+		bound := g.newTemp(TypeInt)
+		g.line("size_t %s = %s->len;", bound, dict)
+		g.line("for (size_t i = 0; i < %s; i++) {", bound)
 		g.indent++
 		g.pushScope()
 		key := g.cLocal(stmt.Key)
@@ -1886,7 +1893,9 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 		if err != nil {
 			return err
 		}
-		g.line("for (size_t i = 0; i < %s->len; i++) {", container)
+		bound := g.newTemp(TypeInt)
+		g.line("size_t %s = %s->len;", bound, container)
+		g.line("for (size_t i = 0; i < %s; i++) {", bound)
 		g.indent++
 		g.pushScope()
 		element := g.cLocal(stmt.Name)

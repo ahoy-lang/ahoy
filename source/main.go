@@ -1706,6 +1706,7 @@ func main() {
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
 	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Bell runs")
 	fastFlag := flag.Bool("fast", false, "Disable runtime array bounds checks (opt-in: only for programs proven in-bounds; violations become silent memory bugs)")
+	checkedArithFlag := flag.Bool("checked-arith", false, "Trap int overflow and division by zero at runtime (debug safety option)")
 	noCrashLinesFlag := flag.Bool("no-crash-lines", false, "Disable volatile crash-location stores (keeps bounds checks and #line diagnostics)")
 	raceFlag := flag.Bool("race", false, "Build with ThreadSanitizer (gcc/clang) to report data races in concurrent programs")
 	defines := defineList{}
@@ -1732,6 +1733,7 @@ func main() {
 
 	ahoy.StrictLint = *strictFlag
 	noBoundsChecks = *fastFlag
+	checkedArithmetic = *checkedArithFlag
 	raceDetector = *raceFlag
 	profileProgram = *profileFlag
 	debugInfo = *debugInfoFlag
@@ -2036,8 +2038,9 @@ func main() {
 					programMethods := ahoy.CollectMethods(methodASTs...)
 					programStructs := ahoy.CollectStructs(methodASTs...)
 					programEnums := ahoy.CollectEnums(methodASTs...)
+					programFunctions := ahoy.CollectFunctions(methodASTs...)
 					diagnostics = nil
-					lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums)
+					lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums, programFunctions)
 					for _, p := range packages {
 						for i := range p.Files {
 							file := &p.Files[i]
@@ -2215,6 +2218,7 @@ func main() {
 		programMethods := ahoy.CollectMethods(methodASTs...)
 		programStructs := ahoy.CollectStructs(methodASTs...)
 		programEnums := ahoy.CollectEnums(methodASTs...)
+		programFunctions := ahoy.CollectFunctions(methodASTs...)
 
 		// With -cache, skip the whole pass when every input is identical to
 		// the last validated build: the fingerprint covers each file's
@@ -2246,7 +2250,7 @@ func main() {
 			}
 		}
 		if !lintReused {
-			lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums)
+			lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums, programFunctions)
 			if *incFlag {
 				collected := make(map[string][]ahoy.ParseError)
 				for _, p := range packages {
@@ -3331,7 +3335,7 @@ func inputFingerprint(packages []*Package, defines defineList, includeSources bo
 // The cap matters more than the core count: each checker allocates a parser
 // and its scope maps, and spawning one per file on a many-core machine spikes
 // peak memory without improving the wall time much past a dozen workers.
-func lintPackagesParallel(packages []*Package, programNames []string, programMethods map[string]map[string]*ahoy.MethodEntry, programStructs map[string]*ahoy.StructDefinition, programEnums map[string]*ahoy.EnumDefinition) {
+func lintPackagesParallel(packages []*Package, programNames []string, programMethods map[string]map[string]*ahoy.MethodEntry, programStructs map[string]*ahoy.StructDefinition, programEnums map[string]*ahoy.EnumDefinition, programFunctions map[string]*ahoy.FunctionSignature) {
 	files := make([]*PackageFile, 0)
 	for _, p := range packages {
 		for i := range p.Files {
@@ -3342,7 +3346,7 @@ func lintPackagesParallel(packages []*Package, programNames []string, programMet
 		return
 	}
 	if len(files) == 1 {
-		files[0].SemanticErrors = validateSemanticsWithTokens(files[0].lintTokens(), files[0].Path, programNames, programMethods, programStructs, programEnums)
+		files[0].SemanticErrors = validateSemanticsWithTokens(files[0].lintTokens(), files[0].Path, programNames, programMethods, programStructs, programEnums, programFunctions)
 		return
 	}
 
@@ -3366,7 +3370,7 @@ func lintPackagesParallel(packages []*Package, programNames []string, programMet
 		go func() {
 			defer wg.Done()
 			for file := range jobs {
-				file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods, programStructs, programEnums)
+				file.SemanticErrors = validateSemanticsWithTokens(file.lintTokens(), file.Path, programNames, programMethods, programStructs, programEnums, programFunctions)
 			}
 		}()
 	}
@@ -3548,6 +3552,7 @@ func showHelp() {
 	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
 	fmt.Println("  -race         Build with ThreadSanitizer (gcc/clang) to report data races")
 	fmt.Println("  -fast         Disable runtime array bounds checks (expert opt-in)")
+	fmt.Println("  -checked-arith  Trap int overflow and division by zero at runtime")
 	fmt.Println("  -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line)")
 	fmt.Println("  -show_leaks   Enable memory leak detection with AddressSanitizer")
 	fmt.Println("  -debug-info   DWARF debug build for gdb/lldb with source #line mappings")

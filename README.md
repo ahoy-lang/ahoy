@@ -1424,6 +1424,8 @@ The compiler automatically:
 | `time_now()` | Seconds since program start | `time_now()` |
 | `rand()` | Random integer (whole libc range) | `rand()` |
 | `rand_range(lo, hi)` | Random integer, both ends inclusive | `rand_range(1, 6)` |
+| `randi(lo, hi)` | Random integer, both ends inclusive (typed int bounds) | `randi(1, 6)` |
+| `randf(lo, hi)` | Random float in `[lo, hi]` (typed float bounds) | `randf(0.0, 1.0)` |
 
 Fallible builtins (`read_json`, `write_json`) return `(value, error)`
 with `null` for ok — the `(T, err)` convention in `docs/ERROR_HANDLING.md`.
@@ -1465,6 +1467,7 @@ Options:
   -profile-top N   Functions shown in the -profile report (default 25; 0 = full)
   -race            Build with ThreadSanitizer (gcc/clang) to report data races
   -fast            Disable runtime array bounds checks (expert opt-in)
+  -checked-arith   Trap int overflow and division by zero at runtime (debug option)
   -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line diagnostics)
   -show_leaks      Enable memory leak detection with AddressSanitizer
   -debug-info      DWARF debug build for gdb/lldb with source #line mappings
@@ -1698,6 +1701,26 @@ Limits worth knowing:
 - `array[Struct]` is an array of heap pointers, so a struct-of-arrays layout
   is written explicitly as parallel `buffer` arrays, not with an attribute.
   Only contiguous buffers vectorize.
+
+### Integer and allocation safety
+
+Allocation sizes derived from Ahoy values go through checked multiply/add
+helpers and fail loudly (diagnostic + exit) on overflow, negative sizes or
+out-of-memory. Array/buffer/view/column/dict lengths, capacities and indices
+are pointer-sized in the emitted C (`size_t` / `intptr_t`), so collections are
+no longer capped at 2³¹ elements. The language's `int` stays 32-bit because it
+maps 1:1 to C `int` at FFI boundaries; use `i64`/`u64`/`intptr_t` for wide
+values. `arr.length`, `len(arr)` and C types such as `size_t` are typed as wide
+integers, so storing one in an `int` is a compile error — write `int(x.length)`
+when the narrowing is intentional; widening the other way is implicit.
+Constant expressions that overflow the target integer type are rejected at
+compile time. Printed strings are data, never a `printf` format string: a
+stray `%` prints literally and the C conversion used with arguments is derived
+from each argument's inferred type. Plain `int` arithmetic still has C
+semantics by default; pass `-checked-arith` to trap 32-bit overflow and
+division by zero at runtime (useful for debug/CI, not intended for shipping
+builds). FFI and `unsafe:` blocks remain outside these checks. See
+`ahoy/docs/ALLOC_SAFETY_PROFILE.md` for measured overhead.
 
 ## Testing
 

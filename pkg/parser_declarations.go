@@ -1139,7 +1139,21 @@ func (p *Parser) looksLikeTypedTupleBinding() bool {
 				sawComma = true
 			}
 		case TOKEN_WALRUS:
-			return sawComma
+			// `a:int, b:int :=` is a tuple binding. A single typed name with
+			// `:= switch` also comes here so it gets a targeted diagnostic
+			// instead of failing on the type keyword.
+			if sawComma {
+				return true
+			}
+			for j := i + 1; j < len(p.tokens); j++ {
+				if p.tokens[j].Type == TOKEN_SWITCH {
+					return true
+				}
+				if p.tokens[j].Type == TOKEN_NEWLINE || p.tokens[j].Type == TOKEN_SEMICOLON || p.tokens[j].Type == TOKEN_EOF {
+					break
+				}
+			}
+			return false
 		case TOKEN_EQUALS, TOKEN_DOT:
 			return false
 		case TOKEN_LPAREN, TOKEN_LBRACKET, TOKEN_LBRACE:
@@ -1148,6 +1162,39 @@ func (p *Parser) looksLikeTypedTupleBinding() bool {
 			if depth > 0 {
 				depth--
 			}
+		}
+	}
+	return false
+}
+
+// looksLikeTupleSwitchBinding reports whether the line is a tuple binding
+// whose right-hand side is a switch expression. It is used so `a:int, b:int =
+// switch ...` gets a targeted "use :=" error instead of failing later on the
+// second type keyword.
+func (p *Parser) looksLikeTupleSwitchBinding() bool {
+	if p.current().Type != TOKEN_IDENTIFIER && p.current().Type != TOKEN_LPAREN {
+		return false
+	}
+	saved := p.pos
+	defer func() { p.pos = saved }()
+	depth := 0
+	sawComma := false
+	for i := p.pos; i < len(p.tokens); i++ {
+		switch p.tokens[i].Type {
+		case TOKEN_NEWLINE, TOKEN_SEMICOLON, TOKEN_END, TOKEN_EOF:
+			return false
+		case TOKEN_LPAREN, TOKEN_LBRACKET, TOKEN_LBRACE:
+			depth++
+		case TOKEN_RPAREN, TOKEN_RBRACKET, TOKEN_RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		case TOKEN_COMMA:
+			if depth == 0 {
+				sawComma = true
+			}
+		case TOKEN_SWITCH:
+			return depth == 0 && sawComma
 		}
 	}
 	return false
@@ -1289,6 +1336,31 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 	// Determine assignment type
 	assignOp := p.current().Type
 	isWalrus := (assignOp == TOKEN_WALRUS)
+
+	// A switch RHS has one binding operator per result count. Diagnose the
+	// wrong operator up front, before the `:`/`=` branches produce a second,
+	// less helpful "undeclared variable" error.
+	switchRHS := false
+	for j := p.pos + 1; j < len(p.tokens); j++ {
+		if p.tokens[j].Type == TOKEN_SWITCH {
+			switchRHS = true
+			break
+		}
+		if p.tokens[j].Type == TOKEN_NEWLINE || p.tokens[j].Type == TOKEN_SEMICOLON ||
+			p.tokens[j].Type == TOKEN_END || p.tokens[j].Type == TOKEN_EOF {
+			break
+		}
+	}
+	switchOpError := false
+	if switchRHS {
+		if len(leftSide.Children) > 1 && !isWalrus {
+			p.recordErrorAtLine("multiple return values from a switch need ':=' (write `a:int, b:int := switch ...`)", line)
+			switchOpError = true
+		} else if len(leftSide.Children) == 1 && isWalrus {
+			p.recordErrorAtLine("a single return value from a switch uses '=' (write `a:int= switch ...`)", line)
+			switchOpError = true
+		}
+	}
 
 	// Check for typed tuple declaration: :(type, type)=
 	if assignOp == TOKEN_ASSIGN && p.peek(1).Type == TOKEN_LPAREN {
@@ -1492,7 +1564,7 @@ func (p *Parser) parseTupleAssignment() *ASTNode {
 						}
 					}
 
-					if !exists {
+					if !exists && !switchOpError {
 						errMsg := "Can't assign to undeclared variable; use walrus ':=' for tuple bindings (declare-or-reassign)."
 						p.recordErrorAtLine(errMsg, line)
 					}

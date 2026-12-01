@@ -21,7 +21,7 @@ func init() {
 	// stdlib.go, Category "builtin".
 	for _, name := range []string{
 		"assert", "exit", "float", "free", "input", "int", "len", "log",
-		"panic", "print", "rand", "rand_range", "read_json", "sleep", "str",
+		"panic", "print", "rand", "rand_range", "randi", "randf", "read_json", "sleep", "str",
 		"typeof", "write_json", "f32",
 		// concurrency: joins every task spawned by the current function
 		"ahoy_wait",
