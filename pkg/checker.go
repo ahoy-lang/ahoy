@@ -1084,12 +1084,19 @@ func (c *checker) checkNullIf(node *ASTNode) {
 	// must not leak proofs out of it.
 	for i := 1; i < bodyEnd; i += 2 {
 		body := node.Children[i]
+		savedFreed := cloneBoolSet(c.freedNames)
 		if body.Type == NODE_IF_STATEMENT {
 			c.checkStatement(body)
+			if c.passDiverges(body) {
+				c.freedNames = savedFreed
+			}
 			continue
 		}
 		if body.Type != NODE_BLOCK {
 			c.checkStatement(body)
+			if c.passDiverges(body) {
+				c.freedNames = savedFreed
+			}
 			continue
 		}
 		saved := c.snapshotNull()
@@ -1098,14 +1105,24 @@ func (c *checker) checkNullIf(node *ASTNode) {
 		}
 		c.checkBlock(body)
 		c.restoreNull(saved)
+		// A free in an arm that always returns/halts/nexts never reaches the
+		// fall-through. Keeping it would warn on the next arm's free/rebind
+		// (project.ahoy's `if up is dir then free(up); return ""`).
+		if c.passDiverges(body) {
+			c.freedNames = savedFreed
+		}
 	}
 	// Elif conditions between the arms check as plain expressions.
 	for i := 2; i < bodyEnd; i += 2 {
 		c.checkExpr(node.Children[i])
 	}
 	if elseBody != nil {
+		savedFreed := cloneBoolSet(c.freedNames)
 		if elseBody.Type != NODE_BLOCK {
 			c.checkStatement(elseBody)
+			if c.passDiverges(elseBody) {
+				c.freedNames = savedFreed
+			}
 			return
 		}
 		// No elifs: the else runs with the if condition false.
@@ -1118,6 +1135,9 @@ func (c *checker) checkNullIf(node *ASTNode) {
 		}
 		c.checkBlock(elseBody)
 		c.restoreNull(saved)
+		if c.passDiverges(elseBody) {
+			c.freedNames = savedFreed
+		}
 		return
 	}
 	// No else, single then-arm, diverging body: the fall-through proves
@@ -3085,6 +3105,17 @@ func (c *checker) passDiverges(body *ASTNode) bool {
 		return false
 	}
 	return body.Type == NODE_HALT || body.Type == NODE_NEXT
+}
+
+// cloneBoolSet copies a membership set. Control-flow arms need their own
+// copy so a free in a branch that always returns can be discarded when the
+// branch does not reach the join point.
+func cloneBoolSet(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // snapshotNull copies the null-state for scoped checking (if arms,
