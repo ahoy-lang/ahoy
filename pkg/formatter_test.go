@@ -45,6 +45,18 @@ $
 `)
 }
 
+func TestFormatSpacesTightFunctionHeader(t *testing.T) {
+	expectFormat(t, "tight function header",
+		"@print_bob|name:string|do print(name) $\n",
+		"@ print_bob |name:string| do print(name) $\n")
+}
+
+func TestFormatSplitsInlineElifOntoItsOwnLine(t *testing.T) {
+	expectFormat(t, "inline elif",
+		"@ f || do\nif num is \"bob\" then print(num) elif num is \"jkljklj\" then print(\"other\") $\n$\n",
+		"@ f || do\n  if num is \"bob\" then print(num)\n  elif num is \"jkljklj\" then print(\"other\") $\n$\n")
+}
+
 func TestFormatIndentsNestedBlocks(t *testing.T) {
 	expectFormat(t, "nested", `@ check |num:int| do
 if num > 0 then

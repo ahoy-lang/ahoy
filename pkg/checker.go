@@ -1355,6 +1355,16 @@ func (c *checker) checkStatement(node *ASTNode) {
 		}
 		// The parser already rejects assignment to an undeclared variable.
 		c.checkExpr(childAt(node, 0))
+		// Two-child assignments are element/field stores (arr[i] = v,
+		// d[k] = v, a.b = v): the first child is the target, so the value
+		// needs an explicit visit. Without this an undefined name on the
+		// right-hand side reached the C compiler instead of being reported
+		// by lint and the LSP.
+		if len(node.Children) > 1 {
+			c.checkExpr(childAt(node, 1))
+			c.warnPartialCallResult(node, childAt(node, 1), 1)
+			c.checkElementStore(childAt(node, 0), childAt(node, 1))
+		}
 		c.warnPartialCallResult(node, childAt(node, 0), 1)
 		if tgt := childAt(node, 0); tgt != nil && tgt.Type == NODE_IDENTIFIER {
 			if c.lookupType(tgt.Value) == "char" {
@@ -2364,6 +2374,61 @@ func (c *checker) checkFString(node *ASTNode) {
 	}
 }
 
+// checkElementStore validates `arr[i] = value` and `d[k] = value` against a
+// typed container. Untyped containers (plain `array`/`dict`), unknown value
+// types and numeric widening stay permissive. A concrete mismatch is not
+// merely a type error: the slot is read back using the declared element type,
+// so storing an int in array[string] hands the runtime a bogus pointer and
+// crashes on the next read.
+func (c *checker) checkElementStore(target, value *ASTNode) {
+	if target == nil || value == nil {
+		return
+	}
+	containerType := ""
+	switch target.Type {
+	case NODE_ARRAY_ACCESS, NODE_DICT_ACCESS:
+		if target.Value != "" {
+			containerType = c.lookupType(target.Value)
+		} else if len(target.Children) > 0 {
+			containerType = c.inferNodeType(target.Children[0])
+		}
+	default:
+		return
+	}
+	elemType, ok := containerElementType(containerType)
+	if !ok {
+		return
+	}
+	actual := c.argActualType(value)
+	if actual == "" || actual == "unknown" {
+		return
+	}
+	if !c.p.checkTypeCompatibility(elemType, actual, value) {
+		c.errorAt(value, "cannot store %s in %s element (want %s)", actual, containerType, elemType)
+	}
+}
+
+// containerElementType returns the element type of array[T] or the value type
+// of dict[K,V]. Plain `array`/`dict` and malformed spellings report false so
+// callers stay silent rather than inventing a type.
+func containerElementType(t string) (string, bool) {
+	base, args := splitCollectionType(strings.TrimSpace(t))
+	switch base {
+	case "array", "view":
+		if strings.TrimSpace(args) == "" {
+			return "", false
+		}
+		return strings.TrimSpace(args), true
+	case "dict":
+		parts := splitTypeArgs(args)
+		if len(parts) < 2 {
+			return "", false
+		}
+		return strings.TrimSpace(parts[1]), true
+	}
+	return "", false
+}
+
 func (c *checker) checkNameUse(node *ASTNode, name string) {
 	if name == "" || name == "_" {
 		return
@@ -2526,16 +2591,25 @@ func isCastName(name string) bool {
 // function's parameters. C functions and builtins are not checked: their
 // signatures are not fully known here.
 func (c *checker) checkArguments(node *ASTNode, name string, args []*ASTNode) {
+	// A cast is a boundary, not a function call: int(f()) is one value
+	// expression, not a nested call. The writer used to have to bind f() to a
+	// temp first, which turned ordinary element stores such as
+	// frames[0] = int(prof_json_num(...)) into lint errors.
+	cast := isCastName(name)
 	for _, arg := range args {
 		if arg == nil {
 			continue
 		}
 		if arg.Type == NODE_BINARY_OP && arg.Value == "named_arg" {
-			c.rejectNestedCall(childAt(arg, 1), name)
+			if !cast {
+				c.rejectNestedCall(childAt(arg, 1), name)
+			}
 			c.checkExpr(childAt(arg, 1))
 			continue
 		}
-		c.rejectNestedCall(arg, name)
+		if !cast {
+			c.rejectNestedCall(arg, name)
+		}
 		c.checkExpr(arg)
 	}
 

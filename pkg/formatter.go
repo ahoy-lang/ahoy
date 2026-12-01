@@ -100,6 +100,7 @@ func FormatSource(source string) string {
 func FormatSourceWithOptions(source string, options FormatOptions) string {
 	options = options.withDefaults()
 	lines := normaliseLines(source, options.Indent)
+	lines = splitInlineBranches(lines)
 	lines = collapseOwnedBodyLines(lines)
 	assignIndent(lines)
 	lines = groupSignatureLines(lines)
@@ -206,6 +207,9 @@ func normaliseSpacing(line string, inParams bool) string {
 	}
 
 	code, comment := splitComment(line)
+	if strings.HasPrefix(strings.TrimSpace(code), "@") {
+		code = normaliseFunctionHeaderSpacing(code)
+	}
 	runes := []rune(code)
 
 	// A loop counter is written without a space after its colon: loop i:0 to 9.
@@ -420,6 +424,40 @@ func normaliseSpacing(line string, inParams bool) string {
 		return comment
 	}
 	return result + " " + comment
+}
+
+// normaliseFunctionHeaderSpacing gives a function header the canonical
+// `@ name |params| ret do` spelling even when the source wrote it tightly
+// (`@name|params|do`). It only fixes the space after `@` and the two
+// top-level parameter pipes; the normal spacing pass handles the rest.
+//
+// A header whose parameters contain function-typed parameters (`fn|...|`)
+// carries extra pipes that the bounds scan cannot tell apart, so those keep
+// their original pipe spelling and only gain the space after `@`.
+func normaliseFunctionHeaderSpacing(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "@") {
+		return text
+	}
+	body := strings.TrimLeft(strings.TrimPrefix(trimmed, "@"), " \t")
+	if body == "" {
+		return "@"
+	}
+	if strings.Contains(body, "fn|") || strings.Contains(body, "fn |") {
+		return "@ " + body
+	}
+	open, close, ok := signaturePipeBounds(body)
+	if !ok {
+		return "@ " + body
+	}
+	head := strings.TrimRight(body[:open], " \t")
+	params := strings.TrimSpace(body[open+1 : close])
+	tail := strings.TrimLeft(body[close+1:], " \t")
+	out := "@ " + head + " |" + params + "|"
+	if tail != "" {
+		out += " " + tail
+	}
+	return out
 }
 
 // isBinaryOperatorCandidate reports whether ch is an operator worth spacing.
@@ -1332,6 +1370,140 @@ func hasEnclosingIfAtSourceIndent(stack []fFrame, sourceIndent int) bool {
 		}
 	}
 	return false
+}
+
+// splitInlineBranches moves the `elif`/`else` arms of an inline if-chain onto
+// their own lines:
+//
+//	if a then f() elif b then g() else h() $
+//
+// becomes three lines. Newlines are whitespace to the parser, so this cannot
+// change what the program means; it lets assignIndent treat each arm as a
+// branch, which is what keeps the canonical `elif`-on-its-own-line style.
+func splitInlineBranches(lines []*fLine) []*fLine {
+	out := make([]*fLine, 0, len(lines))
+	for _, line := range lines {
+		if line.blank || line.closer || line.keepIndent {
+			out = append(out, line)
+			continue
+		}
+		code, comment := splitComment(line.text)
+		trimmed := strings.TrimSpace(code)
+		if !startsIfChain(trimmed) {
+			out = append(out, line)
+			continue
+		}
+		parts := splitAtInlineBranches(code)
+		if len(parts) < 2 {
+			out = append(out, line)
+			continue
+		}
+		if comment != "" {
+			parts[len(parts)-1] = strings.TrimSpace(parts[len(parts)-1]) + " " + comment
+		}
+		last := -1
+		for _, part := range parts {
+			text := strings.TrimSpace(part)
+			if text == "" {
+				continue
+			}
+			out = append(out, &fLine{text: text, sourceIndent: line.sourceIndent})
+			last = len(out) - 1
+		}
+		if last >= 0 {
+			out[last].selfClosing = line.selfClosing
+		}
+	}
+	return out
+}
+
+// startsIfChain reports whether a line begins an if-chain arm whose later
+// `elif`/`else` arms can be split onto their own lines.
+func startsIfChain(trimmed string) bool {
+	for _, prefix := range []string{"if ", "if(", "elif ", "elif(", "elseif ", "elseif("} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitAtInlineBranches cuts an if-chain at top-level `elif` / `else` words.
+// Pipes, brackets and string literals are skipped so a branch keyword inside
+// an argument or a string is not mistaken for an arm separator.
+func splitAtInlineBranches(text string) []string {
+	var cuts []int
+	inString := byte(0)
+	depth := 0
+	seenThen := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inString != 0 {
+			if ch == '\\' && i+1 < len(text) {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`', '\'':
+			inString = ch
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth != 0 {
+			continue
+		}
+		if keywordAt(text, i, "then") {
+			seenThen = true
+			i += len("then") - 1
+			continue
+		}
+		if !seenThen {
+			continue
+		}
+		if keywordAt(text, i, "elif") || keywordAt(text, i, "else") {
+			cuts = append(cuts, i)
+			if keywordAt(text, i, "else") {
+				i += len("else") - 1
+			} else {
+				i += len("elif") - 1
+			}
+		}
+	}
+	if len(cuts) == 0 {
+		return []string{text}
+	}
+	parts := make([]string, 0, len(cuts)+1)
+	start := 0
+	for _, cut := range cuts {
+		parts = append(parts, strings.TrimSpace(text[start:cut]))
+		start = cut
+	}
+	parts = append(parts, strings.TrimSpace(text[start:]))
+	return parts
+}
+
+// keywordAt reports whether word starts at byte i with word boundaries on both
+// sides.
+func keywordAt(text string, i int, word string) bool {
+	if i < 0 || i+len(word) > len(text) || text[i:i+len(word)] != word {
+		return false
+	}
+	if i > 0 && isWordRune(rune(text[i-1])) {
+		return false
+	}
+	if i+len(word) < len(text) && isWordRune(rune(text[i+len(word)])) {
+		return false
+	}
+	return true
 }
 
 // isStructHeaderText reports whether a line starts a struct body. One-line

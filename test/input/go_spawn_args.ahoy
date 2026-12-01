@@ -11,7 +11,7 @@ $
 
 @ sizer |s:string, out:array[int]| void do
 	sleep(1)
-	out[0] = len(s)
+	out[0] = int(len(s))
 $
 
 @ main || do
