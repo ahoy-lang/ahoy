@@ -854,7 +854,7 @@ func foldUnary(e *Expr) *Expr {
 		case constFloat:
 			return floatLiteral(-c.f, e.Type, e.Position)
 		}
-	case "bnot":
+	case "!":
 		switch c.kind {
 		case constInt:
 			return intLiteral(^c.i, e.Type, e.Position)
@@ -981,15 +981,15 @@ func foldBinary(e *Expr) *Expr {
 			if right.i != 0 && !(left.i == math.MinInt64 && right.i == -1) {
 				return intLiteral(left.i%right.i, e.Type, e.Position)
 			}
-		case "band":
+		case "&":
 			return intLiteral(left.i&right.i, e.Type, e.Position)
-		case "bor":
+		case "|":
 			return intLiteral(left.i|right.i, e.Type, e.Position)
-		case "bxor":
+		case "~":
 			return intLiteral(left.i^right.i, e.Type, e.Position)
-		case "shl", "shr":
+		case "<<", ">>":
 			if right.i >= 0 && right.i < int64(intBits(e.Type)) {
-				if e.Value == "shl" {
+				if e.Value == "<<" {
 					return intLiteral(left.i<<uint(right.i), e.Type, e.Position)
 				}
 				return intLiteral(left.i>>uint(right.i), e.Type, e.Position)
@@ -1011,15 +1011,15 @@ func foldBinary(e *Expr) *Expr {
 			if right.u != 0 {
 				return uintLiteral(left.u%right.u, e.Type, e.Position)
 			}
-		case "band":
+		case "&":
 			return uintLiteral(left.u&right.u, e.Type, e.Position)
-		case "bor":
+		case "|":
 			return uintLiteral(left.u|right.u, e.Type, e.Position)
-		case "bxor":
+		case "~":
 			return uintLiteral(left.u^right.u, e.Type, e.Position)
-		case "shl", "shr":
+		case "<<", ">>":
 			if right.u < uint64(intBits(e.Type)) {
-				if e.Value == "shl" {
+				if e.Value == "<<" {
 					return uintLiteral(left.u<<right.u, e.Type, e.Position)
 				}
 				return uintLiteral(left.u>>right.u, e.Type, e.Position)

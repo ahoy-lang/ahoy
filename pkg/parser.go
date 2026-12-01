@@ -420,19 +420,24 @@ type CHeaderInfo struct {
 }
 
 type Parser struct {
-	tokens              []Token
-	pos                 int
-	astChunks           []*astChunk // chunked storage for parser AST nodes
-	astChunk            *astChunk
-	recycleAST          bool // lint-only parser whose AST is discarded after checking
-	inFunctionCall      int  // Depth counter for nested function calls
-	inArrayLiteral      bool
-	inObjectLiteral     bool
-	inDictLiteral       bool
+	tokens          []Token
+	pos             int
+	astChunks       []*astChunk // chunked storage for parser AST nodes
+	astChunk        *astChunk
+	recycleAST      bool // lint-only parser whose AST is discarded after checking
+	inFunctionCall  int  // Depth counter for nested function calls
+	inArrayLiteral  bool
+	inObjectLiteral bool
+	inDictLiteral   bool
 	// inCondition makes newlines/indentation whitespace while an if/elif/
 	// guard/while/when condition is parsed, so the formatter can wrap a long
 	// condition at and/or or across an is-list comma.
-	inCondition         bool
+	inCondition bool
+	// inSignature is true while a function/contract parameter list or return
+	// type is parsed. `|` is the signature delimiter there, not bitwise-or;
+	// exprParenDepth keeps a parenthesized default `(a | b)` an operator.
+	inSignature         bool
+	exprParenDepth      int
 	LintMode            bool
 	Errors              []ParseError
 	variableTypes       map[string]string              // Track variable types
@@ -1640,8 +1645,8 @@ func tokenTypeName(t TokenType) string {
 		TOKEN_AHOY: "'ahoy'", TOKEN_PRINT: "'print'", TOKEN_LOG: "'log'", TOKEN_PANIC: "'panic'", TOKEN_PLUS: "'+'",
 		TOKEN_MINUS: "'-'", TOKEN_MULTIPLY: "'*'", TOKEN_DIVIDE: "'/'",
 		TOKEN_MODULO: "'%'",
-		TOKEN_BAND:   "'band'", TOKEN_BOR: "'bor'", TOKEN_BXOR: "'bxor'",
-		TOKEN_BNOT: "'bnot'", TOKEN_SHL: "'shl'", TOKEN_SHR: "'shr'",
+		TOKEN_BAND:   "'&'", TOKEN_BOR: "'|'", TOKEN_BXOR: "'~'",
+		TOKEN_BNOT: "'!'", TOKEN_SHL: "'<<'", TOKEN_SHR: "'>>'",
 		TOKEN_LESS: "'<'", TOKEN_GREATER: "'>'", TOKEN_LESS_EQUAL: "'<='",
 		TOKEN_GREATER_EQUAL: "'>='",
 		TOKEN_PIPE:          "'|'", TOKEN_LPAREN: "'('", TOKEN_RPAREN: "')'",

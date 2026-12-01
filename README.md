@@ -255,18 +255,18 @@ result: a % b
 result: a ** b      ? power
 ```
 
-**Bitwise** (words only; `&`, `^` and `|` already mean address-of,
-dereference and a call's pipes). Precedence follows C: `band` binds tighter
-than `bxor`, which binds tighter than `bor`; shifts bind tighter than
-comparison and looser than `+`:
+**Bitwise** (`&`, `|`, `~`, `!`, `<<`, `>>`; unary `&` is address-of,
+`^` remains pointer dereference, and `|` also delimits a signature). Precedence
+follows C: `&` binds tighter than `~`, which binds tighter than `|`; shifts
+bind tighter than comparison and looser than `+`:
 ```ahoy
-flags: LAYER_UI band MASK     ? and
-merged: a bor b               ? or
-flipped: a bxor TOGGLE_BIT    ? xor
-inv: bnot flags               ? not
-shifted: 1 shl 4              ? left  (16)
-back: value shr 2             ? right
-packed: r shl 16 bor g shl 8 bor b   ? colour packing
+flags: LAYER_UI & MASK        ? and
+merged: a | b                 ? or
+flipped: a ~ TOGGLE_BIT       ? xor
+inv: !flags                   ? bitwise not
+shifted: 1 << 4               ? left  (16)
+back: value >> 2              ? right
+packed: r << 16 | g << 8 | b  ? colour packing
 ```
 
 **Comparison** (symbols only):
@@ -1525,6 +1525,7 @@ $
 | Dict | `<key: value, ...>` | `<name: "Alice", age: 30>` |
 | Object | `{"key": value, ...}` | `{"x": 10, "y": 20}` |
 | F-String | `f"text {expr} text"` | `f"Sum is {x + y}"` |
+| Bitwise | `&`, `\|`, `~`, `!`, `<<`, `>>` | `flags & MASK is 0` |
 | Ternary | `cond ?? true : false` | `max: a > b ?? a : b` |
 | Assert | `assert condition` | `assert x > 0` |
 | Defer | `defer statement` | `defer cleanup()` |
@@ -1545,6 +1546,8 @@ $
 | Contract value | `Contract.from(value)` | `r: Renderer = Renderer.from(gl)` |
 | View | `view[T]` + `xs.view(lo, hi)` | `v: view[int] = xs.view(1, 4)` / `v[0]` |
 | SoA | `struct:soa Name:` + `.new()/.push/.length` | `struct:soa Particle:` / `x: float` / `$` |
+
+Bitwise operators use symbols, not words: `&` (and), `|` (or), `~` (xor), `!` (not), `<<` and `>>`. Unlike C, they bind **tighter than comparisons**, so `flags & MASK is 0` means `(flags & MASK) is 0` rather than C's backwards `flags & (MASK is 0)`. Boolean operands are rejected, so the old C mistake cannot compile. Unary `&` is still address-of and `^` is still pointer dereference; their position decides which meaning applies.
 
 ## Project Structure
 

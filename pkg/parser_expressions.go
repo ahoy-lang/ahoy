@@ -1166,7 +1166,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 	return p.parseExpression()
 }
 
-// Bitwise operators must work inside call arguments (print(a band b)) and cast
+// Bitwise operators must work inside call arguments (print(a & b)) and cast
 // arguments, but the argument grammar deliberately stops short of comparisons
 // so a `>` cannot be eaten. These words cannot be mistaken for the comma or the
 // closing paren, so the three bitwise levels and shifts are safe to include.
@@ -1183,7 +1183,8 @@ func (p *Parser) parseCallArgumentExpression() *ASTNode {
 
 func (p *Parser) parseArgBitwiseOr() *ASTNode {
 	left := p.parseArgBitwiseXor()
-	for p.current().Type == TOKEN_BOR {
+	for (p.current().Type == TOKEN_BOR || p.current().Type == TOKEN_PIPE) &&
+		(p.current().Type != TOKEN_PIPE || p.pipeIsBitwiseOr()) {
 		op := p.current()
 		p.advance()
 		right := p.parseArgBitwiseXor()
@@ -1205,7 +1206,7 @@ func (p *Parser) parseArgBitwiseXor() *ASTNode {
 
 func (p *Parser) parseArgBitwiseAnd() *ASTNode {
 	left := p.parseShiftExpression()
-	for p.current().Type == TOKEN_BAND {
+	for p.current().Type == TOKEN_BAND || p.current().Type == TOKEN_AMPERSAND {
 		op := p.current()
 		p.advance()
 		right := p.parseShiftExpression()
@@ -1658,7 +1659,7 @@ func (p *Parser) parseExpressionContinuation(leftNode *ASTNode) *ASTNode {
 		p.current().Type == TOKEN_IS {
 		op := p.current()
 		p.advance()
-		right := p.parseAdditiveExpression()
+		right := p.parseBitwiseOrExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
@@ -1675,7 +1676,7 @@ func (p *Parser) parseExpressionContinuation(leftNode *ASTNode) *ASTNode {
 			}
 			p.recordError(fmt.Sprintf("`%s` was removed; write `%s` instead", p.current().Value, sym))
 			p.advance()
-			right := p.parseAdditiveExpression()
+			right := p.parseBitwiseOrExpression()
 			left = p.newNode(ASTNode{
 				Type:     NODE_BINARY_OP,
 				Value:    sym,
@@ -1710,7 +1711,7 @@ func (p *Parser) parseOrExpression() *ASTNode {
 }
 
 func (p *Parser) parseAndExpression() *ASTNode {
-	left := p.parseBitwiseOrExpression()
+	left := p.parseEqualityExpression()
 
 	for {
 		p.skipConditionWhitespace()
@@ -1720,7 +1721,7 @@ func (p *Parser) parseAndExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		p.skipSignatureWhitespace()
-		right := p.parseBitwiseOrExpression()
+		right := p.parseEqualityExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
@@ -1731,19 +1732,39 @@ func (p *Parser) parseAndExpression() *ASTNode {
 	return left
 }
 
-// Bitwise operators follow C precedence: bor is the loosest, then bxor, then
-// band, and all of them bind looser than equality. Shifts bind tighter (see
-// parseShiftExpression). They are word operators because &, ^ and | already
-// mean address-of, dereference and a call's pipes.
+// Bitwise operators bind TIGHTER than comparisons, unlike C. So
+// `flags & MASK is 0` means `(flags & MASK) is 0`, never
+// `flags & (MASK is 0)`. The order is | < ~ < &, matching C's relative order
+// among the bitwise operators but moved above equality/relational.
+//
+// `|` also delimits parameter lists and lambdas. In expression position it is
+// an infix operator only when the following token can start an expression; a
+// closing pipe (followed by `do`, a comma, `$`, ...) stays a delimiter.
 func (p *Parser) parseBitwiseOrExpression() *ASTNode {
 	left := p.parseBitwiseXorExpression()
-	for p.current().Type == TOKEN_BOR {
+	for (p.current().Type == TOKEN_BOR || p.current().Type == TOKEN_PIPE) &&
+		(p.current().Type != TOKEN_PIPE || p.pipeIsBitwiseOr()) &&
+		canStartExpression(p.peek(1).Type) {
 		op := p.current()
 		p.advance()
 		right := p.parseBitwiseXorExpression()
 		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
+}
+
+// pipeIsBitwiseOr distinguishes `a | b` from a signature's closing pipe.
+// Inside a parameter list or return type a bare `|` is the delimiter; a
+// parenthesized default `(a | b)` or a call argument still gets the operator.
+func (p *Parser) pipeIsBitwiseOr() bool {
+	if p.current().Type != TOKEN_PIPE {
+		return false
+	}
+	if !p.inSignature {
+		return true
+	}
+	return p.exprParenDepth > 0 || p.inFunctionCall > 0 ||
+		p.inArrayLiteral || p.inObjectLiteral || p.inDictLiteral
 }
 
 func (p *Parser) parseBitwiseXorExpression() *ASTNode {
@@ -1758,11 +1779,13 @@ func (p *Parser) parseBitwiseXorExpression() *ASTNode {
 }
 
 func (p *Parser) parseBitwiseAndExpression() *ASTNode {
-	left := p.parseEqualityExpression()
-	for p.current().Type == TOKEN_BAND {
+	left := p.parseShiftExpression()
+	// Binary `&` is bitwise-and; unary `&` (address-of) is handled one level
+	// down in parseUnaryExpression. Position decides, just as in C.
+	for p.current().Type == TOKEN_BAND || p.current().Type == TOKEN_AMPERSAND {
 		op := p.current()
 		p.advance()
-		right := p.parseEqualityExpression()
+		right := p.parseShiftExpression()
 		left = p.newNode(ASTNode{Type: NODE_BINARY_OP, Value: op.Value, Children: []*ASTNode{left, right}})
 	}
 	return left
@@ -1860,7 +1883,7 @@ func (p *Parser) parseEqualityExpression() *ASTNode {
 }
 
 func (p *Parser) parseRelationalExpression() *ASTNode {
-	left := p.parseShiftExpression()
+	left := p.parseBitwiseOrExpression()
 
 	for p.current().Type == TOKEN_LANGLE || p.current().Type == TOKEN_RANGLE ||
 		p.current().Type == TOKEN_LESS_EQUAL || p.current().Type == TOKEN_GREATER_EQUAL {
@@ -1915,7 +1938,7 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 		op := p.current()
 		p.advance()
 		p.skipSignatureWhitespace()
-		right := p.parseShiftExpression()
+		right := p.parseBitwiseOrExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
@@ -1932,7 +1955,7 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 			}
 			p.recordError(fmt.Sprintf("`%s` was removed; write `%s` instead", p.current().Value, sym))
 			p.advance()
-			right := p.parseShiftExpression()
+			right := p.parseBitwiseOrExpression()
 			left = p.newNode(ASTNode{
 				Type:     NODE_BINARY_OP,
 				Value:    sym,
@@ -1944,8 +1967,8 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 	return left
 }
 
-// Shifts bind tighter than comparisons and looser than addition, as in C:
-// a + b shl 2 is (a + b) shl 2.
+// C precedence: shifts bind tighter than relational operators and looser
+// than addition, so `x << 1 + 2` is `x << (1 + 2)`.
 func (p *Parser) parseShiftExpression() *ASTNode {
 	left := p.parseAdditiveExpression()
 	for p.current().Type == TOKEN_SHL || p.current().Type == TOKEN_SHR {

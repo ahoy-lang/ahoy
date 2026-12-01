@@ -186,7 +186,7 @@ func normaliseLines(source, indent string) []*fLine {
 		if wasInBlock || touches {
 			out = append(out, &fLine{
 				text:         "?" + text,
-				rawText:      text,
+				rawText:      line,
 				sourceIndent: sourceIndent,
 			})
 			continue
@@ -3270,12 +3270,14 @@ func renderLines(lines []*fLine, indent string) string {
 			b.WriteString("\n")
 		}
 		blankPending = false
-		b.WriteString(strings.Repeat(indent, line.indent))
-		text := line.text
 		if line.rawText != "" {
-			text = line.rawText
+			// A block-comment line is preserved verbatim, including its own
+			// indentation; adding line.indent would double it.
+			b.WriteString(strings.TrimRight(line.rawText, " "))
+		} else {
+			b.WriteString(strings.Repeat(indent, line.indent))
+			b.WriteString(strings.TrimRight(line.text, " "))
 		}
-		b.WriteString(strings.TrimRight(text, " "))
 		b.WriteString("\n")
 		wroteAny = true
 	}

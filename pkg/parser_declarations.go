@@ -544,6 +544,9 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	// recorded while parsing this body must not shadow zero-arg C calls
 	// in functions parsed later.
 	defer p.pushKnownVarFrame()()
+	savedInSignature := p.inSignature
+	p.inSignature = true
+	defer func() { p.inSignature = savedInSignature }()
 	fn := p.newNode(ASTNode{
 		Type:   NODE_FUNCTION,
 		Value:  name.Value,
@@ -552,6 +555,9 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	})
 
 	p.expect(TOKEN_PIPE)
+	// While the parameter list is open, `|` closes the signature rather than
+	// acting as bitwise-or (a default value may still contain other operators).
+	p.inSignature = true
 
 	// Parameters
 	params := p.newNode(ASTNode{Type: NODE_BLOCK})
@@ -746,6 +752,7 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		}
 	}
 	p.expect(TOKEN_PIPE)
+	p.inSignature = false
 
 	// Go-style receiver: it becomes parameter zero, so the body, the scope
 	// tracking and the signature registration below all treat it like any
@@ -863,6 +870,7 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	}
 
 	// Parse body (function with :: syntax always uses '$')
+	p.inSignature = false
 	p.blockDepth++ // Opening a multi-line block
 	body := p.parseBlockUntilEnd("function", startLine)
 

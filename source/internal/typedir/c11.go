@@ -1946,7 +1946,7 @@ func (g *c11Gen) expr(expr *Expr) (string, error) {
 			g.line("%s %s = -(%s);", g.cType(expr.Type), tmp, arg)
 		case "+":
 			g.line("%s %s = +(%s);", g.cType(expr.Type), tmp, arg)
-		case "bnot":
+		case "!":
 			g.line("%s %s = ~(%s);", g.cType(expr.Type), tmp, arg)
 		default:
 			return "", &Error{Pos: expr.Position, Msg: fmt.Sprintf("unknown unary operator %q", expr.Value)}
@@ -2612,15 +2612,15 @@ func (g *c11Gen) binary(expr *Expr) (string, error) {
 		op = "=="
 	case "is not":
 		op = "!="
-	case "shr":
+	case ">>":
 		op = ">>"
-	case "shl":
+	case "<<":
 		op = "<<"
-	case "band":
+	case "&":
 		op = "&"
-	case "bor":
+	case "|":
 		op = "|"
-	case "bxor":
+	case "~":
 		op = "^"
 	case "**":
 		g.line("%s %s = pow((double)(%s), (double)(%s));", g.cType(expr.Type), tmp, left, right)

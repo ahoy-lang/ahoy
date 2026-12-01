@@ -2218,11 +2218,11 @@ func (c *checker) checkExpr(node *ASTNode) {
 		c.checkExpr(childAt(node, 1))
 
 	case NODE_UNARY_OP:
-		if node.Value == "bnot" {
+		if node.Value == "!" {
 			if operand := childAt(node, 0); operand != nil {
 				t := c.p.inferType(operand)
 				if operandIsKnown(t) && bitwiseOperandInvalid(t) {
-					c.errorAt(node, "Bitwise operator 'bnot' requires an integer, got %s", t)
+					c.errorAt(node, "Bitwise operator '!' requires an integer, got %s", t)
 				}
 			}
 		}
@@ -4133,18 +4133,20 @@ var orderingOps = map[string]bool{
 }
 
 var bitwiseOps = map[string]bool{
-	"band": true, "bor": true, "bxor": true, "shl": true, "shr": true,
+	"&": true, "|": true, "~": true, "<<": true, ">>": true,
 }
 
 // bitwiseOperandInvalid reports whether a type cannot take part in a bitwise
-// operation. bool and char are left alone: they are integers in C.
+// operation. bool is rejected on purpose: unlike C, Ahoy does not silently
+// turn a comparison result into 0/1, so `flags & (MASK is 0)` cannot compile
+// even if somebody adds parentheses around the old C-precedence mistake.
 func bitwiseOperandInvalid(t string) bool {
-	return t == "float" || t == "double" ||
+	return t == "bool" || t == "float" || t == "double" ||
 		isStringType(t) || isCollectionType(t) || isStructType(t)
 }
 
 // checkBitwiseOperands rejects bitwise operators on operands that are certainly
-// not integers, so `1.5 band 2` does not silently truncate in C.
+// not integers, so `1.5 & 2` does not silently truncate in C.
 func (c *checker) checkBitwiseOperands(node *ASTNode, op string) {
 	for _, n := range []*ASTNode{childAt(node, 0), childAt(node, 1)} {
 		if n == nil {

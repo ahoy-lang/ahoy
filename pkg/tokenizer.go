@@ -51,12 +51,12 @@ const (
 	TOKEN_DIVIDE        // /
 	TOKEN_MODULO        // %
 	TOKEN_POWER         // ** (exponentiation)
-	TOKEN_BAND          // band (bitwise and)
-	TOKEN_BOR           // bor (bitwise or)
-	TOKEN_BXOR          // bxor (bitwise xor)
-	TOKEN_BNOT          // bnot (bitwise not)
-	TOKEN_SHL           // shl (shift left)
-	TOKEN_SHR           // shr (shift right)
+	TOKEN_BAND          // & (bitwise and; binary position, unary & is address-of)
+	TOKEN_BOR           // | (bitwise or; infix, | also delimits signatures)
+	TOKEN_BXOR          // ~ (bitwise xor)
+	TOKEN_BNOT          // ! (bitwise not)
+	TOKEN_SHL           // << (shift left)
+	TOKEN_SHR           // >> (shift right)
 	TOKEN_LESS          // <
 	TOKEN_GREATER       // >
 	TOKEN_LESS_EQUAL    // <=
@@ -115,8 +115,8 @@ const (
 	TOKEN_MULTIPLY_ASSIGN // *=
 	TOKEN_DIVIDE_ASSIGN   // /=
 	TOKEN_MODULO_ASSIGN   // %=
-	TOKEN_CARET           // ^ (pointer dereference, Pascal-style)
-	TOKEN_AMPERSAND       // & (address-of, Pascal-style)
+	TOKEN_CARET           // ^ (pointer dereference; unary only, so ~ is xor)
+	TOKEN_AMPERSAND       // & (address-of unary / bitwise-and binary)
 	TOKEN_HASH            // # (static property prefix)
 	TOKEN_UNDERSCORE      // _ (discard placeholder in multiple returns)
 	TOKEN_STATIC          // static (function-local persistent storage)
@@ -163,12 +163,6 @@ var keywords = map[string]TokenType{
 	"then":     TOKEN_THEN,
 	"on":       TOKEN_ON,
 	"fn":       TOKEN_FN,
-	"band":     TOKEN_BAND,
-	"bor":      TOKEN_BOR,
-	"bxor":     TOKEN_BXOR,
-	"bnot":     TOKEN_BNOT,
-	"shl":      TOKEN_SHL,
-	"shr":      TOKEN_SHR,
 	"int":      TOKEN_INT_TYPE,
 	"float":    TOKEN_FLOAT_TYPE,
 	"double":   TOKEN_FLOAT_TYPE,
@@ -237,7 +231,7 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 			lineOffset = len(input) + 1
 		}
 		trimmed := trimLineSpace(line)
-		if trimmed == "" {
+		if trimmed == "" || isCommentPaddingOnly(trimmed) {
 			continue
 		}
 
@@ -511,6 +505,14 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 					tokens = append(tokens, Token{Type: TOKEN_MODULO_ASSIGN, Value: "%=", Line: lineNum + 1, Column: i + 1})
 					i += 2
 					continue
+				case "<<":
+					tokens = append(tokens, Token{Type: TOKEN_SHL, Value: "<<", Line: lineNum + 1, Column: i + 1})
+					i += 2
+					continue
+				case ">>":
+					tokens = append(tokens, Token{Type: TOKEN_SHR, Value: ">>", Line: lineNum + 1, Column: i + 1})
+					i += 2
+					continue
 				}
 			}
 
@@ -526,6 +528,10 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 				tokens = append(tokens, Token{Type: TOKEN_DIVIDE, Value: "/", Line: lineNum + 1, Column: i + 1})
 			case '%':
 				tokens = append(tokens, Token{Type: TOKEN_MODULO, Value: "%", Line: lineNum + 1, Column: i + 1})
+			case '~':
+				tokens = append(tokens, Token{Type: TOKEN_BXOR, Value: "~", Line: lineNum + 1, Column: i + 1})
+			case '!':
+				tokens = append(tokens, Token{Type: TOKEN_BNOT, Value: "!", Line: lineNum + 1, Column: i + 1})
 			case '<':
 				tokens = append(tokens, Token{Type: TOKEN_LANGLE, Value: "<", Line: lineNum + 1, Column: i + 1})
 			case '>':
@@ -621,6 +627,21 @@ func trimLineSpace(s string) string {
 		j--
 	}
 	return s[i:j]
+}
+
+// isCommentPaddingOnly reports a line that contains only block-comment
+// placeholders. Such a line is a comment continuation: it must not change the
+// indent stack (a 3-space continuation at top level would otherwise emit an
+// INDENT the parser rejects).
+func isCommentPaddingOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case commentPadding[0], ' ', '\t', '\r':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Fast ASCII check functions (avoid unicode package overhead)

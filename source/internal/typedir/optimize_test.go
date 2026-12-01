@@ -135,7 +135,7 @@ func TestOptimizeKeepsTrappingOperations(t *testing.T) {
 		{"divide by zero", &Expr{Kind: ExprBinary, Type: TypeInt, Value: "/", Args: []*Expr{ten, zero}}},
 		{"modulo by zero", &Expr{Kind: ExprBinary, Type: TypeInt, Value: "%", Args: []*Expr{ten, zero}}},
 		{"min divided by negative one", &Expr{Kind: ExprBinary, Type: TypeInt, Value: "/", Args: []*Expr{min, minusOne}}},
-		{"oversized shift", &Expr{Kind: ExprBinary, Type: TypeInt, Value: "shl", Args: []*Expr{ten, tooWide}}},
+		{"oversized shift", &Expr{Kind: ExprBinary, Type: TypeInt, Value: "<<", Args: []*Expr{ten, tooWide}}},
 	} {
 		if got := foldBinary(tc.expr); got != nil {
 			t.Errorf("%s was folded to %+v", tc.name, got)

@@ -556,7 +556,7 @@ func (g *wasmGen) expr(e *Expr) (wasmValType, error) {
 			return t, nil
 		case "+":
 			return t, nil
-		case "bnot":
+		case "!":
 			g.op(0x41)
 			g.i32(-1)
 			g.op(0x73)
@@ -856,15 +856,15 @@ func (g *wasmGen) binary(e *Expr) (wasmValType, error) {
 		g.op(0x6d)
 	case "%":
 		g.op(0x6f)
-	case "band":
+	case "&":
 		g.op(0x71)
-	case "bor":
+	case "|":
 		g.op(0x72)
-	case "bxor":
+	case "~":
 		g.op(0x73)
-	case "shl":
+	case "<<":
 		g.op(0x74)
-	case "shr":
+	case ">>":
 		g.op(0x75)
 	case "is", "==":
 		g.op(0x46)

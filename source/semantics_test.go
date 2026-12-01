@@ -487,12 +487,12 @@ $
 
 func TestBitwiseOnIntegersIsNotReported(t *testing.T) {
 	cases := []string{
-		`	a: 5 band 3`,
-		`	a: 5 bor 3`,
-		`	a: 5 bxor 3`,
-		`	a: bnot 5`,
-		`	a: 1 shl 4`,
-		`	a: 16 shr 2`,
+		`	a: 5 & 3`,
+		`	a: 5 | 3`,
+		`	a: 5 ~ 3`,
+		`	a: ! 5`,
+		`	a: 1 << 4`,
+		`	a: 16 >> 2`,
 	}
 	for _, stmt := range cases {
 		msgs := diagnosticsFor("program p\n@ main || do\n" + stmt + "\n\tprint(a)\n$\n")
@@ -502,9 +502,9 @@ func TestBitwiseOnIntegersIsNotReported(t *testing.T) {
 
 func TestBitwiseOnNonIntegerIsReported(t *testing.T) {
 	cases := []string{
-		`	a: 1.5 band 2`,
-		`	a: "x" bor 1`,
-		`	a: bnot 1.5`,
+		`	a: 1.5 & 2`,
+		`	a: "x" | 1`,
+		`	a: ! 1.5`,
 	}
 	for _, stmt := range cases {
 		msgs := diagnosticsFor("program p\n@ main || do\n" + stmt + "\n\tprint(a)\n$\n")

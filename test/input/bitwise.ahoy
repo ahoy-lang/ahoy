@@ -6,30 +6,30 @@ program bitwise_test
 	a: 5
 	b: 3
 
-	print(a band b)
+	print(a & b)
 	expected.push("1")
 
-	print(a bor b)
+	print(a | b)
 	expected.push("7")
 
-	print(a bxor b)
+	print(a ~ b)
 	expected.push("6")
 
-	print(bnot 0)
+	print(! 0)
 	expected.push("-1")
 
-	print(1 shl 4)
+	print(1 << 4)
 	expected.push("16")
 
-	print(16 shr 2)
+	print(16 >> 2)
 	expected.push("4")
 
-	? band binds tighter than bor: (a band b) bor 8 = 9
-	print(a band b bor 8)
+	? & binds tighter than |: (a & b) | 8 = 9
+	print(a & b | 8)
 	expected.push("9")
 
-	? shl binds looser than +: 1 shl (2 + 1) = 8
-	print(1 shl 2 + 1)
+	? << binds looser than +: 1 << (2 + 1) = 8
+	print(1 << 2 + 1)
 	expected.push("8")
 
 	print(expected)

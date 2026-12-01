@@ -166,6 +166,8 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 			Value: methodName.Value,
 			Line:  methodName.Line,
 		})
+		savedInSignature := p.inSignature
+		p.inSignature = true
 		params := p.parseContractParams(name.Value, methodName.Value)
 		for _, param := range params.Children {
 			if param != nil && len(contract.TypeAliases) > 0 {
@@ -216,6 +218,7 @@ func (p *Parser) parseContractDeclaration() *ASTNode {
 			returnTypes = []string{"void"}
 		}
 		sig.DataType = ret
+		p.inSignature = savedInSignature
 
 		// A multi-result method needs one C return type. Generate a struct
 		// with ret0..retN and use it in the vtable/signature.

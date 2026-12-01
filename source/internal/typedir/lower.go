@@ -3355,7 +3355,7 @@ func (b *builder) lowerBinary(node *ahoy.ASTNode) (*Expr, error) {
 		if !isTruthy(left.Type) || !isTruthy(right.Type) {
 			return nil, b.errorf(node, "operator %q needs bool operands", op)
 		}
-	case "band", "bor", "bxor", "shl", "shr":
+	case "&", "|", "~", "<<", ">>":
 		if !left.Type.IsInteger() || !right.Type.IsInteger() {
 			return nil, b.errorf(node, "operator %q needs integer operands", op)
 		}
@@ -3397,11 +3397,11 @@ func (b *builder) lowerUnary(node *ahoy.ASTNode) (*Expr, error) {
 			return nil, b.errorf(node, "unary %s needs a numeric operand", node.Value)
 		}
 		return b.newExpr(Expr{Kind: ExprUnary, Type: arg.Type, Value: node.Value, Args: []*Expr{arg}, Position: b.pos(node)}), nil
-	case "bnot":
+	case "!":
 		if !arg.Type.IsInteger() {
-			return nil, b.errorf(node, "bnot needs an integer operand")
+			return nil, b.errorf(node, "! needs an integer operand")
 		}
-		return b.newExpr(Expr{Kind: ExprUnary, Type: arg.Type, Value: "bnot", Args: []*Expr{arg}, Position: b.pos(node)}), nil
+		return b.newExpr(Expr{Kind: ExprUnary, Type: arg.Type, Value: "!", Args: []*Expr{arg}, Position: b.pos(node)}), nil
 	default:
 		return nil, b.unsupported(node, fmt.Sprintf("unary operator %q", node.Value))
 	}

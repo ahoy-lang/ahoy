@@ -1561,7 +1561,7 @@ func (g *llvmGen) unary(e *Expr) (string, error) {
 		} else {
 			g.emit("%s = sub %s 0, %s", out, lt, value)
 		}
-	case "bnot":
+	case "!":
 		g.emit("%s = xor %s %s, -1", out, lt, value)
 	default:
 		return "", g.unsupported(e.Position, "unary operator "+e.Value)
@@ -1605,7 +1605,7 @@ func (g *llvmGen) binary(e *Expr) (string, error) {
 		}
 	}
 	switch e.Value {
-	case "+", "-", "*", "/", "%", "band", "bor", "bxor", "shl", "shr":
+	case "+", "-", "*", "/", "%", "&", "|", "~", "<<", ">>":
 		op, err := llvmArithOp(e.Value, operand)
 		if err != nil {
 			return "", &Error{Pos: e.Position, Msg: err.Error()}
@@ -1656,15 +1656,15 @@ func llvmArithOp(op string, t Type) (string, error) {
 			return "urem", nil
 		}
 		return "srem", nil
-	case "band":
+	case "&":
 		return "and", nil
-	case "bor":
+	case "|":
 		return "or", nil
-	case "bxor":
+	case "~":
 		return "xor", nil
-	case "shl":
-		return "shl", nil
-	case "shr":
+	case "<<":
+		return "<<", nil
+	case ">>":
 		if isUnsigned(t) {
 			return "lshr", nil
 		}

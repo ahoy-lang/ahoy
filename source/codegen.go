@@ -13283,31 +13283,31 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 		gen.output.WriteString(" && ")
 		gen.generateNode(node.Children[1])
 		gen.output.WriteString(")")
-	case "band":
+	case "&":
 		gen.output.WriteString("(")
 		gen.generateNode(node.Children[0])
 		gen.output.WriteString(" & ")
 		gen.generateNode(node.Children[1])
 		gen.output.WriteString(")")
-	case "bor":
+	case "|":
 		gen.output.WriteString("(")
 		gen.generateNode(node.Children[0])
 		gen.output.WriteString(" | ")
 		gen.generateNode(node.Children[1])
 		gen.output.WriteString(")")
-	case "bxor":
+	case "~":
 		gen.output.WriteString("(")
 		gen.generateNode(node.Children[0])
 		gen.output.WriteString(" ^ ")
 		gen.generateNode(node.Children[1])
 		gen.output.WriteString(")")
-	case "shl":
+	case "<<":
 		gen.output.WriteString("(")
 		gen.generateNode(node.Children[0])
 		gen.output.WriteString(" << ")
 		gen.generateNode(node.Children[1])
 		gen.output.WriteString(")")
-	case "shr":
+	case ">>":
 		gen.output.WriteString("(")
 		gen.generateNode(node.Children[0])
 		gen.output.WriteString(" >> ")
@@ -16002,7 +16002,7 @@ func (gen *CodeGenerator) generateUnaryOp(node *ahoy.ASTNode) {
 	switch node.Value {
 	case "not":
 		gen.output.WriteString("!")
-	case "bnot":
+	case "!":
 		gen.output.WriteString("~")
 	case "^":
 		// Pointer dereference - convert ^ to *

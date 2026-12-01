@@ -95,3 +95,71 @@ $
 		t.Fatalf("formatting is not idempotent\n--- once ---\n%s\n--- twice ---\n%s", once, twice)
 	}
 }
+
+func assertFormatWidth(t *testing.T, formatted string) {
+	t.Helper()
+	for i, line := range strings.Split(formatted, "\n") {
+		if len([]rune(line)) > DefaultFormatMaxWidth {
+			t.Errorf("line %d is %d columns (max %d): %s", i+1, len([]rune(line)), DefaultFormatMaxWidth, line)
+		}
+	}
+}
+
+func TestFormatWrapsLongCondition(t *testing.T) {
+	in := `program p
+@ f |a:bool, b:bool, c:bool| bool do
+  if a and b and c and a and b and c and a and b and c and a and b and c and a and b and c and a and b and c and a and b and c then
+    return true
+  $
+  return false
+$
+`
+	out := FormatSource(in)
+	assertFormatWidth(t, out)
+	if !strings.Contains(out, "\n    and ") {
+		t.Errorf("condition was not wrapped with indented and:\n%s", out)
+	}
+	if again := FormatSource(out); again != out {
+		t.Errorf("formatting is not idempotent:\n%s\nsecond:\n%s", out, again)
+	}
+}
+
+func TestFormatWrapsLongIsList(t *testing.T) {
+	in := `program p
+@ f |kind:string| bool do
+  if kind is not "label", "sprite", "rect", "shape2d", "cube", "sphere", "node3d", "mesh", "character2d", "character3d", "light", "dirlight", "particles2d", "particles3d", "postfx", "progressbar" then
+    return true
+  $
+  return false
+$
+`
+	out := FormatSource(in)
+	assertFormatWidth(t, out)
+	if !strings.Contains(out, `"character3d",`) || !strings.Contains(out, `"light",`) {
+		t.Errorf("is-list was not wrapped at its commas:\n%s", out)
+	}
+	if again := FormatSource(out); again != out {
+		t.Errorf("formatting is not idempotent:\n%s\nsecond:\n%s", out, again)
+	}
+}
+
+func TestFormatWrapsLongOnList(t *testing.T) {
+	in := `program p
+@ f |kind:int| int do
+  switch kind:
+    on 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32:
+      return 1
+    _:
+  $
+  return 0
+$
+`
+	out := FormatSource(in)
+	assertFormatWidth(t, out)
+	if !strings.Contains(out, "\n      ") {
+		t.Errorf("on list was not wrapped:\n%s", out)
+	}
+	if again := FormatSource(out); again != out {
+		t.Errorf("formatting is not idempotent:\n%s\nsecond:\n%s", out, again)
+	}
+}
