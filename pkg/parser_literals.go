@@ -636,7 +636,9 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_LPAREN:
 		// Parenthesized expression
 		p.advance() // consume '('
+		p.skipConditionWhitespace()
 		expr := p.parseExpression()
+		p.skipConditionWhitespace()
 		p.expect(TOKEN_RPAREN)
 		// A chain on the parenthesized value: (V{...}).twice(), (a+b).x.
 		if p.current().Type == TOKEN_DOT {

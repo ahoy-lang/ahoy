@@ -213,7 +213,11 @@ func Tokenize(input string) []Token {
 // the LSP transport when this package is embedded in a language server, so
 // lexical problems must be returned as data rather than printed.
 func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
-	var lexicalErrors []ParseError
+	// Block comments are blanked out before the line-based scanner runs. Newlines
+	// and columns are preserved, so line numbers and diagnostics stay accurate.
+	code, blockErrors := stripBlockComments(input)
+	lexicalErrors := append([]ParseError(nil), blockErrors...)
+	input = code
 	lineCount := strings.Count(input, "\n") + 1
 	// Pre-allocate the token slice. Bell's engine+demos measure ~7.5 tokens
 	// per non-empty line; 20/line over-allocated by ~2.7x (34MB vs 12MB for
@@ -621,7 +625,9 @@ func trimLineSpace(s string) string {
 
 // Fast ASCII check functions (avoid unicode package overhead)
 func isSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+	// \v is the placeholder used for blanked-out block comments. It keeps
+	// token columns aligned but must not count toward indentation.
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v'
 }
 
 func isDigit(c byte) bool {

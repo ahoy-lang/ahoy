@@ -506,7 +506,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 			// Create dummy condition to continue parsing
 			condition = p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "false"})
 		} else {
-			condition = p.parseExpression()
+			condition = p.parseConditionExpression()
 		}
 	} // end if !declBroken: failed declaration check recovers above
 
@@ -638,7 +638,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 			p.recordError(fmt.Sprintf("`%s` was removed; write `elif` instead", p.current().Value))
 		}
 		p.advance()
-		elseifCondition := p.parseExpression()
+		elseifCondition := p.parseConditionExpression()
 
 		// Only accept 'then' for elif
 		if p.current().Type == TOKEN_THEN {
@@ -877,7 +877,7 @@ func (p *Parser) parseGuardStatement() *ASTNode {
 			// Create dummy condition to continue parsing
 			condition = p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "false"})
 		} else {
-			condition = p.parseExpression()
+			condition = p.parseConditionExpression()
 		}
 		condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}, Line: startLine})
 
@@ -1139,6 +1139,9 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 
 		if !isDefaultCase {
 			for {
+				// A wrapped `on` list puts each group on its own line; the
+				// case list is whitespace-insensitive like a signature.
+				p.skipSignatureWhitespace()
 				// Parse single case value
 				var caseValue *ASTNode
 				// Allow a leading '-' on a case value (e.g. `on -1:`) so
@@ -1298,8 +1301,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					caseValues = []*ASTNode{rangeNode}
 					break
 				} else if p.current().Type == TOKEN_COMMA {
-					// Multiple values: 'A','B','C'
+					// Multiple values: 'A','B','C'. A newline after the
+					// comma is whitespace so long lists can wrap.
 					p.advance()
+					p.skipSignatureWhitespace()
 					continue
 				} else {
 					// Single value or end of value list
@@ -1926,7 +1931,7 @@ func (p *Parser) parseLoop() *ASTNode {
 			// (until runs till the condition holds: desugared to while-not).
 			isUntil := p.current().Type == TOKEN_UNTIL
 			p.advance() // consume 'while' / 'until'
-			condition := p.parseExpression()
+			condition := p.parseConditionExpression()
 			if isUntil {
 				condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}})
 			}
@@ -2120,7 +2125,7 @@ func (p *Parser) parseLoop() *ASTNode {
 			p.recordError("`loop i while` needs an explicit start; write `loop i:0 while` instead")
 		}
 		p.advance() // consume 'while' / 'until'
-		condition := p.parseExpression()
+		condition := p.parseConditionExpression()
 		if isUntil {
 			condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}})
 		}
@@ -2376,7 +2381,7 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 	// constant expression (`when field_count(Node) > 50 then`). The legacy
 	// flag form is recognised from the parsed shape below so codegen can
 	// keep emitting #ifdef, which is required for cross-compilation.
-	condExpr := p.parseExpression()
+	condExpr := p.parseConditionExpression()
 	if negated {
 		condExpr = p.newNode(ASTNode{
 			Type:     NODE_UNARY_OP,

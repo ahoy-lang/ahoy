@@ -1690,9 +1690,14 @@ func (p *Parser) parseExpressionContinuation(leftNode *ASTNode) *ASTNode {
 func (p *Parser) parseOrExpression() *ASTNode {
 	left := p.parseAndExpression()
 
-	for p.current().Type == TOKEN_OR {
+	for {
+		p.skipConditionWhitespace()
+		if p.current().Type != TOKEN_OR {
+			break
+		}
 		op := p.current()
 		p.advance()
+		p.skipSignatureWhitespace()
 		right := p.parseAndExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
@@ -1707,9 +1712,14 @@ func (p *Parser) parseOrExpression() *ASTNode {
 func (p *Parser) parseAndExpression() *ASTNode {
 	left := p.parseBitwiseOrExpression()
 
-	for p.current().Type == TOKEN_AND {
+	for {
+		p.skipConditionWhitespace()
+		if p.current().Type != TOKEN_AND {
+			break
+		}
 		op := p.current()
 		p.advance()
+		p.skipSignatureWhitespace()
 		right := p.parseBitwiseOrExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
@@ -1764,8 +1774,12 @@ func (p *Parser) parseEqualityExpression() *ASTNode {
 	// Equality is spelled `x is y`; its negation is `x is not y`. The older
 	// `x not is y` is rejected: the words are consumed so parsing can
 	// continue, but it no longer compiles.
-	for p.current().Type == TOKEN_IS ||
-		(p.current().Type == TOKEN_NOT && p.peek(1).Type == TOKEN_IS) {
+	for {
+		p.skipConditionWhitespace()
+		if p.current().Type != TOKEN_IS &&
+			!(p.current().Type == TOKEN_NOT && p.peek(1).Type == TOKEN_IS) {
+			break
+		}
 
 		wrongSpelling := p.current().Type == TOKEN_NOT
 		if wrongSpelling {
@@ -1794,12 +1808,16 @@ func (p *Parser) parseEqualityExpression() *ASTNode {
 		// Inside array/object/dict literals the comma already separates
 		// elements, so the sugar is off there and `[x is A, B]` stays two
 		// elements.
+		p.skipConditionWhitespace()
 		if p.current().Type == TOKEN_COMMA &&
 			!p.inArrayLiteral && !p.inObjectLiteral && !p.inDictLiteral {
 			values := []*ASTNode{right}
 			for p.current().Type == TOKEN_COMMA {
 				comma := p.current()
 				p.advance()
+				// A wrapped `is` list puts the next value on the following
+				// line; the comma is part of the list, not a statement end.
+				p.skipSignatureWhitespace()
 				if !canStartExpression(p.current().Type) {
 					p.recordErrorAtLine("expected a value after ',' in the match list", comma.Line)
 					break
@@ -1896,6 +1914,7 @@ func (p *Parser) parseRelationalExpression() *ASTNode {
 
 		op := p.current()
 		p.advance()
+		p.skipSignatureWhitespace()
 		right := p.parseShiftExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
@@ -1979,6 +1998,8 @@ func (p *Parser) parseAdditiveExpression() *ASTNode {
 	for p.current().Type == TOKEN_PLUS || p.current().Type == TOKEN_MINUS {
 		op := p.current()
 		p.advance()
+		// A line ending in a binary operator continues on the next line.
+		p.skipSignatureWhitespace()
 		right := p.parseMultiplicativeExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,

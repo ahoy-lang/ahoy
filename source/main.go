@@ -1675,6 +1675,7 @@ func main() {
 	seaFlag := flag.Bool("sea", false, "Compile the generated C with the ahoy-sea compiler (instead of tcc) for speed comparison")
 	tokenPassFlag := flag.Bool("token-pass", false, "With -sea: use the experimental token-stream backend (falls back to single-pass, then default)")
 	formatFlag := flag.Bool("format", false, "Format the source file")
+	formatAllFlag := flag.Bool("format-all", false, "With -format, format every .ahoy file in the program and its directory imports")
 	formatWidthFlag := flag.Int("format-width", ahoy.DefaultFormatMaxWidth, "Format: max columns for an inlined if/else or function line")
 	formatLoopWidthFlag := flag.Int("format-loop-width", ahoy.DefaultFormatLoopMaxWidth, "Format: max columns for an inlined loop body")
 	formatSwitchWidthFlag := flag.Int("format-switch-width", ahoy.DefaultFormatSwitchMaxWidth, "Format: max columns for an inlined switch arm")
@@ -1948,6 +1949,31 @@ func main() {
 	var lintTokens []ahoy.Token
 	var lintContent string
 	if *formatFlag || *lintFlag {
+		// Format every file in the program/package (or a whole directory)
+		// before reading the entry: the entry may itself be a directory.
+		if *formatFlag && *formatAllFlag {
+			formatterOptions = ahoy.FormatOptions{
+				Indent:         ahoy.DefaultFormatIndent,
+				MaxWidth:       *formatWidthFlag,
+				LoopMaxWidth:   *formatLoopWidthFlag,
+				SwitchMaxWidth: *formatSwitchWidthFlag,
+			}
+			for _, path := range collectFormatFiles(sourceFile) {
+				content, readErr := os.ReadFile(path)
+				if readErr != nil {
+					fmt.Printf("Error reading %s: %v\n", path, readErr)
+					os.Exit(1)
+				}
+				formatted := formatSource(string(content))
+				if writeErr := os.WriteFile(path, []byte(formatted), 0644); writeErr != nil {
+					fmt.Printf("Error writing formatted file %s: %v\n", path, writeErr)
+					os.Exit(1)
+				}
+				fmt.Printf("Formatted %s\n", path)
+			}
+			return
+		}
+
 		// Read source file
 		content, err := os.ReadFile(sourceFile)
 		if err != nil {

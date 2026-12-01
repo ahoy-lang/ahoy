@@ -429,6 +429,10 @@ type Parser struct {
 	inArrayLiteral      bool
 	inObjectLiteral     bool
 	inDictLiteral       bool
+	// inCondition makes newlines/indentation whitespace while an if/elif/
+	// guard/while/when condition is parsed, so the formatter can wrap a long
+	// condition at and/or or across an is-list comma.
+	inCondition         bool
 	LintMode            bool
 	Errors              []ParseError
 	variableTypes       map[string]string              // Track variable types
@@ -580,6 +584,31 @@ func (p *Parser) skipSignatureWhitespace() {
 	for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT {
 		p.advance()
 	}
+}
+
+// skipConditionWhitespace crosses physical line breaks while a condition is
+// being parsed. It is a no-op outside that context, so ordinary expressions
+// keep their statement boundaries.
+func (p *Parser) skipConditionWhitespace() {
+	if !p.inCondition {
+		return
+	}
+	for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT ||
+		p.current().Type == TOKEN_DEDENT || p.current().Type == TOKEN_SEMICOLON {
+		p.advance()
+	}
+}
+
+// parseConditionExpression parses an if/elif/guard/while/when condition and
+// leaves the cursor on the terminator (then/do/else), even when the condition
+// spans several lines.
+func (p *Parser) parseConditionExpression() *ASTNode {
+	saved := p.inCondition
+	p.inCondition = true
+	expr := p.parseExpression()
+	p.skipConditionWhitespace()
+	p.inCondition = saved
+	return expr
 }
 
 func (p *Parser) skipNewlines() {

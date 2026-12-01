@@ -559,15 +559,14 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	localParamNames := make(map[string]int) // Track params in THIS function only (name -> line)
 
 	// Skip any newlines after opening pipe
-	for p.current().Type == TOKEN_NEWLINE {
-		p.advance()
-	}
+	p.skipSignatureWhitespace()
 
 	for p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
-		// Skip newlines between parameters
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		// Skip newlines/indentation between parameters. A wrapped signature
+		// continuation is indented, so the tokenizer emits INDENT/DEDENT here
+		// too; skipping only NEWLINE broke a group that ended the previous
+		// line (`(tint, tint2, amount):int,` then `(life, ...):float|`).
+		p.skipSignatureWhitespace()
 
 		// Check if we've reached the closing pipe
 		if p.current().Type == TOKEN_PIPE {
@@ -626,14 +625,10 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 				}
 				continue
 			}
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			p.skipSignatureWhitespace()
 			if p.current().Type == TOKEN_COMMA {
 				p.advance()
-				for p.current().Type == TOKEN_NEWLINE {
-					p.advance()
-				}
+				p.skipSignatureWhitespace()
 			} else if p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
 				break
 			}
@@ -805,13 +800,18 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	// when the `$` sits on the next line.
 	if p.current().Type != TOKEN_END {
 		lookahead := p.pos
-		for lookahead < len(p.tokens) && p.tokens[lookahead].Type == TOKEN_NEWLINE {
+		for lookahead < len(p.tokens) {
+			t := p.tokens[lookahead].Type
+			if t != TOKEN_NEWLINE && t != TOKEN_INDENT && t != TOKEN_DEDENT {
+				break
+			}
 			lookahead++
 		}
 		if lookahead < len(p.tokens) && p.tokens[lookahead].Type == TOKEN_END {
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			// A wrapped signature can put the closing `|` on an indented
+			// continuation and the empty body's `$` on the next line; the
+			// tokenizer emits NEWLINE/INDENT/DEDENT in between.
+			p.skipSignatureWhitespace()
 		} else {
 			p.consumeSignatureBodyMarker("a function signature")
 		}

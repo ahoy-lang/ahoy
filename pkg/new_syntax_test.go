@@ -84,9 +84,9 @@ func TestFormatterShortensMatchingObjectFields(t *testing.T) {
 }
 
 func TestFormatterWrapsLongCall(t *testing.T) {
-	in := "@ f || do\n  draw_sprite(renderer, texture, x_position, y_position, width, height, tint_color, flip_flags, rotation)\n$\n"
+	in := "@ f || do\n  draw_sprite(renderer, texture, x_position, y_position, width, height, tint_color, flip_flags, rotation, scale, origin_x, origin_y, depth)\n$\n"
 	got := FormatSource(in)
-	if !strings.Contains(got, "draw_sprite(\n") || !strings.Contains(got, "renderer, texture,") || !strings.Contains(got, "rotation,") {
+	if !strings.Contains(got, "draw_sprite(\n") || !strings.Contains(got, "renderer, texture,") || !strings.Contains(got, "depth") {
 		t.Fatalf("long call was not wrapped:\n%s", got)
 	}
 	if again := FormatSource(got); again != got {

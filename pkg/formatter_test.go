@@ -29,8 +29,8 @@ func TestFormatOptionsDefaults(t *testing.T) {
 	if options.MaxWidth != 120 {
 		t.Errorf("default max width = %d, want 120", options.MaxWidth)
 	}
-	if options.LoopMaxWidth != 100 {
-		t.Errorf("default loop max width = %d, want 100", options.LoopMaxWidth)
+	if options.LoopMaxWidth != 120 {
+		t.Errorf("default loop max width = %d, want 120", options.LoopMaxWidth)
 	}
 	if options.SwitchMaxWidth != 120 {
 		t.Errorf("default switch max width = %d, want 120", options.SwitchMaxWidth)
@@ -133,7 +133,8 @@ func TestFormatKeepsFunctionTypeHeaderBodyIndented(t *testing.T) {
     print(i)
   $
 $
-`, `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void, physics:fn|array[Node], int, float, Renderer| -> void| do
+`, `@ attach |nodes:array[Node], ready:fn|array[Node], int| -> void,
+  physics:fn|array[Node], int, float, Renderer| -> void| do
   loop i:0 to nodes.length do print(i) $
 $
 `)
@@ -1162,5 +1163,40 @@ func TestFormatCustomIndent(t *testing.T) {
 	got := FormatSourceWithOptions("@ f || do\n\tif a then\n\t\treturn 1\n\t$\n$\n", options)
 	if !strings.Contains(got, "    if a then return 1 $") {
 		t.Errorf("custom indent was not used, got:\n%s", got)
+	}
+}
+
+func TestFormatPreservesBlockComments(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "inline between statements",
+			src:  "? keep\n@ f |x:int| do /? explain ?/ print(x) $\n$\n",
+		},
+		{
+			name: "multiline",
+			src:  "@ f || do\n  /? first line\n  second line ?/\n  print(x)\n$\n",
+		},
+		{
+			name: "inline body statement",
+			src:  "@ f || do\n  print(x) /? note ?/ print(y)\n$\n",
+		},
+		{
+			name: "delimiters inside string",
+			src:  "print(\"/? not a comment ?/\") /? real ?/ print(y)\n",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FormatSource(tt.src)
+			if got != tt.src {
+				t.Fatalf("block comment was rewritten:\n--- want ---\n%s\n--- got ---\n%s", tt.src, got)
+			}
+			if again := FormatSource(got); again != got {
+				t.Fatalf("formatting is not idempotent:\n%s", again)
+			}
+		})
 	}
 }

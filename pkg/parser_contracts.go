@@ -524,9 +524,7 @@ func (p *Parser) parseContractParams(contract, method string) *ASTNode {
 	}
 	p.advance() // opening |
 	for p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 		if p.current().Type == TOKEN_PIPE {
 			break
 		}
@@ -546,14 +544,14 @@ func (p *Parser) parseContractParams(contract, method string) *ASTNode {
 				}
 				if p.current().Type == TOKEN_COMMA {
 					p.advance()
+					p.skipSignatureWhitespace()
 				}
 				continue
 			}
-			for p.current().Type == TOKEN_NEWLINE {
-				p.advance()
-			}
+			p.skipSignatureWhitespace()
 			if p.current().Type == TOKEN_COMMA {
 				p.advance()
+				p.skipSignatureWhitespace()
 				continue
 			}
 			break
@@ -582,11 +580,10 @@ func (p *Parser) parseContractParams(contract, method string) *ASTNode {
 			DataType: paramType,
 			Line:     paramName.Line,
 		}))
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
+		p.skipSignatureWhitespace()
 		if p.current().Type == TOKEN_COMMA {
 			p.advance()
+			p.skipSignatureWhitespace()
 			continue
 		}
 		break
