@@ -1673,6 +1673,7 @@ func main() {
 	fileFlag := flag.String("f", "", "Input .ahoy source file")
 	runFlag := flag.Bool("r", false, "Run the compiled C program after compilation")
 	noRunFlag := flag.Bool("no-run", false, "Compile the executable without running it (debugger build tasks)")
+	callFlag := flag.String("call", "", "Run a declared function instead of main (editor function run buttons)")
 	seaFlag := flag.Bool("sea", false, "Compile the generated C with the ahoy-sea compiler (instead of tcc) for speed comparison")
 	tokenPassFlag := flag.Bool("token-pass", false, "With -sea: use the experimental token-stream backend (falls back to single-pass, then default)")
 	formatFlag := flag.Bool("format", false, "Format the source file")
@@ -2319,6 +2320,18 @@ func main() {
 
 	// Merge package with all imports into one AST
 	ast := MergeWithImports(pkg, imports)
+
+	// A function-level run button passes -call <name>. Replace the program's
+	// entry point with a call to that function so the button runs the function
+	// instead of the whole file.
+	if *callFlag != "" {
+		target, err := selectCallTarget(ast, *callFlag)
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+		callTargetMain(ast, target)
+	}
 
 	mergeTime := time.Since(mergeStart)
 
@@ -3585,6 +3598,7 @@ func showHelp() {
 	fmt.Println("  -f <file>     Input .ahoy source file (required)")
 	fmt.Println("  -r            Run the compiled C program")
 	fmt.Println("  -no-run       Compile the executable without running it (debugger build tasks)")
+	fmt.Println("  -call <name>  Run a declared no-argument function instead of main")
 	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3) for release build")
 	fmt.Println("  -profile      Profile the program with gprof (implies -r; gcc/clang -pg)")
 	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
