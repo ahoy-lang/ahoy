@@ -1672,6 +1672,7 @@ func main() {
 	// Define CLI flags
 	fileFlag := flag.String("f", "", "Input .ahoy source file")
 	runFlag := flag.Bool("r", false, "Run the compiled C program after compilation")
+	noRunFlag := flag.Bool("no-run", false, "Compile the executable without running it (debugger build tasks)")
 	seaFlag := flag.Bool("sea", false, "Compile the generated C with the ahoy-sea compiler (instead of tcc) for speed comparison")
 	tokenPassFlag := flag.Bool("token-pass", false, "With -sea: use the experimental token-stream backend (falls back to single-pass, then default)")
 	formatFlag := flag.Bool("format", false, "Format the source file")
@@ -1725,6 +1726,12 @@ func main() {
 
 	flag.Parse()
 
+	// A debugger build task needs the executable but must not launch the
+	// program (which would run it once before the debug session). -no-run
+	// therefore implies compilation, while -r still controls execution.
+	compileAndRun := *runFlag || *noRunFlag
+	runProgram := *runFlag && !*noRunFlag
+
 	// In -emit-c mode stdout is the generated C, so every diagnostic and
 	// status line must go to stderr. Restored right before the C is written.
 	realStdout := os.Stdout
@@ -1748,6 +1755,8 @@ func main() {
 	if profileProgram {
 		// A profile is only useful after a run.
 		*runFlag = true
+		runProgram = true
+		compileAndRun = true
 		if *emitCFlag {
 			fmt.Println("Error: -profile cannot be combined with -emit-c")
 			os.Exit(1)
@@ -2130,7 +2139,7 @@ func main() {
 		OutputDir:      *outputDirFlag,
 		Target:         *targetFlag,
 		Inc:            *incFlag,
-		Run:            *runFlag,
+		Run:            runProgram,
 		EmitC:          *emitCFlag,
 		HotReload:      *hotReloadFlag,
 		ColdReload:     *coldReloadFlag,
@@ -2357,11 +2366,11 @@ func main() {
 		var alternateErr error
 		switch {
 		case isLLVMIRBackendName(*typedIRBackendFlag):
-			alternateErr = runTypedIRLLVMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
+			alternateErr = runTypedIRLLVMBackend(ast, sourceFile, packageASTs, buildDefines, runProgram, *outputDirFlag)
 		case isWASMIRBackendName(*typedIRBackendFlag):
-			alternateErr = runTypedIRWASMBackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
+			alternateErr = runTypedIRWASMBackend(ast, sourceFile, packageASTs, buildDefines, runProgram, *outputDirFlag)
 		default:
-			alternateErr = runTypedIRSEABackend(ast, sourceFile, packageASTs, buildDefines, *runFlag, *outputDirFlag)
+			alternateErr = runTypedIRSEABackend(ast, sourceFile, packageASTs, buildDefines, runProgram, *outputDirFlag)
 		}
 		if alternateErr != nil {
 			fmt.Fprintf(os.Stderr, "Typed IR backend error: %v\n", alternateErr)
@@ -2672,8 +2681,8 @@ func main() {
 			formatTime(loadTime), formatTime(parseTime), formatTime(lintTime), formatTime(codegenTime), formatTime(cacheTime))
 	}
 
-	// Compile C code if run flag is set
-	if *runFlag {
+	// Compile C code when -r or -no-run is set
+	if compileAndRun {
 		fmt.Println("Compiling C code...")
 
 		// Start C compilation timing
@@ -2990,24 +2999,26 @@ func main() {
 		}
 		fmt.Printf("✓ Compiled C code to %s (%s %s: %s, total: %s)\n",
 			executable, compilerName, modeStr, formatTime(cCompileTime), formatTime(totalTime))
-		fmt.Println("Running program:")
-		fmt.Println("==================")
+		if runProgram {
+			fmt.Println("Running program:")
+			fmt.Println("==================")
 
-		// Run the executable
-		if profileProgram {
-			_ = os.Remove("gmon.out")
-		}
-		runCmd := raceAwareRunCommand(executable)
-		runCmd.Stdout = os.Stdout
-		runCmd.Stderr = os.Stderr
-		err = runCmd.Run()
-		fmt.Println("==================")
-		if err != nil {
-			fmt.Printf("Program exited with error: %v\n", err)
-			os.Exit(1)
-		}
-		if profileProgram {
-			printCPUProfile(executable, outputDir, baseName, *profileTopFlag)
+			// Run the executable
+			if profileProgram {
+				_ = os.Remove("gmon.out")
+			}
+			runCmd := raceAwareRunCommand(executable)
+			runCmd.Stdout = os.Stdout
+			runCmd.Stderr = os.Stderr
+			err = runCmd.Run()
+			fmt.Println("==================")
+			if err != nil {
+				fmt.Printf("Program exited with error: %v\n", err)
+				os.Exit(1)
+			}
+			if profileProgram {
+				printCPUProfile(executable, outputDir, baseName, *profileTopFlag)
+			}
 		}
 	}
 
@@ -3573,6 +3584,7 @@ func showHelp() {
 	fmt.Println("Options:")
 	fmt.Println("  -f <file>     Input .ahoy source file (required)")
 	fmt.Println("  -r            Run the compiled C program")
+	fmt.Println("  -no-run       Compile the executable without running it (debugger build tasks)")
 	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3) for release build")
 	fmt.Println("  -profile      Profile the program with gprof (implies -r; gcc/clang -pg)")
 	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
