@@ -121,6 +121,7 @@ const (
 	TOKEN_UNDERSCORE      // _ (discard placeholder in multiple returns)
 	TOKEN_STATIC          // static (function-local persistent storage)
 	TOKEN_UNSAFE          // unsafe (explicit free / FFI escape hatch)
+	TOKEN_IF_REMOVED      // if (removed; write when)
 )
 
 type Token struct {
@@ -137,7 +138,7 @@ type Token struct {
 
 // Keywords map for tokenization
 var keywords = map[string]TokenType{
-	"if":       TOKEN_IF,
+	"if":       TOKEN_IF_REMOVED, // removed: runtime conditionals are `when`
 	"guard":    TOKEN_GUARD,
 	"else":     TOKEN_ELSE,
 	"elif":     TOKEN_ELIF,
@@ -151,7 +152,7 @@ var keywords = map[string]TokenType{
 	"return":   TOKEN_RETURN,
 	"import":   TOKEN_IMPORT,
 	"program":  TOKEN_PROGRAM,
-	"when":     TOKEN_WHEN,
+	"when":     TOKEN_IF, // runtime conditional; `#when` is compile time
 	"ahoy":     TOKEN_AHOY,
 	"print":    TOKEN_PRINT,
 	"log":      TOKEN_LOG,
@@ -436,6 +437,13 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 					i++
 				}
 				word := content[start:i]
+				// `#when` is the compile-time spelling; a bare `when` is the
+				// runtime conditional. The sigil is a separate token, so this
+				// only changes the keyword chosen for the word after a `#`.
+				if word == "when" && len(tokens) > 0 && tokens[len(tokens)-1].Type == TOKEN_HASH {
+					tokens = append(tokens, Token{Type: TOKEN_WHEN, Value: word, Line: lineNum + 1, Column: start + 1})
+					continue
+				}
 				if tokenType, exists := keywords[word]; exists {
 					v := word
 					if word == "double" {

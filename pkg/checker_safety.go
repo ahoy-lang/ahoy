@@ -291,7 +291,7 @@ func (c *checker) safetyCheckValUse(node *ASTNode, name string) {
 	}
 	if err, ok := c.valFromFallible[name]; ok {
 		if _, stillUnchecked := c.errUnchecked[err]; stillUnchecked {
-			c.warningAt(node, "Value '%s' from fallible call is used before checking '%s'; add 'guard %s is null else return ... $' or 'if %s then ...' first", name, err, err, err)
+			c.warningAt(node, "Value '%s' from fallible call is used before checking '%s'; add 'guard %s is null else return ... $' or 'when %s then ...' first", name, err, err, err)
 		}
 	}
 }
@@ -300,7 +300,7 @@ func (c *checker) safetyCheckValUse(node *ASTNode, name string) {
 func (c *checker) safetyCheckUnconsumedErr(fnNode *ASTNode) {
 	for err := range c.errUnchecked {
 		if _, ok := c.errChecked[err]; !ok {
-			c.errorAt(fnNode, "Unchecked error '%s' from fallible call; check it with 'if %s then ... $' or 'guard %s is null else ... $' before returning", err, err, err)
+			c.errorAt(fnNode, "Unchecked error '%s' from fallible call; check it with 'when %s then ... $' or 'guard %s is null else ... $' before returning", err, err, err)
 		}
 	}
 }

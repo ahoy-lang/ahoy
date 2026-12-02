@@ -20,28 +20,28 @@ $
 	k: 2
 	name: "bob"
 
-	if k is 1, 2, 3 then
+	when k is 1, 2, 3 then
 		print("any-int")
 		expected.push("any-int")
 	$
 
-	if k is not 4, 5, 6 then
+	when k is not 4, 5, 6 then
 		print("none-int")
 		expected.push("none-int")
 	$
 
-	if name is "alice", "bob" then
+	when name is "alice", "bob" then
 		print("any-str")
 		expected.push("any-str")
 	$
 
-	if name is not "carol", "dave" then
+	when name is not "carol", "dave" then
 		print("none-str")
 		expected.push("none-str")
 	$
 
 	? a call subject must be evaluated only once (see generated C)
-	if pick() is 4, 5 then
+	when pick() is 4, 5 then
 		print("call-subject")
 		expected.push("call-subject")
 	$
@@ -60,7 +60,7 @@ $
 	expected.push("2")
 
 	? the sugar composes with and/or and normal precedence
-	if k is 1, 2 and name is "bob", "carol" then
+	when k is 1, 2 and name is "bob", "carol" then
 		print("compose")
 		expected.push("compose")
 	$

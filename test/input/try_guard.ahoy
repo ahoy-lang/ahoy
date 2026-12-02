@@ -4,7 +4,7 @@ program try_guard
 ? success must return null, failure a message; callers must check err.
 
 @ load_try |path:string| 2*string do
-	if path is "" then return "", "missing file" $
+	when path is "" then return "", "missing file" $
 	return "data:" + path, null
 $
 
@@ -19,7 +19,7 @@ $
 	b2: string = ""
 	e2: string = ""
 	b2, e2 := load_try("")
-	if e2 then
+	when e2 then
 		print(e2)
 		expected.push("missing file")
 	$

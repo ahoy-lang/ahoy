@@ -7346,87 +7346,108 @@ func whenCCondition(name string) (string, bool) {
 }
 
 func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
-	// `when NAME then A $ else B $` compiles to `#ifdef NAME / #else / #endif`.
-	// `when not NAME then` compiles to `#ifndef NAME`.
-	//
-	// OS names map to the C compiler's own predefined macros so portable
-	// Tier-1 code (mkdir, spawn) compiles correctly even when
-	// cross-compiling: no -D flag is required for these.
-	//   WINDOWS -> _WIN32        LINUX -> __linux__
-	//   MACOS   -> __APPLE__     WEB   -> __EMSCRIPTEN__
-	//   POSIX   -> not _WIN32     UNIX  -> not _WIN32
-	cond := node.Value
-	// A `when` whose condition is a constant expression (or a named
-	// constant) is folded now. A plain -D flag / platform name still goes
-	// through #ifdef so cross-compilation keeps working.
-	folded := false
-	foldTruth := false
-	if node.Condition() != nil {
-		flag := strings.TrimPrefix(cond, "!")
-		_, isNamedConst := gen.constantValues[flag]
-		if cond == "" || (flag != "" && isNamedConst) {
-			truth, ok := gen.evalWhenCondition(node.Condition())
-			if !ok {
-				gen.compileTimeError(node.Condition(), "when condition cannot be evaluated at compile time")
-			} else {
-				folded = true
-				foldTruth = truth
+	// `#when NAME then A $ #else B $` compiles to
+	// `#ifdef NAME / #else / #endif`; `#when not NAME` compiles to `#ifndef`.
+	// `#elif` arms become `#elif defined(NAME)` / `#elif !defined(NAME)`.
+	arms := node.WhenArms()
+	if len(arms) == 0 {
+		var body *ahoy.ASTNode
+		if len(node.Children) > 0 {
+			body = node.Children[0]
+		}
+		arms = []*ahoy.WhenArm{{Condition: node.Condition(), Flag: node.Value, Body: body}}
+	}
+
+	type branch struct {
+		directive string
+		target    string
+		body      *ahoy.ASTNode
+	}
+	branches := make([]branch, 0, len(arms))
+	for i, arm := range arms {
+		flag := arm.Flag
+		folded := false
+		foldTruth := false
+		if arm.Condition != nil {
+			bare := strings.TrimPrefix(flag, "!")
+			_, isNamedConst := gen.constantValues[bare]
+			if flag == "" || (bare != "" && isNamedConst) {
+				truth, ok := gen.evalWhenCondition(arm.Condition)
+				if !ok {
+					gen.compileTimeError(arm.Condition, "when condition cannot be evaluated at compile time")
+				} else {
+					folded = true
+					foldTruth = truth
+				}
 			}
 		}
+
+		var directive, target string
+		if folded {
+			target = "0"
+			if foldTruth {
+				target = "1"
+			}
+			if i == 0 {
+				directive = "#if"
+			} else {
+				directive = "#elif"
+			}
+		} else {
+			negated := strings.HasPrefix(flag, "!")
+			bare := strings.TrimPrefix(flag, "!")
+			var flip bool
+			target, flip = whenCCondition(bare)
+			if flip {
+				negated = !negated
+			}
+			if i == 0 {
+				if negated {
+					directive = "#ifndef"
+				} else {
+					directive = "#ifdef"
+				}
+			} else {
+				directive = "#elif"
+				if negated {
+					target = "!" + target
+				} else {
+					target = "defined(" + target + ")"
+				}
+			}
+		}
+		branches = append(branches, branch{directive: directive, target: target, body: arm.Body})
 	}
 
-	negated := false
-	directive := "#ifdef"
-	target := ""
-	if folded {
-		target = "0"
-		if foldTruth {
-			target = "1"
-		}
-		directive = "#if"
-	} else {
-		if strings.HasPrefix(cond, "!") {
-			negated = true
-			cond = strings.TrimPrefix(cond, "!")
-		}
-		// Map to C predefined macros. Returns the #ifdef/#ifndef target and
-		// whether the sense must flip (POSIX/UNIX are defined as NOT WINDOWS).
-		var flip bool
-		target, flip = whenCCondition(cond)
-		if flip {
-			negated = !negated
-		}
-		if negated {
-			directive = "#ifndef"
-		}
-	}
-	gen.writeIndent()
-	gen.output.WriteString(directive)
-	gen.output.WriteString(" ")
-	gen.output.WriteString(target)
-	gen.output.WriteString("\n")
+	for _, br := range branches {
+		gen.writeIndent()
+		gen.output.WriteString(br.directive)
+		gen.output.WriteString(" ")
+		gen.output.WriteString(br.target)
+		gen.output.WriteString("\n")
 
-	gen.indent++
-	// The branch is a scope like an if-block: declarations inside it are
-	// freed before the #endif, never at function scope after it (their
-	// storage does not exist when the flag is off, so a trailing free
-	// would not compile).
-	gen.enterScope()
-	gen.generateNodeInternal(node.Children[0], false)
-	if cleanup := gen.exitScope(); cleanup != "" {
-		gen.output.WriteString(cleanup)
+		gen.indent++
+		gen.enterScope()
+		if br.body != nil {
+			gen.generateNodeInternal(br.body, false)
+		}
+		if cleanup := gen.exitScope(); cleanup != "" {
+			gen.output.WriteString(cleanup)
+		}
+		gen.indent--
 	}
-	gen.indent--
 
-	// Optional else branch (Children[1]) compiles to `#else`. Older ASTs
-	// (and cache entries) carry only the body, so the length is checked.
-	if len(node.Children) > 1 {
+	elseBody := node.ElseBody()
+	if elseBody == nil && len(node.Children) > len(arms) {
+		elseBody = node.Children[len(arms)]
+	}
+	if elseBody != nil {
 		gen.writeIndent()
 		gen.output.WriteString("#else\n")
 
 		gen.indent++
 		gen.enterScope()
-		gen.generateNodeInternal(node.Children[1], false)
+		gen.generateNodeInternal(elseBody, false)
 		if cleanup := gen.exitScope(); cleanup != "" {
 			gen.output.WriteString(cleanup)
 		}

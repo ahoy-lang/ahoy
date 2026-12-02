@@ -66,7 +66,7 @@ func closeErrors(errs []ParseError) []ParseError {
 // A missing inner '$' must report exactly one unclosed-block error naming
 // the innermost opener — not a cascade ending at the function line.
 func TestUnclosedBlockReportsInnermostOpener(t *testing.T) {
-	src := "program p\n\n@ main || do\n\tloop i:0 to 3 do\n\t\tif i > 1 then\n\t\t\tprint(i)\n\t$\n"
+	src := "program p\n\n@ main || do\n\tloop i:0 to 3 do\n\t\twhen i > 1 then\n\t\t\tprint(i)\n\t$\n"
 	_, errs := ParseLintWithPath(Tokenize(src), "test.ahoy")
 	got := closeErrors(errs)
 	if len(got) != 1 {

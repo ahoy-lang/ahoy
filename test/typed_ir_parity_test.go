@@ -883,7 +883,7 @@ func TestTypedIRGotoParity(t *testing.T) {
 	again:
 		i = i + 1
 	$
-	if i < 3 then
+	when i < 3 then
 		goto again
 	$
 	print(i)
@@ -1133,14 +1133,14 @@ func TestTypedIRIsListParity(t *testing.T) {
 	src := `program parity_islist
 @ main || do
 	x: int = 2
-	if x is 1, 2, 3 then
+	when x is 1, 2, 3 then
 		print("one")
 	$
-	if x is 7, 8 then
+	when x is 7, 8 then
 		print("two")
 	$
 	y: string = "b"
-	if y is "a", "b", "c" then
+	when y is "a", "b", "c" then
 		print("three")
 	$
 $
@@ -1346,7 +1346,7 @@ $
 	print(t.kind)
 	r: Shape = Shape.Rect(3.0, 4.0)
 	print(r.w, r.h)
-	if r.kind is 2 then
+	when r.kind is 2 then
 		print("rect")
 	$
 $
@@ -1379,10 +1379,10 @@ $
 	c: int = Color.green
 	print(c)
 	print(Color.blue)
-	if c is Color.green then
+	when c is Color.green then
 		print("green")
 	$
-	if c is Color.blue then
+	when c is Color.blue then
 		print("blue")
 	$
 $

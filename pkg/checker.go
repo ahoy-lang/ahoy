@@ -2970,7 +2970,7 @@ func (c *checker) checkGuardDiverges(node *ASTNode) {
 	if c.passDiverges(node.Children[1]) {
 		return
 	}
-	c.errorAt(node.Children[1], "guard `else` must end in `return`, `halt` or `next`; for a conditional value write plain `if not C then ...` instead")
+	c.errorAt(node.Children[1], "guard `else` must end in `return`, `halt` or `next`; for a conditional value write plain `when not C then ...` instead")
 }
 
 // guardDispatchValue returns the returned expression of a guard's else

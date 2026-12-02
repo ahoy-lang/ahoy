@@ -734,7 +734,7 @@ func collapseOwnedBodyLines(lines []*fLine) []*fLine {
 // may carry its single statement on the same line.
 func blockHeaderKind(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	for _, prefix := range []string{"if ", "elif ", "else", "when ", "loop ", "while ", "until "} {
+	for _, prefix := range []string{"when ", "elif ", "else", "#when ", "#elif ", "#else", "#when(", "loop ", "while ", "until "} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return true
 		}
@@ -801,7 +801,7 @@ func canonicaliseTupleOperator(text string) string {
 		return text
 	}
 	for _, prefix := range []string{"struct ", "struct:", "enum ", "enum:", "contract ", "sum ", "@",
-		"on ", "if ", "elif ", "else", "when ", "loop ", "switch ", "guard ", "return ", "_:", "case "} {
+		"on ", "when ", "elif ", "else", "#when ", "#elif ", "#else", "loop ", "switch ", "guard ", "return ", "_:", "case "} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return text
 		}
@@ -1486,7 +1486,7 @@ func splitInlineBranches(lines []*fLine) []*fLine {
 // startsIfChain reports whether a line begins an if-chain arm whose later
 // `elif`/`else` arms can be split onto their own lines.
 func startsIfChain(trimmed string) bool {
-	for _, prefix := range []string{"if ", "if(", "elif ", "elif(", "elseif ", "elseif("} {
+	for _, prefix := range []string{"when ", "when(", "elif ", "elif(", "#when ", "#when(", "#elif ", "#elif("} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return true
 		}
@@ -1535,7 +1535,10 @@ func splitAtInlineBranches(text string) []string {
 		if !seenThen {
 			continue
 		}
-		if keywordAt(text, i, "elif") || keywordAt(text, i, "else") {
+		if keywordAt(text, i, "#elif") || keywordAt(text, i, "#else") {
+			cuts = append(cuts, i)
+			i += len("#elif") - 1
+		} else if keywordAt(text, i, "elif") || keywordAt(text, i, "else") {
 			cuts = append(cuts, i)
 			if keywordAt(text, i, "else") {
 				i += len("else") - 1
@@ -1612,14 +1615,14 @@ func isIfHeader(trimmed string) bool {
 	if strings.HasPrefix(trimmed, "guard ") || strings.HasPrefix(trimmed, "guard(") {
 		return true
 	}
-	return strings.HasPrefix(trimmed, "if ") || strings.HasPrefix(trimmed, "if(")
+	return strings.HasPrefix(trimmed, "when ") || strings.HasPrefix(trimmed, "when(")
 }
 
 // isCaseLabel reports whether a line is a `switch` case label.
 // isWhenHeader reports whether a line opens a `when` block. A when/else
 // chain uses the same single-closer shape as if/else, so it shares frameIf.
 func isWhenHeader(trimmed string) bool {
-	return strings.HasPrefix(trimmed, "when ") || strings.HasPrefix(trimmed, "when(")
+	return strings.HasPrefix(trimmed, "#when ") || strings.HasPrefix(trimmed, "#when(")
 }
 
 func isCaseLabel(trimmed string) bool {
@@ -1699,7 +1702,7 @@ func opensBlock(text string) bool {
 	if isContractMethodHeader(trimmed) {
 		return true
 	}
-	for _, keyword := range []string{"struct ", "struct:", "enum ", "enum:", "type ", "when ", "contract ", "sum "} {
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "enum:", "type ", "when ", "#when ", "#else", "#elif", "contract ", "sum "} {
 		if strings.HasPrefix(trimmed, keyword) {
 			// `type Name = T` is an alias/contract-local type, not a block;
 			// only nested declarations `type Name:` open one.
@@ -2427,7 +2430,7 @@ func canCollapse(header string) bool {
 	if isContractMethodHeader(trimmed) {
 		return false
 	}
-	for _, keyword := range []string{"struct ", "struct:", "enum ", "enum:", "type ", "switch ", "on ", "when ", "contract ", "sum "} {
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "enum:", "type ", "switch ", "on ", "#when ", "contract ", "sum "} {
 		if strings.HasPrefix(trimmed, keyword) {
 			return false
 		}

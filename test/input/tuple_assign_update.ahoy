@@ -19,7 +19,7 @@ $
 	? an assignment inside a nested block updates the tuple name
 	loop i:0 to 1 do
 		a, b := two()
-		if a is 3 then
+		when a is 3 then
 			a = a + 10
 			b = b + 20
 		$
@@ -34,7 +34,7 @@ $
 	? the typed form behaves the same
 	loop i:0 to 1 do
 		(c, d):int := two()
-		if c is 3 then
+		when c is 3 then
 			c = c * 2
 		$
 		print(c, d)
@@ -50,7 +50,7 @@ $
 
 	? and the assignment survives a block that ends
 	g, h := two()
-	if g is 3 then
+	when g is 3 then
 		g = g + 5
 	$
 	print(g, h)
@@ -64,7 +64,7 @@ $
 		_:
 			30, 40
 	$
-	if m is 10 then
+	when m is 10 then
 		m = m + 5
 	$
 	print(m, n)

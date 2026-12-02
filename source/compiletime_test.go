@@ -31,7 +31,7 @@ $
 
 func TestWhenConstantExpressionFoldsToIfOne(t *testing.T) {
 	c := generateForTest(t, ctPrelude+`@ main || do
-	when MAX > 3 then
+	#when MAX > 3 then
 		print("big")
 	$
 $
@@ -46,7 +46,7 @@ $
 
 func TestWhenConstantExpressionFoldsToIfZero(t *testing.T) {
 	c := generateForTest(t, ctPrelude+`@ main || do
-	when SMALL > MAX then
+	#when SMALL > MAX then
 		print("nope")
 	$
 $
@@ -58,7 +58,7 @@ $
 
 func TestWhenFlagStillUsesIfdef(t *testing.T) {
 	c := generateForTest(t, ctPrelude+`@ main || do
-	when DEBUG then
+	#when DEBUG then
 		print("debug")
 	$
 $

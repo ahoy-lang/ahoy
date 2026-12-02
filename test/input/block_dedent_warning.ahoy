@@ -9,7 +9,7 @@ program block_dedent_warning
 	expected.push("5")
 
 	x: 5
-	if x is 99 then
+	when x is 99 then
 		y: x + 1
 		print(y)
 	x = x + 10

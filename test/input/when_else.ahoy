@@ -5,21 +5,21 @@ program when_else
 ? covered by manual runs (both print below).
 
 @ pick || int do
-	when NEVER_DEFINED_XYZ then
+	#when NEVER_DEFINED_XYZ then
 		return 1
 	$
-	else
+	#else
 		return 2
 	$
 $
 
 @ main || do
 	expected: []
-	when NEVER_DEFINED_XYZ then
+	#when NEVER_DEFINED_XYZ then
 		print("defined path")
 		expected.push("defined path")
 	$
-	else
+	#else
 		print("fallback path")
 		expected.push("fallback path")
 	$

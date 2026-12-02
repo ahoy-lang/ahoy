@@ -38,7 +38,7 @@ program grouped_locals
   print(wx)
   expected.push("2")
 
-  if true then
+  when true then
     (inner_a, inner_b): int = 7
     print(inner_a, inner_b)
     expected.push("7 7")

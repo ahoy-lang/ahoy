@@ -39,7 +39,7 @@ func TestLLVMBackendParityWithC11(t *testing.T) {
 $
 
 @ classify |x:int| string do
-    if x < 0 then
+    when x < 0 then
         return "negative"
     $
     elif x is 0 then
@@ -60,7 +60,7 @@ $
     print(classify(0))
     print(classify(3))
     flag: bool = total > 5 and true
-    if flag then
+    when flag then
         print("yes")
     $
     else

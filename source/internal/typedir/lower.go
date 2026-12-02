@@ -1771,15 +1771,42 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 		return &Stmt{Kind: StmtForInDict, Key: node.Children[0].Value,
 			Value: node.Children[1].Value, Expr: dict, Body: body, Position: b.pos(node)}, nil
 	case ahoy.NODE_WHEN_STATEMENT:
-		if len(node.Children) == 0 {
-			return nil, nil
-		}
-		branch := node.Children[0]
-		if !enabledDefines[node.Value] {
-			if len(node.Children) < 2 {
+		arms := node.WhenArms()
+		if len(arms) == 0 {
+			if len(node.Children) == 0 {
 				return nil, nil
 			}
-			branch = node.Children[1]
+			branch := node.Children[0]
+			if !enabledDefines[node.Value] {
+				if len(node.Children) < 2 {
+					return nil, nil
+				}
+				branch = node.Children[1]
+			}
+			body, err := b.lowerStmts(branch.Children)
+			if err != nil {
+				return nil, err
+			}
+			return &Stmt{Kind: StmtBlock, Transparent: true, Body: body, Position: b.pos(node)}, nil
+		}
+		var branch *ahoy.ASTNode
+		for _, arm := range arms {
+			flag := arm.Flag
+			if strings.HasPrefix(flag, "!") {
+				if !enabledDefines[strings.TrimPrefix(flag, "!")] {
+					branch = arm.Body
+					break
+				}
+			} else if enabledDefines[flag] {
+				branch = arm.Body
+				break
+			}
+		}
+		if branch == nil {
+			branch = node.ElseBody()
+		}
+		if branch == nil {
+			return nil, nil
 		}
 		body, err := b.lowerStmts(branch.Children)
 		if err != nil {

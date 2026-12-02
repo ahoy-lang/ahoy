@@ -13,7 +13,7 @@ func TestIsListCallSubjectUsesExplicitType(t *testing.T) {
 $
 
 @ main || do
-	if pick() is 1, 2 then
+	when pick() is 1, 2 then
 		print("ok")
 	$
 $

@@ -27,7 +27,7 @@ $
 		clear_background(bg_color)
 		draw_text(f"frames {frames}", 20, 20, 20, color{r: 255, g: 255, b: 255, a: 255})
 		draw_rectangle(300,12,12,12,BLUE)
-		if x is 10 then
+		when x is 10 then
 			p, _ := test(20)
 		$
 		end_drawing

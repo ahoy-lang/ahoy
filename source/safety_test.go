@@ -182,7 +182,7 @@ $
 
 func TestSafetyTryReturnNullIsOk(t *testing.T) {
 	src := `@ load_try |p:string| string, string do
-	if p is "" then return "", "missing" $
+	when p is "" then return "", "missing" $
 	return "data:" + p, null
 $
 @ main || do
@@ -196,7 +196,7 @@ $
 
 func TestSafetyUncheckedErrIsError(t *testing.T) {
 	src := `@ load_try |p:string| string, string do
-	if p is "" then return "", "missing" $
+	when p is "" then return "", "missing" $
 	return "data:" + p, null
 $
 @ main || do
@@ -220,7 +220,7 @@ $
 
 func TestSafetyCheckedErrIsOk(t *testing.T) {
 	src := `@ load_try |p:string| string, string do
-	if p is "" then return "", "missing" $
+	when p is "" then return "", "missing" $
 	return "data:" + p, null
 $
 @ main || do
@@ -245,7 +245,7 @@ $
 	ok: bool = false
 	label: string = ""
 	ok, label := pair()
-	if ok then
+	when ok then
 		print(label)
 	$
 $

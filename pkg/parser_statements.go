@@ -75,6 +75,25 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseLoop()
 	case TOKEN_WHEN:
 		return p.parseWhenStatement()
+	case TOKEN_HASH:
+		if p.peek(1).Type == TOKEN_WHEN {
+			p.advance()
+			return p.parseWhenStatement()
+		}
+		if p.peek(1).Type == TOKEN_ELIF || p.peek(1).Type == TOKEN_ELSE {
+			p.recordError("`#elif` and `#else` must follow a `#when` block")
+			for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
+				p.advance()
+			}
+			return nil
+		}
+		return p.parseAssignmentOrExpression()
+	case TOKEN_IF_REMOVED:
+		p.recordError("`if` was removed; write `when` instead")
+		for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
+			p.advance()
+		}
+		return nil
 	case TOKEN_AHOY:
 		return p.parseAhoyStatement()
 
@@ -97,7 +116,7 @@ func (p *Parser) parseStatement() *ASTNode {
 		// they leak heap locals (out) or run uninitialized ones (in).
 		// Loops with halt/next, if-chains, switch and early return cover
 		// every structured use.
-		p.recordError("goto is not supported; use loop/if/halt/next, switch, or early return")
+		p.recordError("goto is not supported; use loop/when/halt/next, switch, or early return")
 		p.advance()
 		if p.current().Type == TOKEN_IDENTIFIER {
 			p.advance()
@@ -221,7 +240,7 @@ func (p *Parser) parseStatement() *ASTNode {
 				// Check if followed by newline/indent (label) or expression (ternary/assignment)
 				afterColon := p.peek(2).Type
 				if afterColon == TOKEN_NEWLINE || afterColon == TOKEN_INDENT {
-					p.recordError("labels are not supported; use loop/if/halt/next, switch, or early return")
+					p.recordError("labels are not supported; use loop/when/halt/next, switch, or early return")
 					p.parseLabelDeclaration()
 					return nil
 				}
@@ -463,7 +482,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 	// cascading. (Falls through to the normal parse, whose own error
 	// then positions the offending token.)
 	if snippet := p.condDeclAttempt(); snippet != "" {
-		errMsg := fmt.Sprintf("`if` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
+		errMsg := fmt.Sprintf("`when` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
 		if p.LintMode {
 			p.recordError(errMsg)
 		} else {
@@ -478,7 +497,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 	// more precisely because a guard's shape is fixed.)
 	declBroken := false
 	if snippet := p.condDeclAttempt(); snippet != "" {
-		errMsg := fmt.Sprintf("`if` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
+		errMsg := fmt.Sprintf("`when` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
 		if p.LintMode {
 			p.recordError(errMsg)
 			// Recover with a dummy condition and parse the real
@@ -610,7 +629,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 	if passThrough && (p.current().Type == TOKEN_ELIF ||
 		(p.current().Type == TOKEN_IDENTIFIER && (p.current().Value == "elseif" || p.current().Value == "anif"))) &&
 		p.current().Indent == ifIndent {
-		errMsg := "`if ... pass` takes no `elif`; write a separate `if` for the next test"
+		errMsg := "`when ... pass` takes no `elif`; write a separate `when` for the next test"
 		if p.LintMode {
 			p.recordError(errMsg)
 			// Skip the rejected arm so the guard's own `else`
@@ -903,7 +922,7 @@ func (p *Parser) parseGuardStatement() *ASTNode {
 		// no then-arm the elif condition lands where a body belongs.)
 		if p.current().Type == TOKEN_ELIF ||
 			(p.current().Type == TOKEN_IDENTIFIER && (p.current().Value == "elseif" || p.current().Value == "anif")) {
-			errMsg := "`guard` takes no `elif`; write a separate `if` for the next test"
+			errMsg := "`guard` takes no `elif`; write a separate `when` for the next test"
 			if p.LintMode {
 				p.recordError(errMsg)
 				// Skip the rejected arm so the guard's own `else`
@@ -2368,81 +2387,100 @@ func whenFlagName(expr *ASTNode) string {
 
 func (p *Parser) parseWhenStatement() *ASTNode {
 	startLine := p.current().Line
-	// The indentation of the `when` itself: an `else` at a different level
-	// belongs to an outer block, not to this one.
 	whenIndent := p.current().Indent
 	p.expect(TOKEN_WHEN)
-	negated := false
-	if p.current().Type == TOKEN_NOT {
-		negated = true
-		p.advance()
-	}
-	// A condition may be a single -D flag (`when DEBUG then`) or any
-	// constant expression (`when field_count(Node) > 50 then`). The legacy
-	// flag form is recognised from the parsed shape below so codegen can
-	// keep emitting #ifdef, which is required for cross-compilation.
-	condExpr := p.parseConditionExpression()
-	if negated {
-		condExpr = p.newNode(ASTNode{
-			Type:     NODE_UNARY_OP,
-			Value:    "not",
-			Children: []*ASTNode{condExpr},
-		})
-	}
-	condValue := whenFlagName(condExpr)
-	if p.current().Type == TOKEN_THEN || p.current().Type == TOKEN_DO {
-		p.advance()
-	} else {
-		errMsg := fmt.Sprintf("Expected 'then' in when statement, got %s at line %d:%d",
-			tokenTypeName(p.current().Type), p.current().Line, p.current().Column)
-		if p.LintMode {
-			p.recordError(errMsg)
-		} else {
-			panic(errMsg)
-		}
-	}
 
-	// Like every other block, the body runs until '$'. Parsing until DEDENT
-	// instead swallowed every following statement into the body: the generated
-	// #ifdef then wrapped the rest of the function.
-	for p.current().Type == TOKEN_NEWLINE {
-		p.advance()
-	}
-	p.skipWhitespace()
-	p.blockDepth++ // Opening a block
-	savedConstructIndent := p.constructIndent
-	p.constructIndent = whenIndent
-	body := p.parseBlockUntilEnd("when", startLine)
-	p.constructIndent = savedConstructIndent
+	arms := make([]*WhenArm, 0, 1)
+	var elseBody *ASTNode
 
-	whenStmt := p.newNode(ASTNode{
-		Type:     NODE_WHEN_STATEMENT,
-		Value:    condValue,
-		Children: []*ASTNode{body},
-	})
-	whenStmt.SetCondition(condExpr)
-
-	// Optional else (`else`, `else:` or `else then`, closed by `$` like every
-	// other block): compiles to `#else`. Same skip dance as if/elseif so the
-	// else may sit on the next line at the when's own indent.
-	for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_DEDENT || p.current().Type == TOKEN_SEMICOLON {
-		p.advance()
-	}
-	if p.current().Type == TOKEN_ELSE && p.current().Indent == whenIndent {
-		p.advance()
-		if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_THEN {
-			p.elseWordError()
+	for {
+		negated := false
+		if p.current().Type == TOKEN_NOT {
+			negated = true
 			p.advance()
 		}
+		condExpr := p.parseConditionExpression()
+		if negated {
+			condExpr = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condExpr}})
+		}
+		condValue := whenFlagName(condExpr)
+		if p.current().Type == TOKEN_THEN || p.current().Type == TOKEN_DO {
+			p.advance()
+		} else {
+			errMsg := fmt.Sprintf("Expected 'then' in #when statement, got %s at line %d:%d",
+				tokenTypeName(p.current().Type), p.current().Line, p.current().Column)
+			if p.LintMode {
+				p.recordError(errMsg)
+			} else {
+				panic(errMsg)
+			}
+		}
+
 		for p.current().Type == TOKEN_NEWLINE {
 			p.advance()
 		}
 		p.skipWhitespace()
-		p.blockDepth++ // Opening a block
-		elseBody := p.parseBlockUntilEnd("else", startLine)
-		whenStmt.Children = append(whenStmt.Children, elseBody)
+		p.blockDepth++
+		savedConstructIndent := p.constructIndent
+		p.constructIndent = whenIndent
+		body := p.parseBlockUntilEnd("#when", startLine)
+		p.constructIndent = savedConstructIndent
+		arms = append(arms, &WhenArm{Condition: condExpr, Flag: condValue, Body: body})
+
+		for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_DEDENT || p.current().Type == TOKEN_SEMICOLON {
+			p.advance()
+		}
+
+		if p.current().Type == TOKEN_HASH && p.peek(1).Type == TOKEN_ELIF && p.current().Indent == whenIndent {
+			p.advance()
+			p.advance()
+			continue
+		}
+		if p.current().Type == TOKEN_HASH && p.peek(1).Type == TOKEN_ELSE && p.current().Indent == whenIndent {
+			p.advance()
+			p.advance()
+			if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_THEN {
+				p.elseWordError()
+				p.advance()
+			}
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			p.skipWhitespace()
+			p.blockDepth++
+			elseBody = p.parseBlockUntilEnd("#else", startLine)
+			break
+		}
+
+		if (p.current().Type == TOKEN_ELIF || p.current().Type == TOKEN_ELSE) && p.current().Indent == whenIndent {
+			bare := p.current().Value
+			errMsg := fmt.Sprintf("compile-time `#when` uses `#%s`, not `%s`; add '#' (or close the #when with $ before a runtime %s)", bare, bare, bare)
+			if p.LintMode {
+				p.recordError(errMsg)
+			} else {
+				panic(errMsg)
+			}
+			for p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
+				p.advance()
+			}
+			if p.current().Type == TOKEN_END {
+				p.advance()
+			}
+		}
+		break
 	}
 
+	children := make([]*ASTNode, 0, len(arms)+1)
+	for _, arm := range arms {
+		children = append(children, arm.Body)
+	}
+	if elseBody != nil {
+		children = append(children, elseBody)
+	}
+	whenStmt := p.newNode(ASTNode{Type: NODE_WHEN_STATEMENT, Value: arms[0].Flag, Children: children})
+	whenStmt.SetCondition(arms[0].Condition)
+	whenStmt.SetWhenArms(arms)
+	whenStmt.SetElseBody(elseBody)
 	return whenStmt
 }
 

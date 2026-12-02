@@ -34,7 +34,7 @@ $
 
 	? pass + null is the early-exit shape (narrowing pins the rest).
 	? check itself is the feature; flow types stay as declared)
-	if h.ext is not null pass else return $
+	when h.ext is not null pass else return $
 	print(h.ext.a)
 	expected.push("1.5")
 

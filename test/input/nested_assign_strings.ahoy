@@ -32,7 +32,7 @@ $
 	? shadowing `int x = ...`, so the outer value never changed
 	total: 0
 	loop i:0 to 4 do
-		if i is 2 then
+		when i is 2 then
 			total = 42
 		$
 	$
@@ -42,7 +42,7 @@ $
 	? `is` on strings was pointer equality
 	name_a: "engine"
 	name_b: "engine"
-	if name_a is name_b then
+	when name_a is name_b then
 		print("strings equal")
 		expected.push("strings equal")
 	$
@@ -50,7 +50,7 @@ $
 	names: array[string] = ["hello", other]
 	found: -1
 	loop i:0 to names.length do
-		if names[i] is other then
+		when names[i] is other then
 			found = i
 		$
 	$

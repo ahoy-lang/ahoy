@@ -108,7 +108,7 @@ func assertFormatWidth(t *testing.T, formatted string) {
 func TestFormatWrapsLongCondition(t *testing.T) {
 	in := `program p
 @ f |a:bool, b:bool, c:bool| bool do
-  if a and b and c and a and b and c and a and b and c and a and b and c and a and b and c and a and b and c and a and b and c then
+  when a and b and c and a and b and c and a and b and c and a and b and c and a and b and c and a and b and c and a and b and c then
     return true
   $
   return false
@@ -127,7 +127,7 @@ $
 func TestFormatWrapsLongIsList(t *testing.T) {
 	in := `program p
 @ f |kind:string| bool do
-  if kind is not "label", "sprite", "rect", "shape2d", "cube", "sphere", "node3d", "mesh", "character2d", "character3d", "light", "dirlight", "particles2d", "particles3d", "postfx", "progressbar" then
+  when kind is not "label", "sprite", "rect", "shape2d", "cube", "sphere", "node3d", "mesh", "character2d", "character3d", "light", "dirlight", "particles2d", "particles3d", "postfx", "progressbar" then
     return true
   $
   return false

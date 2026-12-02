@@ -207,7 +207,7 @@ func TestLoopGuardEarlyExit(t *testing.T) {
 	$
 	acc: int = 0
 	loop i:0 to n do
-		if i is 4 then
+		when i is 4 then
 			halt
 		$
 		acc = acc + int(a[i])
@@ -236,7 +236,7 @@ func TestLoopGuardSkippedForConditionalBody(t *testing.T) {
 @ main || do
 	a: buffer[f32] = buffer(4)
 	loop i:0 to 10 do
-		if i < 4 then
+		when i < 4 then
 			a[i] = 1.0
 		$
 	$
@@ -262,7 +262,7 @@ func TestLoopGuardSkippedAfterHalt(t *testing.T) {
 @ main || do
 	a: buffer[f32] = buffer(6)
 	loop i:0 to 10 do
-		if i is 4 then
+		when i is 4 then
 			halt
 		$
 		a[i] = 1.0

@@ -14,7 +14,7 @@ program defer_scopes
 		defer print(f"iter {i}")
 	$
 
-	if true then
+	when true then
 		x: 5
 		defer print(f"x={x}")
 	$

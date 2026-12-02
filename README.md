@@ -8,7 +8,7 @@ A language designed for games.
 
 | Language | Memory | Safety | Debug compile | C interop | Performance | Types | Tooling | Ecosystem | Paradigm | Concurrency | Metaprogramming | Cross-platform | Stability | Misc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, no generics | 🟡 **3/5**<br>One LSP, Zed + tree-sitter works. No debugger or profiler, young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks, `-race`. No channels yet. GL on main thread like most engines | 🟡 **2/5**<br>`when` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` / `/? ... ?/` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
+| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, no generics | 🟡 **3/5**<br>One LSP, Zed + tree-sitter works. No debugger or profiler, young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks, `-race`. No channels yet. GL on main thread like most engines | 🟡 **2/5**<br>`#when` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` / `/? ... ?/` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
 | C | 🟡 **3/5**<br>`malloc`/`free` by hand. Full control, your leaks | 🔴 **1/5** 💀<br>No checks. UAF and overflows are on you | 🟢 **5/5** 🚀🚀<br>`tcc` is instant. The baseline | 🟢 **5/5**<br>It is C | 🟢 **5/5** 🚀<br>No overhead. No guardrails either | 🟡 **3/5**<br>Static, weak. Lots of `void*` casts | 🟢 **4/5**<br>`gdb`, `valgrind`, `perf`. Old but complete | 🟢 **5/5**<br>`SDL3`/`raylib` are written in C | ⚪ Procedural<br>Functions + structs | 🟡 **2/5**<br>`pthreads` by hand. Works, all DIY | 🟡 **2.5/5**<br>`#define` / `#ifdef`. Crude, gets the job done | 🟢 **5/5**<br>PS5, Switch, Xbox, WASM. Everywhere | 🟢 **5/5**<br>Stable for decades | ⚪ Headers, `segfault`, no bounds checks |
 | C++ | 🟡 **3/5**<br>Manual + RAII/smart pointers. Better than C | 🔴 **2/5**<br>RAII helps, UB still bites | 🔴 **1.5/5** 🐢💀<br>Headers + templates. Slow iteration | 🟢 **4/5**<br>`extern "C"`. Fine apart from name mangling | 🟢 **5/5** 🚀<br>Zero-cost if it compiles | 🟢 **4/5**<br>Strong. Template errors are rough | 🟢 **4.5/5**<br>CLion, clangd, sanitizers | 🟢 **5/5**<br>Unreal, AAA, all the middleware | ⚪ Multi, OO-heavy<br>Classes, RAII, templates | 🟢 **4/5**<br>`std::thread`, `async`, atomics. Powerful, easy to misuse | 🟢 **4/5**<br>Templates + `constexpr`. Strong, painful errors | 🟢 **5/5**<br>Same reach as C plus console SDKs | 🟢 **5/5**<br>Stable, backwards compatible | ⚪ Header hell, `std::` soup |
 | Rust | 🟢 **4/5**<br>Borrow checker. Safe but you fight it | 🟢 **5/5**<br>No UAF in safe code | 🔴 **1/5** 🐢💀<br>Borrow check + LLVM. Slowest here | 🟡 **2.5/5**<br>`bindgen` + `unsafe`. Works, friction | 🟢 **5/5** 🚀<br>C-like once optimized | 🟢 **5/5 safety, 3.5 productivity**<br>Strict. Slow to write | 🟢 **5/5**<br>`cargo`, `rust-analyzer`, `clippy` | 🟡 **3.5/5**<br>`bevy`, `wgpu`. No AAA yet | ⚪ Multi, ownership<br>Traits, ADTs | 🟢 **5/5**<br>`Send`/`Sync`, `rayon`, `tokio`. Best safety story | 🟢 **4.5/5**<br>Declarative + proc macros, `const fn` | 🟢 **4/5**<br>WASM good. Consoles DIY | 🟢 **5/5**<br>Stable since 1.0, editions | ⚪ Borrow checker fights, `unwrap` spam |
@@ -78,7 +78,7 @@ A language designed for games.
 - **Objects/Structs**: C-style with `{}` syntax
 - **Dictionaries**: Hash maps with `<>` literals, `[]` access
 - **F-Strings**: String interpolation with `f"...{var}..."`
-- **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `when` accepts constant expressions
+- **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `#when` accepts constant expressions
 - **Sum types**: `sum Name:` declares tagged variants with generated constructors and exhaustive `switch` checking (Rust/Swift-style enums with associated data)
 - **Contracts**: `contract Name:` declares a method set; ordinary `@ (recv Type)` receiver methods satisfy it, checked at `Name.from(value)`; a 16-byte `{vtable, env}` value and constructor are generated behind the scenes. Pointer receivers and default method bodies are supported.
 - **Non-owning views**: `view[T]` is a borrowed window into an `array[T]`; `xs.view(lo, hi)` is O(1), bounds-checked, and never copies or frees
@@ -271,19 +271,19 @@ packed: r << 16 | g << 8 | b  ? colour packing
 
 **Comparison** (symbols only):
 ```ahoy
-if x > y then       ? greater than
-if x < y then       ? less than
-if x is y then      ? equality
-if x is not y then  ? inequality
+when x > y then       ? greater than
+when x < y then       ? less than
+when x is y then      ? equality
+when x is not y then  ? inequality
 ```
 
 **Match lists** (one subject, many values):
 ```ahoy
 ? x is A, B, C means x is A or x is B or x is C
-if kind is NodeKind.rect, NodeKind.shape2d, NodeKind.button2d then
+when kind is NodeKind.rect, NodeKind.shape2d, NodeKind.button2d then
 
 ? x is not A, B means x is not A and x is not B (none of them)
-if cur.kind is not NodeKind.dead, NodeKind.hidden then
+when cur.kind is not NodeKind.dead, NodeKind.hidden then
 ```
 The subject is evaluated once. Strings still compare by value, so
 `name is "alice", "bob"` is a `strcmp` against each. Inside array/object/dict
@@ -307,14 +307,14 @@ result: this or that
 
 ```ahoy
 ? If statements
-if condition then
+when condition then
     action()
 else
     other_action()
 $
 
 ? If/elif (else-if) statements
-if   condition then action()
+when   condition then action()
 elif other_condition then another_action()
 else no_action()
 $
@@ -325,7 +325,7 @@ guard v is not "" else return "none" $
 
 ? A guard `else` must leave (`return`, `halt`, `next`) — the compiler
 ? rejects a falling-through `else`. A conditional value wants plain `if`:
-if v < 8.0 then v = 8.0 $
+when v < 8.0 then v = 8.0 $
 ? Conditions test names; they never bind them:
 ? `guard (u := f(...) ...) ...` is an error — bind first, then test.
 ```
@@ -343,10 +343,10 @@ $
 
 ? Loops (halt = break, next = continue)
 loop i:0 to 10 do
-    if i is 5 then
+    when i is 5 then
         next  ? Skip 5
     $
-    if i is 8 then
+    when i is 8 then
         halt  ? Stop at 8
     $
     ahoy(f"i = {i}")
@@ -461,7 +461,7 @@ count: len(items)
 ahoy (f"items: {count}")
 
 ? Inequality is written 'is not'. 'not is' is rejected.
-if name is not "" then
+when name is not "" then
     ahoy ("has a name")
 $
 ```
@@ -562,16 +562,18 @@ libraries): put each behind a compile-time branch and choose it with `-D`.
 
 ```ahoy
 ? ahoy -f game.ahoy -r -D BACKEND_RAYLIB
-when BACKEND_RAYLIB then
+#when BACKEND_RAYLIB then
     use_raylib_backend()
 $
-when BACKEND_VULKAN then
+#when BACKEND_VULKAN then
     use_vulkan_backend()
 $
 
 ```
 
 `-D` accepts several names (repeat the flag or comma-separate them).
+
+Runtime conditionals are `when COND then ... elif COND then ... else ... $`. Compile-time conditionals use the same four-letter words with a `#` phase marker: `#when COND then ... #elif COND then ... #else ... $`. A bare `elif`/`else` inside a `#when` chain is an error — the `#` is what makes the phase explicit.
 
 ### Tasks (`ahoy`) and implicit wait groups
 
@@ -1151,7 +1153,7 @@ TIMEOUT::float= 30.0
         attempt: attempt + 1
         result: try_process(data, timeout)
         
-        if result is true:
+        when result is true:
             success: true
             halt
         $
@@ -1219,7 +1221,7 @@ over the enum. See [docs/SWITCH_STATEMENT.md](docs/SWITCH_STATEMENT.md).
 
 ### Compile-time reflection and sum types
 
-`when` accepts constant expressions, not just `-D` flags, and a set of
+`#when` accepts constant expressions, not just `-D` flags, and a set of
 reflection builtins (`field_count`, `member_name`, `type_name`, ...) fold to
 literals at compile time. `sum Name:` declares a sum type (a tagged union / ADT) whose tag is a
 real enum, so `switch` exhaustiveness applies to it:
@@ -1454,7 +1456,7 @@ Options:
   -f <file>        Input .ahoy source file (required)
   -r               Run the compiled program
   -lint            Run in lint-only mode (check for errors)
-  -D NAME          Define NAME for `when NAME:` blocks (repeatable, comma-separated)
+  -D NAME          Define NAME for `#when NAME then` blocks (repeatable, comma-separated)
   -cache           Enable incremental builds (reuses parse, validation, codegen, and the linked executable when nothing changed)
   -typed-ir        Use the experimental typed-IR -> portable C11 backend (see source/TYPED_IR.md)
   -lock            Generate ahoy.lock from ahoy.toml (semver ranges + checksums)
@@ -1533,12 +1535,12 @@ $
 | Loop | `loop var:start to end do` | `loop i:0 to 10 do` |
 | Loop (array) | `loop item in array do` | `loop x in nums do` |
 | Loop (dict) | `loop key, val in dict do` | `loop k, v in data do` |
-| Break | `halt` | `if done then halt $` |
-| Continue | `next` | `if skipped then next $` |
+| Break | `halt` | `when done then halt $` |
+| Continue | `next` | `when skipped then next $` |
 | Guard | `guard C else B $` (`B` must diverge) | `guard id >= 0 else return $` |
 | Switch | `switch x:` + `on` per case + `$` | `switch x:` / `on 1:` / `_: ...` / `$` |
 | Switch range | `on lo to hi:` (inclusive) | `on 1 to 5:` |
-| Match list | `x is A, B` / `x is not A, B` | `if k is 1, 2, 3 then` |
+| Match list | `x is A, B` / `x is not A, B` | `when k is 1, 2, 3 then` |
 | Method | `@ (recv T) name \|…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point do` / `p.move(1.0)` |
 | Associated | `@ T.name \|…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point do` / `Point.make(1.0, 2.0)` |
 | Switch value | `out: T = switch x: ...` | `out: string = switch day: on 1: "Mon" _: "?" $` |

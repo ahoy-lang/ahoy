@@ -104,7 +104,7 @@ func TestOwnedReadStoredIntoOuterVarDuplicates(t *testing.T) {
 	rebuilt: ""
 	loop i:0 to qsegs.length do
 		qpiece: qsegs[i]
-		if i % 2 is 0 then
+		when i % 2 is 0 then
 			hp: array[string] = qpiece.split("#")
 			qpiece = hp[0]
 		$

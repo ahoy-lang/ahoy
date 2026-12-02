@@ -12,18 +12,18 @@ $
 @ main || do
 	expected: []
 	seen: []
-	if flagit(seen, false) and flagit(seen, true) then
+	when flagit(seen, false) and flagit(seen, true) then
 		print("both")
 	$
 	print(seen.length)
 	expected.push("1")
-	if flagit(seen, true) or flagit(seen, true) then
+	when flagit(seen, true) or flagit(seen, true) then
 		print("either")
 	$
 	expected.push("either")
 	print(seen.length)
 	expected.push("2")
-	if not flagit(seen, false) then
+	when not flagit(seen, false) then
 		print("negated")
 	$
 	expected.push("negated")

@@ -255,7 +255,7 @@ $
 func TestBlockScopedVariableIsReportedAfterBlock(t *testing.T) {
 	msgs := diagnosticsFor(`program p
 @ main || do
-	if true then
+	when true then
 		inner: 5
 	$
 	print(inner)
@@ -335,7 +335,7 @@ func TestIsNotIsAccepted(t *testing.T) {
 @ main || do
 	x: 1
 	y: 2
-	if x is not y then print("ne") $
+	when x is not y then print("ne") $
 $
 `)
 	if len(msgs) != 0 {
@@ -348,7 +348,7 @@ func TestNotIsIsReported(t *testing.T) {
 @ main || do
 	x: 1
 	y: 2
-	if x not is y then print("ne") $
+	when x not is y then print("ne") $
 $
 `)
 	wantError(t, msgs, "use 'is not' instead of 'not is'")
@@ -410,7 +410,7 @@ $
 
 // ParseWithPath is the code-generation parser. A call with a bare identifier
 // argument used inside a larger expression used to panic there while linting
-// accepted it (`if g|v| then`, `g(v) + 1`).
+// accepted it (`when g|v| then`, `g(v) + 1`).
 func TestCallInExpressionParsesWithoutPanic(t *testing.T) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -424,7 +424,7 @@ $
 @ main || do
 	v: 3
 	a: g(v) + 1
-	if g(v) > 2 then print(a) $
+	when g(v) > 2 then print(a) $
 $
 `), "test.ahoy")
 	if ast == nil {
@@ -937,13 +937,13 @@ $
 // If-chains are valid code: no switch suggestion (removed warning).
 func TestRepeatedIfSuggestsSwitch(t *testing.T) {
 	src := `@ shape_name |shape:int| string do
-	if shape is 1 then
+	when shape is 1 then
 		return "circle"
 	$
-	if shape is 2 then
+	when shape is 2 then
 		return "line"
 	$
-	if shape is 3 then
+	when shape is 3 then
 		return "outline"
 	$
 	return "rect"
@@ -958,10 +958,10 @@ $
 
 func TestRepeatedIfShortChainSilent(t *testing.T) {
 	src := `@ f |a:int| string do
-	if a is 1 then
+	when a is 1 then
 		return "one"
 	$
-	if a is 2 then
+	when a is 2 then
 		return "two"
 	$
 	return "other"
@@ -976,16 +976,16 @@ $
 
 func TestRepeatedIfMixedSilent(t *testing.T) {
 	src := `@ f |a:int, b:int| string do
-	if a is 1 then
+	when a is 1 then
 		return "one"
 	$
-	if b is 1 then
+	when b is 1 then
 		return "bee-one"
 	$
-	if a is not 2 then
+	when a is not 2 then
 		return "not-two"
 	$
-	if a is 3 and b is 1 then
+	when a is 3 and b is 1 then
 		return "mixed"
 	$
 	return "other"
@@ -1009,7 +1009,7 @@ $
 
 @ main || void do
 	ok, label := pair()
-	if ok then
+	when ok then
 		up: label.upper()
 		print(up)
 	$
@@ -1213,7 +1213,7 @@ $
 func TestIfPassGuardMustDiverge(t *testing.T) {
 	msgs := diagnosticsFor(`program p
 @ main || do
-	if true pass else print("oops")
+	when true pass else print("oops")
 	print("after")
 $
 `)
@@ -1289,7 +1289,7 @@ func TestIfConditionCannotDeclare(t *testing.T) {
 	return v
 $
 @ main || do
-	if (user := get_user(1)) is not 0 then print("kept")
+	when (user := get_user(1)) is not 0 then print("kept")
 	$
 $
 `)
@@ -1303,7 +1303,7 @@ func TestIfConditionSlicesAndCallsAreClean(t *testing.T) {
 $
 @ main || do
 	s: "hello"
-	if s[0:2] is "he" then print("he")
+	when s[0:2] is "he" then print("he")
 	$
 	greet(greeting: "yo")
 $

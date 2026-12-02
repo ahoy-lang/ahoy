@@ -72,7 +72,7 @@ $
     loop i: 0 to 3 do
         print(i)
     $
-    if x > 10 then
+    when x > 10 then
         print(1)
     $
     else

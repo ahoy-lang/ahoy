@@ -109,14 +109,23 @@ type ASTNode struct {
 
 // ASTNodeExtra holds fields that only a small fraction of nodes use. Access
 // through the methods below so most nodes never allocate one.
+// WhenArm is one branch of a compile-time `#when` chain.
+type WhenArm struct {
+	Condition *ASTNode
+	Flag      string
+	Body      *ASTNode
+}
+
 type ASTNodeExtra struct {
 	RecvType      string   // Method call receiver type recorded at parse time
 	EnumType      string   // Enum element type (int, string, color, ...)
 	Bindings      []string // Payload names bound by `on .VARIANT(a, b):`
 	ReturnStruct  string   // Generated struct for a multi-return contract method
 	DefaultFunc   *ASTNode // Contract default implementation free function
-	Condition     *ASTNode // Parsed condition of `when COND then`
-	GroupedScalar bool     // Grouped local declaration filled names from one scalar initializer
+	Condition     *ASTNode // Parsed condition of the first `#when` arm
+	WhenArms      []*WhenArm
+	ElseBody      *ASTNode
+	GroupedScalar bool // Grouped local declaration filled names from one scalar initializer
 }
 
 // IsGroupedScalar reports whether a grouped local declaration used one scalar
@@ -248,6 +257,32 @@ func (n *ASTNode) SetCondition(v *ASTNode) {
 		return
 	}
 	n.ensureExtra().Condition = v
+}
+
+func (n *ASTNode) WhenArms() []*WhenArm {
+	if n == nil || n.extra == nil {
+		return nil
+	}
+	return n.extra.WhenArms
+}
+
+func (n *ASTNode) SetWhenArms(arms []*WhenArm) {
+	if n != nil {
+		n.ensureExtra().WhenArms = arms
+	}
+}
+
+func (n *ASTNode) ElseBody() *ASTNode {
+	if n == nil || n.extra == nil {
+		return nil
+	}
+	return n.extra.ElseBody
+}
+
+func (n *ASTNode) SetElseBody(body *ASTNode) {
+	if n != nil {
+		n.ensureExtra().ElseBody = body
+	}
 }
 
 func (n *ASTNode) cloneExtra() *ASTNodeExtra {
@@ -1637,11 +1672,11 @@ func tokenTypeName(t TokenType) string {
 		TOKEN_STRING: "string", TOKEN_CHAR: "char", TOKEN_F_STRING: "f-string",
 		TOKEN_ASSIGN: "':'", TOKEN_IS: "'is'", TOKEN_NOT: "'not'",
 		TOKEN_OR: "'or'", TOKEN_AND: "'and'", TOKEN_THEN: "'then'",
-		TOKEN_ON: "'on'", TOKEN_IF: "'if'", TOKEN_ELSE: "'else'",
+		TOKEN_ON: "'on'", TOKEN_ELSE: "'else'",
 		TOKEN_ELSEIF: "'elseif'", TOKEN_ANIF: "'anif'", TOKEN_SWITCH: "'switch'",
 		TOKEN_LOOP: "'loop'", TOKEN_IN: "'in'", TOKEN_TO: "'to'",
 		TOKEN_TILL: "'till'", TOKEN_WHILE: "'while'", TOKEN_UNTIL: "'until'", TOKEN_FUNC: "'func'",
-		TOKEN_RETURN: "'return'", TOKEN_IMPORT: "'import'", TOKEN_PROGRAM: "'program'", TOKEN_WHEN: "'when'",
+		TOKEN_RETURN: "'return'", TOKEN_IMPORT: "'import'", TOKEN_PROGRAM: "'program'", TOKEN_IF: "'when'", TOKEN_WHEN: "'#when'", TOKEN_IF_REMOVED: "'if'",
 		TOKEN_AHOY: "'ahoy'", TOKEN_PRINT: "'print'", TOKEN_LOG: "'log'", TOKEN_PANIC: "'panic'", TOKEN_PLUS: "'+'",
 		TOKEN_MINUS: "'-'", TOKEN_MULTIPLY: "'*'", TOKEN_DIVIDE: "'/'",
 		TOKEN_MODULO: "'%'",

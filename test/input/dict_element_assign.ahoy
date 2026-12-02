@@ -49,7 +49,7 @@ program dict_element_assign
 	? a comparison is not an assignment
 	x: int = 1
 	y: int = 2
-	if x < y then
+	when x < y then
 		print("lt ok")
 		expected.push("lt ok")
 	$
