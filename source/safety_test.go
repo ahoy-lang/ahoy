@@ -161,7 +161,7 @@ $
 
 // Phase 4: fallible convention
 func TestSafetyTryReturnEmptyStringIsError(t *testing.T) {
-	src := `@ load_try |p:string| string, string do
+	src := `@ load_try |p:string| string, error do
 	return "x", ""
 $
 @ main || do
@@ -181,7 +181,7 @@ $
 }
 
 func TestSafetyTryReturnNullIsOk(t *testing.T) {
-	src := `@ load_try |p:string| string, string do
+	src := `@ load_try |p:string| string, error do
 	if p is "" then return "", "missing" $
 	return "data:" + p, null
 $
@@ -195,7 +195,7 @@ $
 }
 
 func TestSafetyUncheckedErrIsError(t *testing.T) {
-	src := `@ load_try |p:string| string, string do
+	src := `@ load_try |p:string| string, error do
 	if p is "" then return "", "missing" $
 	return "data:" + p, null
 $
@@ -219,7 +219,7 @@ $
 }
 
 func TestSafetyCheckedErrIsOk(t *testing.T) {
-	src := `@ load_try |p:string| string, string do
+	src := `@ load_try |p:string| string, error do
 	if p is "" then return "", "missing" $
 	return "data:" + p, null
 $
@@ -237,7 +237,7 @@ $
 	}
 }
 
-func TestSafetyNonTryTupleIsNotFallible(t *testing.T) {
+func TestSafetyStringTupleIsNotFallible(t *testing.T) {
 	src := `@ pair || bool, string do
 	return true, "x"
 $
@@ -252,6 +252,32 @@ $
 `
 	if msgs := diagnosticsFor(src); len(msgs) != 0 {
 		t.Errorf("plain (bool,string) should not enforce must-check, got %v", msgs)
+	}
+}
+
+// A function needs no `_try` suffix: the `error` return type alone makes it
+// fallible, both for null-on-success and for must-check at the call site.
+func TestSafetyErrorTypeWithoutTrySuffix(t *testing.T) {
+	src := `@ load |p:string| string, error do
+	if p is "" then return "", "missing" $
+	return p, null
+$
+@ main || do
+	body: string = ""
+	err: error = null
+	body, err := load("x")
+	print(body)
+$
+`
+	msgs := diagnosticsFor(src)
+	found := false
+	for _, m := range msgs {
+		if strings.Contains(m, "Unchecked error") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("error-typed result must be checked even without _try, got %v", msgs)
 	}
 }
 

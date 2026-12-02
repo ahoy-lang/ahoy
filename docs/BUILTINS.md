@@ -178,9 +178,9 @@ write a loop instead.
 
 ## Fallible builtins
 
-`read_json|path|` and `write_json|path, data|` return `(value, error)`
-with `null` for ok — the `(T, err)` convention every fallible function
-should follow. See `docs/ERROR_HANDLING.md`.
+`read_json|path|`, `os.open_file|path|` and `write_json|path, data|` use
+the dedicated `error` type with `null` for ok — the `(T, error)` convention
+every fallible function should follow. See `docs/ERROR_HANDLING.md`.
 
 ## Command line
 

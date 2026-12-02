@@ -1,22 +1,21 @@
-# Error handling in Ahoy: the `(value, err)` convention
+# Error handling in Ahoy: `(value, error)` with `null` for ok
 
-*2026-10-22. Ahoy has no exceptions, no `Result`/`Option` type, and no
-`try`/`catch` — and it is not getting them. This document is the whole
-error-handling story: a Go-shaped convention built from features the
-language already has (multi-return, `null`, `if`, guard clauses).*
+*Ahoy has no exceptions, no `Result`/`Option` type, and no `try`/`catch`.
+This is the whole error-handling story: a Go-shaped convention built from
+features the language already has (multi-return, `null`, `if`, guard clauses).*
 
 ## The rule
 
-A fallible function returns its value **and** an error string, with **`null`
-meaning ok**:
+A fallible function returns its value **and a value of the dedicated `error`
+type**, with **`null` meaning ok**. The `error` type is the only marker the
+checker reads; a function name ending in `_try` is just a style choice.
 
 ```ahoy
-? ok content + null, or "" + the reason. Success MUST return null.
-@ load_text_try |path:string| string, string do
-    if not ahoy_path_exists|path| then
+@ load_text |path:string| string, error do
+    if not fs_exists|path| then
         return "", "missing file"
     $
-    body: ahoy_read_text|path|
+    body: fs_read_text|path|
     if body is "" then
         return "", "unreadable file"
     $
@@ -24,38 +23,61 @@ meaning ok**:
 $
 ```
 
-Callers unpack with `:=` and branch on the error. Three shapes, all
-equivalent — pick the one that reads best at the site:
+An ordinary `(value, string)` pair is *not* an error — it could be a label,
+a path, anything. Only the second return's `error` type makes a function
+fallible. `error` has the same C representation as `string` (`char*`), so
+printing or concatenating an error needs no cast.
+
+## Callers
+
+Unpack with `:=`, then branch on the error. Three shapes, all equivalent —
+pick the one that reads best at the site:
 
 ```ahoy
 ? 1. error-first (Go shape): handle the failure, keep the happy path flat
 body: string = ""
-err: string = ""
-body, err := load_text_try|"level.scene"|
+err: error = null
+body, err := load_text("level.scene")
 if err then
-    log|err|
+    log(err)
     return
 $
-use|body|
+use(body)
 
 ? 2. success-continuation: proceed only when there is no error
 body2: string = ""
-err2: string = ""
-body2, err2 := load_text_try|"level.scene"|
+err2: error = null
+body2, err2 := load_text("level.scene")
 if not err2 then
-    use|body2|
+    use(body2)
 $
 
-? 3. guard clause: early exit, flat instead of nested (see CONDITIONALS.md)
+? 3. guard clause: early exit, flat instead of nested
 text: string = ""
-probl: string = ""
-text, probl := load_text_try|"level.scene"|
+probl: error = null
+text, probl := load_text("level.scene")
 guard probl is null else return $
-use|text|
+use(text)
 ```
 
-`read_json|path|` and `write_json|path, data|` already follow this
-convention (value + error), so this is the house style, not a new idea.
+Stdlib fallible calls work exactly the same way, namespaced or bare:
+
+```ahoy
+lines: array[string] = []
+err: error = null
+lines, err := os.open_file("day1.input")
+guard err is null else return $
+loop line in lines do
+    loop ch in line do
+        ? one character at a time
+    $
+$
+```
+
+`os.open_file|path|` reads the whole text file into fresh lines and closes it
+before returning, so there is no file handle to leak or `defer` to write.
+CRLF endings are normalised, and a trailing newline does not add an empty
+line. On failure `lines` is empty and `err` is a message.
 
 ## Why `null` and not `""`
 
@@ -67,45 +89,38 @@ is a non-null pointer. So the error slot has exactly one ok-value:
 | `null` | false (skip handler) | true (proceed) | true |
 | `""` | **true (wrong branch!)** | **false (wrong branch!)** | false |
 
-Returning `""` for ok reads as *error present* everywhere. That is the
-safe direction (fail closed), but it is still wrong: **success must
-return `null`**. The checker rejects a multi-character literal flowing
-into a `char` slot; it does not (and cannot cheaply) prove which string
-means ok — this rule is a convention, enforced by reading, not by the
-compiler.
+Returning `""` for ok reads as *error present* everywhere. The checker
+rejects `return value, ""` from a function whose second result is `error`.
 
 ## What not to do
 
-- **Do not nest the call.** `use|load_text_try|p||` is rejected like every
-  other nested call: name the results first. This is a feature — every
-  fallible step already has a name, which is exactly where the check goes.
-- **Do not use `""` as ok**, even though older engine code checks
-  `if body is ""`. The explicit `is ""` comparison is correct; bare
-  truthiness on it is not. New code uses `null`.
-- **Do not invent a `Result` struct** with `ok/value/err` fields. Without
-  type parameters it is either `any`-typed (worse than a second return)
-  or duplicated per value type (worse than the convention). The second
-  return value *is* the Result.
-- **An empty file is an error** in the `*_try` helpers above: an existing
-  but empty scene/text file returns `"unreadable file"`, matching the
-  old `if body is not "" pass else ...` behavior (zero nodes loaded either way).
+- **Do not nest the call.** `use|load_text|p||` is rejected like every other
+  nested call: name the results first. Every fallible step already has a name,
+  which is exactly where the check goes.
+- **Do not use `""` as ok** — it is truthy. Success is always `null`.
+- **Do not invent a `Result` struct** with `ok/value/err` fields. Without type
+  parameters it is either `any`-typed (worse than a second return) or
+  duplicated per value type (worse than the convention). The second return
+  value *is* the Result.
+- **Do not add `_try` just to make the checker care.** It no longer does
+  anything: `(T, error)` is enough.
 
 ## Checklist for a new fallible function
 
-1. Return `(T, string)`: value first, error second.
-2. Every `return` on the failure paths yields `"reason"`;
-   every `return` on success yields `null` as the error.
-3. Name it `*_try` so call sites read as fallible.
-4. At the call site, unpack with `:=` and check before use —
-   `if err then`, `if not err then`, or `guard err is null else`.
+1. Return `(T, error)`: value first, error second.
+2. Every failure `return` yields a message; every success `return` yields
+   `null` as the error.
+3. At the call site, unpack with `:=` and check before use — `if err then`,
+   `if not err then`, or `guard err is null else return $`.
 
-## Safety v1 enforcement (2026-11-14)
+## Checker enforcement
 
-* Signature-inferred: `(T, string)` is fallible when the call site names the second
-  value `err*` or the function is `*_try`. Plain `(bool,string)` like `ok, label`
-  is not fallible.
-* `*_try` without `(value, string)` warns; `(value, string)` without `_try` does not
-  warn (legitimate multi-returns exist).
-* `*_try` must return `null` (not `""`) on success; `""` is truthy and errors.
-* Unchecked `err` is an error at function end; use-before-check warns. Use
-  `guard err is null else return $` or `if err then ... $`. See `test/input/try_guard.ahoy`.
+* Signature-inferred: only a second return of `error` is fallible. Plain
+  `(bool, string)` pairs like `ok, label := pair()` are ordinary multi-returns.
+* `return value, ""` from an error-returning function is an error (empty
+  string is truthy and would read as a failure).
+* A fallible call whose error is bound to a name must be checked before the
+  function returns: unchecked `err` is an error; using the value before the
+  check is a warning. `_` in the error slot discards the check explicitly.
+  Namespaced stdlib calls (`os.open_file`, `std.read_json`) are covered too.
+  See `test/input/try_guard.ahoy` and `test/input/open_file.ahoy`.

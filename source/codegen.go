@@ -1250,6 +1250,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	if gen.fsBuiltins["fs_read_text"] {
 		gen.header.WriteString("char* ahoy_std_fs_read_text(const char* path);\n")
 	}
+	if gen.fsBuiltins["open_file"] {
+		gen.header.WriteString("open_file_return ahoy_std_open_file(const char* path);\n")
+	}
 	if gen.fsBuiltins["fs_read_bytes"] {
 		gen.header.WriteString("AhoyArray* ahoy_std_fs_read_bytes(const char* path);\n")
 	}
@@ -9014,7 +9017,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 					gen.output.WriteString("strdup(")
 					gen.generateNode(child)
 					gen.output.WriteString(")")
-				} else if hasReturnTypes && i < len(returnTypes) && returnTypes[i] == "string" && (child.Type == ahoy.NODE_STRING || child.Type == ahoy.NODE_RAW_STRING) {
+				} else if hasReturnTypes && i < len(returnTypes) && (returnTypes[i] == "string" || returnTypes[i] == "error") && (child.Type == ahoy.NODE_STRING || child.Type == ahoy.NODE_RAW_STRING) {
 					gen.output.WriteString("strdup(")
 					gen.generateNode(child)
 					gen.output.WriteString(")")
@@ -11836,7 +11839,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 							formatSpec = "%s" // Will use format_dict_value
 						} else {
 							switch argType {
-							case "string", "char*", "const char*":
+							case "string", "error", "char*", "const char*":
 								formatSpec = "%s"
 							case "int":
 								formatSpec = "%d"
@@ -11878,7 +11881,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 						}
 					} else if !isHashMapAccess {
 						switch argType {
-						case "string", "char*", "const char*":
+						case "string", "error", "char*", "const char*":
 							formatSpec = "%s"
 						case "int":
 							formatSpec = "%d"
@@ -12642,7 +12645,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 	case "path_join", "path_parent", "path_name", "path_ends_with",
 		"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
 		"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
-		"fs_read_text", "fs_read_bytes", "fs_write_bytes", "exec_capture",
+		"fs_read_text", "fs_read_bytes", "fs_write_bytes", "open_file", "exec_capture",
 		"bytes_to_string", "string_to_bytes",
 		"shell_quote", "clipboard_set", "env_get",
 		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
@@ -12663,7 +12666,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// ahoy_std_ prefix so they never collide with bell's glue.h
 		// (ahoy_fs_list et al. are static there).
 		gen.fsBuiltins[node.Value] = true
-		if node.Value == "fs_list" || node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" || node.Value == "flags_args" {
+		if node.Value == "fs_list" || node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" || node.Value == "flags_args" || node.Value == "open_file" {
 			gen.arrayImpls = true
 		}
 		gen.output.WriteString("ahoy_std_")
@@ -20216,6 +20219,12 @@ func (gen *CodeGenerator) generateTupleAssignment(node *ahoy.ASTNode) {
 		}
 	}
 	if isMultiCall {
+		// stdlib builtins do not go through scanFunctionSignatures, so give
+		// the two-result ones their return types here. "open_file_return"
+		// follows the same <name>_return struct rule as user functions.
+		if funcName == "open_file" {
+			gen.functionReturnTypes[funcName] = []string{"array[string]", "error"}
+		}
 
 		// Generate the function call into a temp struct
 		tempVar := "__multi_ret_" + strconv.Itoa(gen.varCounter)
@@ -21979,32 +21988,54 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 		}
 	}
 
+	// Growable buffers for the print helpers. A fixed 4 KiB buffer used to
+	// overflow when printing a large array (for example the lines returned
+	// by os.open_file), corrupting the heap and crashing at scope cleanup.
+	// snprintf(NULL, 0, ...) measures each piece before we grow. Keep this
+	// variadic-free: the Sea compiler does not support __VA_ARGS__.
+	if gen.arrayMethods["print_array"] || gen.arrayMethods["print_buffer"] || gen.arrayMethods["print_string_array"] {
+		gen.funcDecls.WriteString("static void ahoy_print_reserve(char** buf, size_t* cap, size_t off, size_t need) {\n")
+		gen.funcDecls.WriteString("    if (off + need <= *cap) return;\n")
+		gen.funcDecls.WriteString("    while (off + need > *cap) *cap *= 2;\n")
+		gen.funcDecls.WriteString("    *buf = (char*)ahoy_checked_realloc(*buf, *cap);\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+	// appendPrint emits a measured, bounds-checked append for one printf
+	// fragment. args already includes the leading comma and arguments.
+	appendPrint := func(format, args string) {
+		gen.funcDecls.WriteString("        { int __ahoy_pn = snprintf(NULL, 0, \"" + format + "\"" + args + ");\n")
+		gen.funcDecls.WriteString("          ahoy_print_reserve(&buffer, &cap, off, (size_t)__ahoy_pn + 1);\n")
+		gen.funcDecls.WriteString("          off += (size_t)sprintf(buffer + off, \"" + format + "\"" + args + "); }\n")
+	}
+
 	// print_array helper - formats array for printing with type support
 	if gen.arrayMethods["print_array"] {
 		gen.funcForwardDecls.WriteString("char* print_array_helper(AhoyArray* arr);\n")
 		gen.funcDecls.WriteString("char* print_array_helper(AhoyArray* arr) {\n")
 		gen.funcDecls.WriteString("    if (arr == NULL || arr->length == 0) return strdup(\"[]\");\n")
-		gen.funcDecls.WriteString("    char* buffer = malloc(4096);\n")
-		gen.funcDecls.WriteString("    int offset = 0;\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"[\");\n")
+		gen.funcDecls.WriteString("    size_t cap = 256, off = 0;\n")
+		gen.funcDecls.WriteString("    char* buffer = (char*)ahoy_checked_malloc(cap);\n")
+		appendPrint("[", "")
 		gen.funcDecls.WriteString("    for (size_t i = 0; i < arr->length; i++) {\n")
-		gen.funcDecls.WriteString("        if (i > 0) offset += sprintf(buffer + offset, \", \");\n")
+		gen.funcDecls.WriteString("        if (i > 0) {\n")
+		appendPrint(", ", "")
+		gen.funcDecls.WriteString("        }\n")
 		gen.funcDecls.WriteString("        switch (arr->types[i]) {\n")
 		gen.funcDecls.WriteString("            case AHOY_TYPE_INT:\n")
-		gen.funcDecls.WriteString("                offset += sprintf(buffer + offset, \"%d\", (int)arr->data[i]);\n")
+		appendPrint("%d", ", (int)arr->data[i]")
 		gen.funcDecls.WriteString("                break;\n")
 		gen.funcDecls.WriteString("            case AHOY_TYPE_FLOAT:\n")
-		gen.funcDecls.WriteString("                offset += sprintf(buffer + offset, \"%f\", *((double*)(intptr_t)arr->data[i]));\n")
+		appendPrint("%f", ", *((double*)(intptr_t)arr->data[i])")
 		gen.funcDecls.WriteString("                break;\n")
 		gen.funcDecls.WriteString("            case AHOY_TYPE_STRING:\n")
-		gen.funcDecls.WriteString("                offset += sprintf(buffer + offset, \"\\\"%s\\\"\", (char*)(intptr_t)arr->data[i]);\n")
+		appendPrint("\\\"%s\\\"", ", (char*)(intptr_t)arr->data[i]")
 		gen.funcDecls.WriteString("                break;\n")
 		gen.funcDecls.WriteString("            case AHOY_TYPE_CHAR:\n")
-		gen.funcDecls.WriteString("                offset += sprintf(buffer + offset, \"'%c'\", (char)arr->data[i]);\n")
+		appendPrint("'%c'", ", (char)arr->data[i]")
 		gen.funcDecls.WriteString("                break;\n")
 		gen.funcDecls.WriteString("        }\n")
 		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"]\");\n")
+		appendPrint("]", "")
 		gen.funcDecls.WriteString("    return buffer;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
@@ -22014,27 +22045,31 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 		gen.funcForwardDecls.WriteString("char* print_buffer_helper(AhoyBufferF32* b);\n")
 		gen.funcDecls.WriteString("char* print_buffer_helper(AhoyBufferF32* b) {\n")
 		gen.funcDecls.WriteString("    if (b == NULL || b->length == 0) return strdup(\"[]\");\n")
-		gen.funcDecls.WriteString("    char* buffer = malloc(4096);\n")
-		gen.funcDecls.WriteString("    int offset = 0;\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"[\");\n")
+		gen.funcDecls.WriteString("    size_t cap = 256, off = 0;\n")
+		gen.funcDecls.WriteString("    char* buffer = (char*)ahoy_checked_malloc(cap);\n")
+		appendPrint("[", "")
 		gen.funcDecls.WriteString("    for (size_t i = 0; i < b->length; i++) {\n")
-		gen.funcDecls.WriteString("        if (i > 0) offset += sprintf(buffer + offset, \", \");\n")
-		gen.funcDecls.WriteString("        offset += sprintf(buffer + offset, \"%g\", b->data[i]);\n")
+		gen.funcDecls.WriteString("        if (i > 0) {\n")
+		appendPrint(", ", "")
+		gen.funcDecls.WriteString("        }\n")
+		appendPrint("%g", ", b->data[i]")
 		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"]\");\n")
+		appendPrint("]", "")
 		gen.funcDecls.WriteString("    return buffer;\n")
 		gen.funcDecls.WriteString("}\n\n")
 		gen.funcForwardDecls.WriteString("char* print_buffer_int_helper(AhoyBufferI32* b);\n")
 		gen.funcDecls.WriteString("char* print_buffer_int_helper(AhoyBufferI32* b) {\n")
 		gen.funcDecls.WriteString("    if (b == NULL || b->length == 0) return strdup(\"[]\");\n")
-		gen.funcDecls.WriteString("    char* buffer = malloc(4096);\n")
-		gen.funcDecls.WriteString("    int offset = 0;\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"[\");\n")
+		gen.funcDecls.WriteString("    size_t cap = 256, off = 0;\n")
+		gen.funcDecls.WriteString("    char* buffer = (char*)ahoy_checked_malloc(cap);\n")
+		appendPrint("[", "")
 		gen.funcDecls.WriteString("    for (size_t i = 0; i < b->length; i++) {\n")
-		gen.funcDecls.WriteString("        if (i > 0) offset += sprintf(buffer + offset, \", \");\n")
-		gen.funcDecls.WriteString("        offset += sprintf(buffer + offset, \"%d\", (int)b->data[i]);\n")
+		gen.funcDecls.WriteString("        if (i > 0) {\n")
+		appendPrint(", ", "")
+		gen.funcDecls.WriteString("        }\n")
+		appendPrint("%d", ", (int)b->data[i]")
 		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"]\");\n")
+		appendPrint("]", "")
 		gen.funcDecls.WriteString("    return buffer;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
@@ -22044,15 +22079,17 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 		gen.funcForwardDecls.WriteString("char* print_string_array_helper(AhoyArray* arr);\n")
 		gen.funcDecls.WriteString("char* print_string_array_helper(AhoyArray* arr) {\n")
 		gen.funcDecls.WriteString("    if (arr == NULL || arr->length == 0) return strdup(\"[]\");\n")
-		gen.funcDecls.WriteString("    char* buffer = malloc(4096);\n")
-		gen.funcDecls.WriteString("    int offset = 0;\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"[\");\n")
+		gen.funcDecls.WriteString("    size_t cap = 256, off = 0;\n")
+		gen.funcDecls.WriteString("    char* buffer = (char*)ahoy_checked_malloc(cap);\n")
+		appendPrint("[", "")
 		gen.funcDecls.WriteString("    for (size_t i = 0; i < arr->length; i++) {\n")
-		gen.funcDecls.WriteString("        if (i > 0) offset += sprintf(buffer + offset, \", \");\n")
+		gen.funcDecls.WriteString("        if (i > 0) {\n")
+		appendPrint(", ", "")
+		gen.funcDecls.WriteString("        }\n")
 		gen.funcDecls.WriteString("        char* str = (char*)(intptr_t)arr->data[i];\n")
-		gen.funcDecls.WriteString("        offset += sprintf(buffer + offset, \"\\\"%s\\\"\", str);\n")
+		appendPrint("\\\"%s\\\"", ", str")
 		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"]\");\n")
+		appendPrint("]", "")
 		gen.funcDecls.WriteString("    return buffer;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
@@ -22463,7 +22500,7 @@ func (gen *CodeGenerator) writeJSONHelperFunctions() {
 	gen.funcDecls.WriteString("    json_read_return result = {NULL, NULL};\n")
 	gen.funcDecls.WriteString("    FILE* f = fopen(filename, \"r\");\n")
 	gen.funcDecls.WriteString("    if (!f) {\n")
-	gen.funcDecls.WriteString("        result.ret1 = \"Failed to open file\";\n")
+	gen.funcDecls.WriteString("        result.ret1 = strdup(\"Failed to open file\");\n")
 	gen.funcDecls.WriteString("        return result;\n")
 	gen.funcDecls.WriteString("    }\n")
 	gen.funcDecls.WriteString("    fseek(f, 0, SEEK_END);\n")
@@ -23886,6 +23923,76 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("        arr->length++;\n")
 		gen.funcDecls.WriteString("    }\n")
 		gen.funcDecls.WriteString("    return arr;\n")
+		gen.funcDecls.WriteString("}\n\n")
+	}
+
+	// ---- os.open_file: whole text file -> (array[string], error) ----
+	// The file is closed before the helper returns; there is no handle to
+	// leak or defer. Lines are fresh strings, so `loop line in lines do`
+	// and then `loop ch in line do` both own their values normally.
+	if use("open_file") {
+		gen.arrayImpls = true
+		// Write the return struct before the header is assembled (see the
+		// funcReturnStructs block in GenerateCode).
+		gen.funcReturnStructs.WriteString("// os.open_file return type (lines, error)\n")
+		gen.funcReturnStructs.WriteString("typedef struct {\n")
+		gen.funcReturnStructs.WriteString("    AhoyArray* ret0;\n")
+		gen.funcReturnStructs.WriteString("    char* ret1;\n")
+		gen.funcReturnStructs.WriteString("} open_file_return;\n\n")
+
+		gen.funcDecls.WriteString("#define AHOY_STD_OPEN_FILE_MAX (8 * 1024 * 1024)\n")
+		gen.funcDecls.WriteString("open_file_return ahoy_std_open_file(const char* path) {\n")
+		gen.funcDecls.WriteString("    open_file_return result = {NULL, NULL};\n")
+		gen.funcDecls.WriteString("    FILE* f;\n")
+		gen.funcDecls.WriteString("    char* text;\n")
+		gen.funcDecls.WriteString("    long size;\n")
+		gen.funcDecls.WriteString("    size_t n, i, start;\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr;\n")
+		gen.funcDecls.WriteString("    if (!path || !path[0]) { result.ret1 = strdup(\"open_file: empty path\"); return result; }\n")
+		gen.funcDecls.WriteString("    f = fopen(path, \"rb\");\n")
+		gen.funcDecls.WriteString("    if (!f) { result.ret1 = strdup(\"open_file: cannot open file\"); return result; }\n")
+		gen.funcDecls.WriteString("    fseek(f, 0, SEEK_END);\n")
+		gen.funcDecls.WriteString("    size = ftell(f);\n")
+		gen.funcDecls.WriteString("    fseek(f, 0, SEEK_SET);\n")
+		gen.funcDecls.WriteString("    if (size < 0 || size > AHOY_STD_OPEN_FILE_MAX) { fclose(f); result.ret1 = strdup(\"open_file: file too large\"); return result; }\n")
+		gen.funcDecls.WriteString("    text = (char*)ahoy_checked_malloc((size_t)size + 1);\n")
+		gen.funcDecls.WriteString("    n = fread(text, 1, (size_t)size, f);\n")
+		gen.funcDecls.WriteString("    fclose(f); /* the file is closed before we return */\n")
+		gen.funcDecls.WriteString("    text[n] = '\\0';\n")
+		gen.funcDecls.WriteString("    arr = (AhoyArray*)ahoy_checked_malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    arr->length = 0;\n")
+		gen.funcDecls.WriteString("    arr->capacity = 8;\n")
+		gen.funcDecls.WriteString("    arr->data = (intptr_t*)ahoy_checked_malloc(ahoy_checked_mul((size_t)arr->capacity, sizeof(intptr_t)));\n")
+		gen.funcDecls.WriteString("    arr->types = (AhoyValueType*)ahoy_checked_malloc(ahoy_checked_mul((size_t)arr->capacity, sizeof(AhoyValueType)));\n")
+		gen.funcDecls.WriteString("    arr->is_typed = 1;\n")
+		gen.funcDecls.WriteString("    arr->element_type = AHOY_TYPE_STRING;\n")
+		gen.funcDecls.WriteString("    for (i = 0, start = 0; i <= n; i++) {\n")
+		gen.funcDecls.WriteString("        if (text[i] != '\\n' && text[i] != '\\0') continue;\n")
+		gen.funcDecls.WriteString("        {\n")
+		gen.funcDecls.WriteString("            size_t end = i;\n")
+		gen.funcDecls.WriteString("            char saved = text[i];\n")
+		gen.funcDecls.WriteString("            char* line;\n")
+		gen.funcDecls.WriteString("            if (end > start && text[end - 1] == '\\r') end--;\n")
+		gen.funcDecls.WriteString("            if (end == start && i == n) break; /* no phantom trailing line */\n")
+		gen.funcDecls.WriteString("            text[i] = '\\0';\n")
+		gen.funcDecls.WriteString("            line = (char*)ahoy_checked_malloc(end - start + 1);\n")
+		gen.funcDecls.WriteString("            memcpy(line, text + start, end - start);\n")
+		gen.funcDecls.WriteString("            line[end - start] = '\\0';\n")
+		gen.funcDecls.WriteString("            text[i] = saved;\n")
+		gen.funcDecls.WriteString("            if (arr->length == arr->capacity) {\n")
+		gen.funcDecls.WriteString("                arr->capacity *= 2;\n")
+		gen.funcDecls.WriteString("                arr->data = (intptr_t*)ahoy_checked_realloc(arr->data, ahoy_checked_mul((size_t)arr->capacity, sizeof(intptr_t)));\n")
+		gen.funcDecls.WriteString("                arr->types = (AhoyValueType*)ahoy_checked_realloc(arr->types, ahoy_checked_mul((size_t)arr->capacity, sizeof(AhoyValueType)));\n")
+		gen.funcDecls.WriteString("            }\n")
+		gen.funcDecls.WriteString("            arr->data[arr->length] = (intptr_t)line;\n")
+		gen.funcDecls.WriteString("            arr->types[arr->length] = AHOY_TYPE_STRING;\n")
+		gen.funcDecls.WriteString("            arr->length++;\n")
+		gen.funcDecls.WriteString("        }\n")
+		gen.funcDecls.WriteString("        start = i + 1;\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    free(text);\n")
+		gen.funcDecls.WriteString("    result.ret0 = arr;\n")
+		gen.funcDecls.WriteString("    return result;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 

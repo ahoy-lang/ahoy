@@ -41,34 +41,21 @@ func stripOwnAhoyType(t string) string {
 	return t
 }
 
+// safetyIsFallible is the whole fallibility rule: a function is fallible iff
+// its second return value has the dedicated `error` type. An ordinary
+// `(value, string)` pair is just a multi-return, and a `*_try` name is only
+// a naming preference, not a marker the compiler reads.
 func safetyIsFallible(sig *FunctionSignature) bool {
 	if sig == nil || len(sig.ReturnTypes) != 2 {
 		return false
 	}
-	rt := strings.TrimSpace(sig.ReturnTypes[1])
-	return rt == "string" || rt == "error"
-}
-
-// safetyIsErrName reports whether a tuple-err variable reads as an error.
-// Fallible (value, err) is signature-inferred, but (bool, string) pairs like
-// `ok, label := pair()` are not errors — only err-named or *_try calls enforce must-check.
-func safetyIsErrName(s string) bool {
-	ls := strings.ToLower(strings.TrimSpace(s))
-	if ls == "err" || ls == "error" || ls == "errmsg" || ls == "err_msg" || ls == "e" || ls == "problem" || ls == "probl" {
-		return true
-	}
-	if strings.HasPrefix(ls, "err") || strings.HasSuffix(ls, "_err") || strings.Contains(ls, "error") {
-		return true
-	}
-	return false
-}
-
-// safetyIsTryName reports *_try fallible naming.
-func safetyIsTryName(s string) bool {
-	return len(s) > 4 && s[len(s)-4:] == "_try"
+	return strings.TrimSpace(sig.ReturnTypes[1]) == "error"
 }
 
 func (c *checker) safetyFallible(name string) bool {
+	if IsBuiltinFallible(name) {
+		return true
+	}
 	if sig, ok := c.p.functions[name]; ok {
 		return safetyIsFallible(sig)
 	}
@@ -200,7 +187,8 @@ func safetyIsEmptyStringLit(node *ASTNode) bool {
 	return node != nil && node.Type == NODE_STRING && node.Value == ""
 }
 
-// safetyCheckFallibleReturn enforces (val, null|string) shape for fallible functions.
+// safetyCheckFallibleReturn enforces (val, null|message) shape for every
+// function whose second return is `error` — no naming convention involved.
 func (c *checker) safetyCheckFallibleReturn(node *ASTNode) {
 	if !c.inFunction || c.funcName == "" {
 		return
@@ -209,19 +197,14 @@ func (c *checker) safetyCheckFallibleReturn(node *ASTNode) {
 	if !safetyIsFallible(sig) || !ok {
 		return
 	}
-	// Only *_try functions enforce the null-on-success convention. Plain
-	// (bool, string) returns like `return true, "x"` are ordinary values.
-	if !safetyIsTryName(c.funcName) {
-		return
-	}
 	if len(node.Children) == 0 {
-		c.errorAt(node, "Function '%s' is fallible (returns (value, string)): use 'return value, err' with err null on success", c.funcName)
+		c.errorAt(node, "Function '%s' is fallible (returns (value, error)): use 'return value, err' with err null on success", c.funcName)
 		return
 	}
 	if len(node.Children) != 2 {
 		// Let existing arity checks handle it; just require 2 values.
 		if len(node.Children) == 1 {
-			c.errorAt(node, "Function '%s' is fallible: return 2 values (value, err); success must return null as err", c.funcName)
+			c.errorAt(node, "Function '%s' is fallible: return 2 values (value, error); success must return null as err", c.funcName)
 		}
 		return
 	}
@@ -231,12 +214,22 @@ func (c *checker) safetyCheckFallibleReturn(node *ASTNode) {
 	}
 }
 
-// safetyNoteFallibleCall records val/err pair for must-check.
+// safetyNoteFallibleCall records val/err pair for must-check. Namespaced
+// stdlib calls (os.open_file, std.read_json) arrive as method calls in the
+// AST but lower to the canonical builtin, so resolve both shapes here.
 func (c *checker) safetyNoteFallibleCall(targets *ASTNode, call *ASTNode) {
-	if targets == nil || call == nil || call.Type != NODE_CALL {
+	if targets == nil || call == nil || (call.Type != NODE_CALL && call.Type != NODE_METHOD_CALL) {
 		return
 	}
-	if !c.safetyFallible(call.Value) {
+	name := call.Value
+	if call.Type == NODE_METHOD_CALL && len(call.Children) > 0 {
+		if ns := StdlibNamespaceFromNode(call.Children[0]); ns != "" {
+			if canonical, ok := StdlibNamespaceFunction(ns, name); ok {
+				name = canonical
+			}
+		}
+	}
+	if !c.safetyFallible(name) {
 		return
 	}
 	if len(targets.Children) != 2 {
@@ -246,15 +239,10 @@ func (c *checker) safetyNoteFallibleCall(targets *ASTNode, call *ASTNode) {
 	if val == nil || err == nil || val.Type != NODE_IDENTIFIER || err.Type != NODE_IDENTIFIER {
 		return
 	}
+	// `_` in the error slot discards the check explicitly.
 	if err.Value == "" || err.Value == "_" {
 		return
 	}
-	// Only err-named or *_try calls enforce must-check. Plain (bool, string)
-	// pairs like `ok, label := pair()` are ordinary multi-returns, not errors.
-	if !safetyIsTryName(call.Value) && !safetyIsErrName(err.Value) {
-		return
-	}
-	// _ discards the check explicitly.
 	if val.Value != "" && val.Value != "_" {
 		c.valFromFallible[val.Value] = err.Value
 	}
@@ -291,7 +279,7 @@ func (c *checker) safetyCheckValUse(node *ASTNode, name string) {
 	}
 	if err, ok := c.valFromFallible[name]; ok {
 		if _, stillUnchecked := c.errUnchecked[err]; stillUnchecked {
-			c.warningAt(node, "Value '%s' from fallible call is used before checking '%s'; add 'guard %s is null else return ... $' or 'when %s then ...' first", name, err, err, err)
+			c.warningAt(node, "Value '%s' from fallible call is used before checking '%s'; add 'guard %s is null else return ... $' first", name, err, err)
 		}
 	}
 }
@@ -300,7 +288,7 @@ func (c *checker) safetyCheckValUse(node *ASTNode, name string) {
 func (c *checker) safetyCheckUnconsumedErr(fnNode *ASTNode) {
 	for err := range c.errUnchecked {
 		if _, ok := c.errChecked[err]; !ok {
-			c.errorAt(fnNode, "Unchecked error '%s' from fallible call; check it with 'when %s then ... $' or 'guard %s is null else ... $' before returning", err, err, err)
+			c.errorAt(fnNode, "Unchecked error '%s' from fallible call; check it with 'if %s then ... $' or 'guard %s is null else ... $' before returning", err, err, err)
 		}
 	}
 }

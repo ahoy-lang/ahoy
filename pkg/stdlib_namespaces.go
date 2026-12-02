@@ -42,6 +42,8 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 		"pid_alive": "pid_alive", "kill": "proc_kill",
 		"open_folder": "open_folder", "errno": "errno",
 		"errno_str": "errno_str", "exit": "exit",
+		// open_file reads a text file into lines: (array[string], error)
+		"open_file": "open_file",
 		// command line (captured from the generated C main)
 		"argc": "argc", "argv": "argv",
 	},

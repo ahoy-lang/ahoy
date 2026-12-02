@@ -2,8 +2,9 @@ expected: []
 ? Go-style (value, err) with null-on-ok: every fallible step names its
 ? results, and the check reads at the site. See docs/ERROR_HANDLING.md.
 
-? A fallible loader: ok content + null, or "" + the reason.
-@ try_load |path:string| 2*string do
+? A fallible loader: ok content + null, or "" + the reason. The second
+? result is `error`, so callers must check it (no naming rule).
+@ try_load |path:string| string, error do
 	if path is "" then return "", "missing file" $
 	return "data:" + path, null
 $

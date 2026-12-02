@@ -1,0 +1,29 @@
+? os.open_file returns (array[string], error). The file is closed before the
+? call returns; loop over the lines, then over a line's characters.
+
+@ main || do
+	lines: array[string] = []
+	err: error = null
+	lines, err := os.open_file("input/open_file_fixture.txt")
+	guard err is null else
+		print(err)
+		return
+	$
+	print(lines.length)
+	loop line in lines do
+		print(line)
+		loop ch in line do
+			print(ch)
+		$
+	$
+
+	missing: array[string] = []
+	problem: error = null
+	missing, problem := os.open_file("input/does_not_exist.txt")
+	if problem then
+		print(problem)
+	$
+
+	expected: ["2", "alpha", "a", "l", "p", "h", "a", "beta", "b", "e", "t", "a", "open_file: cannot open file"]
+	print(expected)
+$

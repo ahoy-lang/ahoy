@@ -1,9 +1,10 @@
 program try_guard
 
-? Phase 4: (value, err) with null-on-ok + guard. Fallible names end in _try;
-? success must return null, failure a message; callers must check err.
+? (value, error) with null-on-ok + guard. The `error` return type is the only
+? fallibility marker; success must return null, failure a message, and callers
+? must check err. The name may be anything.
 
-@ load_try |path:string| 2*string do
+@ load_try |path:string| string, error do
 	if path is "" then return "", "missing file" $
 	return "data:" + path, null
 $
@@ -11,7 +12,7 @@ $
 @ main || do
 	expected: []
 	body: string = ""
-	err: string = ""
+	err: error = null
 	body, err := load_try("a.scene")
 	guard err is null else return $
 	print(body)

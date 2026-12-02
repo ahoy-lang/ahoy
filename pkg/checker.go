@@ -985,16 +985,6 @@ func (c *checker) checkFunction(node *ASTNode) {
 		}
 	}
 	c.checkBlock(body)
-	if sig, ok := c.p.functions[node.Value]; ok {
-		isFall := safetyIsFallible(sig)
-		isTryName := safetyIsTryName(node.Value)
-		// Only *_try without (value, string) warns. Plain (bool, string)
-		// pairs are legitimate multi-returns, so missing _try is not warned.
-		if !isFall && isTryName {
-			c.warningAt(node, "Function '%s' is named '*_try' but does not return (value, string); rename it or return an error string", node.Value)
-		}
-		_ = isFall
-	}
 	c.safetyCheckUnconsumedErr(node)
 	c.popScope()
 
@@ -1508,8 +1498,10 @@ func (c *checker) checkStatement(node *ASTNode) {
 			}
 			if len(values.Children) == 1 && targets != nil {
 				c.warnPartialCallResult(node, values.Children[0], len(targets.Children))
-				// Fallible must-check: record val/err pair.
-				if len(values.Children) == 1 && values.Children[0].Type == NODE_CALL {
+				// Fallible must-check: record val/err pair. Namespaced stdlib
+				// calls (os.open_file) parse as method calls but are fallible
+				// just the same.
+				if len(values.Children) == 1 && (values.Children[0].Type == NODE_CALL || values.Children[0].Type == NODE_METHOD_CALL) {
 					c.safetyNoteFallibleCall(targets, values.Children[0])
 				}
 			}

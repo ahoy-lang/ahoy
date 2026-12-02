@@ -64,6 +64,7 @@ func init() {
 		"sb_text", "sb_length", "sb_clear", "sb_free", "sb_save",
 		"clock_string", "clock_ms", "cwd", "exe_dir",
 		"spawn_detached", "pid_alive", "proc_kill", "open_folder",
+		"open_file", // (array[string], error): lines of a text file
 		// low-level OS errors for user-authored syscalls (Tier-3 Feature 1)
 		"errno", "errno_str",
 		// wall-clock formatting (strftime wrapper; complements clock_string)
@@ -185,3 +186,15 @@ func IsBuiltinCallName(name string) bool { return builtinCallNames[name] }
 
 // IsBuiltinMethodName reports whether name is callable with method syntax.
 func IsBuiltinMethodName(name string) bool { return builtinMethodNames[name] }
+
+// builtinFallibleNames are stdlib builtins whose last result is an `error`.
+// The backend registry in source/stdlib.go declares the same shape; the front
+// end needs its own copy because source imports pkg, not the other way round.
+// Keep the two in sync when adding a fallible builtin.
+var builtinFallibleNames = map[string]bool{
+	"read_json": true, // (json, error)
+	"open_file": true, // (array[string], error)
+}
+
+// IsBuiltinFallible reports whether a builtin returns (value, error).
+func IsBuiltinFallible(name string) bool { return builtinFallibleNames[name] }

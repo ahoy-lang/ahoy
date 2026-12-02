@@ -123,8 +123,9 @@ copy has to be written back by hand.
   `dup` is deprecated spelling of `dupe` (same shallow copy). See `test/input/move_dupe.ahoy`.
 * Args borrow by default. Storing a borrowed param without `.dupe()` warns (codegen
   already dups soundly); declare `own T` to take ownership. See `test/input/own_borrow.ahoy`.
-* Fallible functions return `(value, err)` with `null` on ok. `*_try` names fallible;
-  success must return `null` (not `""`); callers must check `err` via `if/guard`
+* Fallible functions return `(value, error)` with `null` on ok; the `error` type
+  (not a name suffix) marks fallibility. Success must return `null` (not `""`);
+  callers must check `err` via `if/guard`
   (`TestSafetyUncheckedErrIsError`, `test/input/try_guard.ahoy`). Plain `(bool,string)`
   pairs are not fallible.
 * Hardening: div-by-zero is an error, huge allocs error, negative buffer/grow warns

@@ -280,7 +280,7 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	"ahoy_wait":       {Name: "ahoy_wait", Category: "builtin", MethodName: "ahoy_wait", ReturnType: "void", Params: "ms:int", Doc: "Joins every task spawned by the current function (implicit at function end). With ms, waits at most that long, then cancels the group and aborts listing the outstanding tasks"},
 	"ahoy_task_count": {Name: "ahoy_task_count", Category: "builtin", MethodName: "ahoy_task_count", ReturnType: "int", Params: "", Doc: "Number of tasks still outstanding in the current implicit group"},
 	"ahoy_tasks":      {Name: "ahoy_tasks", Category: "builtin", MethodName: "ahoy_tasks", ReturnType: "string", Params: "", Doc: "Human-readable snapshot of the current task group (queued/running tasks and their spawn sites)"},
-	"read_json":       {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, string", Params: "filename:string", Doc: "Reads and parses a JSON file"},
+	"read_json":       {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, error", Params: "filename:string", Doc: "Reads and parses a JSON file; second result is null on success, a message on failure"},
 	"write_json":      {Name: "write_json", Category: "builtin", MethodName: "write_json", ReturnType: "string", Params: "filename:string, data:json", Doc: "Writes JSON to file"},
 	"len":             {Name: "len", Category: "builtin", MethodName: "len", ReturnType: "int", Params: "value:any", Doc: "Returns length of arrays/strings/dicts"},
 	"typeof":          {Name: "typeof", Category: "builtin", MethodName: "typeof", ReturnType: "string", Params: "value:any", Doc: "Returns type as string"},
@@ -443,6 +443,10 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	"pid_alive":      {Name: "pid_alive", Category: "builtin", MethodName: "pid_alive", ReturnType: "bool", Params: "pid:int", Doc: "Is the detached child still running (always false on Windows)"},
 	"proc_kill":      {Name: "proc_kill", Category: "builtin", MethodName: "proc_kill", ReturnType: "bool", Params: "pid:int", Doc: "Terminates the detached child and its group (false on Windows)"},
 	"open_folder":    {Name: "open_folder", Category: "builtin", MethodName: "open_folder", ReturnType: "bool", Params: "path:string", Doc: "Reveals the path in the OS file manager"},
+	// os.open_file reads a whole text file into lines and closes it before
+	// returning. `loop line in lines do` visits each line; `loop ch in line do`
+	// visits its characters. The error slot is null on success.
+	"open_file": {Name: "open_file", Category: "builtin", MethodName: "open_file", ReturnType: "array[string], error", Params: "path:string", Doc: "Reads a text file into an array of lines; returns (lines, error) with error null on success"},
 	// Low-level OS errors for user-authored syscalls (Tier-3 Feature 1).
 	"errno":       {Name: "errno", Category: "builtin", MethodName: "errno", ReturnType: "int", Params: "", Doc: "Current errno value (0 when the last syscall succeeded)"},
 	"errno_str":   {Name: "errno_str", Category: "builtin", MethodName: "errno_str", ReturnType: "string", Params: "", Doc: "strerror(errno): human-readable OS error (fresh string)"},
