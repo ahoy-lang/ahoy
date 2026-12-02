@@ -233,6 +233,7 @@ type CodeGenerator struct {
 	lastCrashFile                 string                                   // crash store: last emitted __ahoy_file
 	lastCrashFunc                 string                                   // crash store: last emitted __ahoy_func
 	crashLocDirty                 bool                                     // a call may have overwritten __ahoy_file/__ahoy_func
+	lastStatementLine             int                                      // last statement's Ahoy line; stores are attributed to it
 	currentFunctionReturnType     string                                   // Return type of current function
 	currentFunctionHasMultiReturn bool                                     // Whether current function has multiple returns
 	hasMainFunc                   bool                                     // Whether there's an Ahoy main function
@@ -3577,8 +3578,35 @@ var indentSpaces = func() [65]string {
 // only add noise. The generated crash-location stores are attributed to the
 // previous Ahoy line so stepping skips them; the statement itself gets its
 // exact #line, so the debugger and crash reports agree on its source line.
+// firstPositiveLine returns the first non-zero source line in a node subtree.
+func firstPositiveLine(node *ahoy.ASTNode) int {
+	if node == nil {
+		return 0
+	}
+	if node.Line > 0 {
+		return node.Line
+	}
+	for _, child := range node.Children {
+		if line := firstPositiveLine(child); line > 0 {
+			return line
+		}
+	}
+	return 0
+}
+
 func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
-	if node == nil || node.Line <= 0 {
+	if node == nil {
+		return
+	}
+	lineNum := node.Line
+	if lineNum <= 0 {
+		// Control-flow nodes (notably `if`) are created without their own
+		// line. Use the first meaningful child line so the generated header
+		// and closing brace map to the statement's code line instead of a
+		// neighbouring blank line or block-ending `$`.
+		lineNum = firstPositiveLine(node)
+	}
+	if lineNum <= 0 {
 		return
 	}
 	file := node.File
@@ -3590,14 +3618,19 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 		return
 	}
 
-	line := strconv.Itoa(node.Line)
+	line := strconv.Itoa(lineNum)
 
-	// Attribute the generated crash-location stores to the previous Ahoy
-	// line. They then execute without creating a new stepping stop, while
-	// __ahoy_line is already updated when the debugger reaches this
-	// statement's real line below.
+	// Attribute the generated crash-location stores to the previous
+	// *statement's* line (not node.Line-1, which is often a comment or a
+	// block-ending `$`). Reusing a code line that the debugger has just left
+	// means the stores execute without creating a new stepping stop, while
+	// __ahoy_line is already current when this statement's real line is hit.
+	storeLine := gen.lastStatementLine
+	if storeLine <= 0 {
+		storeLine = max(1, node.Line-1)
+	}
 	gen.output.WriteString("#line ")
-	gen.output.WriteString(strconv.Itoa(max(1, node.Line-1)))
+	gen.output.WriteString(strconv.Itoa(storeLine))
 	gen.output.WriteString(" \"")
 	gen.output.WriteString(gen.escapedFile(file))
 	gen.output.WriteString("\"\n")
@@ -3632,18 +3665,21 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 		}
 		gen.output.WriteString("__ahoy_line = ")
 		gen.output.WriteString(line)
-		gen.output.WriteString(";\n")
+		gen.output.WriteString(";")
 		// The lexically enclosing function travels with the statement too: a
 		// bare entry marker goes stale as soon as the function calls anything
 		// (a crash kept reporting the last-entered callee instead of the
 		// function whose statement faulted). Empty when outside any function.
+		// Keep every store on this one generated line so none of them can
+		// produce a debugger stop on a neighbouring comment or `$` line.
 		if needFunc {
-			gen.writeIndent()
+			gen.output.WriteString(" ")
 			gen.output.WriteString("__ahoy_func = \"")
 			gen.output.WriteString(gen.currentAhoyFunction)
-			gen.output.WriteString("\";\n")
+			gen.output.WriteString("\";")
 			gen.lastCrashFunc = gen.currentAhoyFunction
 		}
+		gen.output.WriteString("\n")
 		gen.crashLocDirty = false
 	}
 
@@ -3654,6 +3690,7 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	gen.output.WriteString(" \"")
 	gen.output.WriteString(gen.escapedFile(file))
 	gen.output.WriteString("\"\n")
+	gen.lastStatementLine = lineNum
 }
 
 // escapeCFilename escapes a path for use inside a C string literal.
@@ -4234,6 +4271,13 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 	case ahoy.NODE_DEFER_STATEMENT:
 		gen.generateDeferStatement(node)
 	}
+
+	if isStatement {
+		// Anything generated after a statement - closing braces, scope
+		// cleanup, arena teardown - has no Ahoy source. Map it to a synthetic
+		// file so the debugger never stops on a comment, blank line or `$`.
+		gen.output.WriteString("#line 1 \"<ahoy-generated>\"\n")
+	}
 }
 
 // funcImplTarget returns the builder where the current function's
@@ -4570,6 +4614,7 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	gen.lastCrashFile = ""
 	gen.lastCrashFunc = funcName
 	gen.crashLocDirty = false
+	gen.lastStatementLine = node.Line
 
 	// Region lifecycle (unified plan): frame + scene arenas created once in
 	// main. The frame arena is no longer reset at engine_frame entry (marks
