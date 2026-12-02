@@ -924,6 +924,13 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	}
 	result.WriteString("\n")
 
+	// The runtime implementation is generated code; it has no .ahoy source to
+	// step through. Map it to a synthetic file so debug builds don't hand the
+	// debugger line tables for output/<program>.c. User statements in their
+	// own translation units still emit their own #line directives pointing at
+	// the real .ahoy files, so breakpoints and stepping stay in Ahoy code.
+	result.WriteString("#line 1 \"<ahoy-generated>\"\n")
+
 	// Command-line capture. Defined in main.c only; per-file TUs see the
 	// extern declarations in main.h. Hot-reload modules inherit the host's
 	// values (the host runs the same main() prologue).
