@@ -3574,9 +3574,9 @@ var indentSpaces = func() [65]string {
 //
 // Directives are emitted per statement rather than per node: statements are
 // what carry meaningful line numbers, and expressions inside a statement would
-// only add noise. A statement that generates several lines of C leaves the
-// following generated lines attributed to consecutive Ahoy lines, which is
-// close enough to be useful.
+// only add noise. The generated crash-location stores are attributed to the
+// previous Ahoy line so stepping skips them; the statement itself gets its
+// exact #line, so the debugger and crash reports agree on its source line.
 func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	if node == nil || node.Line <= 0 {
 		return
@@ -3591,22 +3591,16 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	}
 
 	line := strconv.Itoa(node.Line)
+
+	// Attribute the generated crash-location stores to the previous Ahoy
+	// line. They then execute without creating a new stepping stop, while
+	// __ahoy_line is already updated when the debugger reaches this
+	// statement's real line below.
 	gen.output.WriteString("#line ")
-	gen.output.WriteString(line)
+	gen.output.WriteString(strconv.Itoa(max(1, node.Line-1)))
 	gen.output.WriteString(" \"")
 	gen.output.WriteString(gen.escapedFile(file))
 	gen.output.WriteString("\"\n")
-
-	// Inside a loop body the volatile stores would run per iteration and
-	// block vectorization. The loop statement itself already recorded its
-	// file/line, so a crash in the body reports the loop line.
-	if gen.suppressCrashStores > 0 {
-		return
-	}
-
-	if !gen.enableSignalHandler || !CrashLineTracking {
-		return
-	}
 
 	// Report paths relative to the project root: absolute build-machine paths
 	// must not leak into shipped binaries, and engine/core.ahoy:4708 reads
@@ -3623,28 +3617,43 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	needFile := gen.crashLocDirty || display != gen.lastCrashFile
 	needFunc := gen.currentAhoyFunction != "" &&
 		(gen.crashLocDirty || gen.currentAhoyFunction != gen.lastCrashFunc)
-	gen.writeIndent()
-	if needFile {
-		gen.output.WriteString("__ahoy_file = \"")
-		gen.output.WriteString(gen.escapedFile(display))
-		gen.output.WriteString("\"; ")
-		gen.lastCrashFile = display
-	}
-	gen.output.WriteString("__ahoy_line = ")
-	gen.output.WriteString(line)
-	gen.output.WriteString(";\n")
-	// The lexically enclosing function travels with the statement too: a
-	// bare entry marker goes stale as soon as the function calls anything
-	// (a crash kept reporting the last-entered callee instead of the
-	// function whose statement faulted). Empty when outside any function.
-	if needFunc {
+
+	// Inside a loop body the volatile stores would run per iteration and
+	// block vectorization. The loop statement itself already recorded its
+	// file/line, so a crash in the body reports the loop line.
+	emitStores := gen.suppressCrashStores == 0 && gen.enableSignalHandler && CrashLineTracking
+	if emitStores {
 		gen.writeIndent()
-		gen.output.WriteString("__ahoy_func = \"")
-		gen.output.WriteString(gen.currentAhoyFunction)
-		gen.output.WriteString("\";\n")
-		gen.lastCrashFunc = gen.currentAhoyFunction
+		if needFile {
+			gen.output.WriteString("__ahoy_file = \"")
+			gen.output.WriteString(gen.escapedFile(display))
+			gen.output.WriteString("\"; ")
+			gen.lastCrashFile = display
+		}
+		gen.output.WriteString("__ahoy_line = ")
+		gen.output.WriteString(line)
+		gen.output.WriteString(";\n")
+		// The lexically enclosing function travels with the statement too: a
+		// bare entry marker goes stale as soon as the function calls anything
+		// (a crash kept reporting the last-entered callee instead of the
+		// function whose statement faulted). Empty when outside any function.
+		if needFunc {
+			gen.writeIndent()
+			gen.output.WriteString("__ahoy_func = \"")
+			gen.output.WriteString(gen.currentAhoyFunction)
+			gen.output.WriteString("\";\n")
+			gen.lastCrashFunc = gen.currentAhoyFunction
+		}
+		gen.crashLocDirty = false
 	}
-	gen.crashLocDirty = false
+
+	// Install the statement's real source line last, so the generated code
+	// that follows is attributed to this exact Ahoy line.
+	gen.output.WriteString("#line ")
+	gen.output.WriteString(line)
+	gen.output.WriteString(" \"")
+	gen.output.WriteString(gen.escapedFile(file))
+	gen.output.WriteString("\"\n")
 }
 
 // escapeCFilename escapes a path for use inside a C string literal.
@@ -4432,8 +4441,12 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	// return type) must be attributed to this function, not to whatever was
 	// generated before it, so name the source line here too.
 	if node.File != "" {
+		// One line before the declaration leaves the generated entry
+		// prologue on the function's own line, so a function-name breakpoint
+		// resolves to the .ahoy file without colliding with the first
+		// statement's line.
 		fd.WriteString("#line ")
-		fd.WriteString(strconv.Itoa(node.Line))
+		fd.WriteString(strconv.Itoa(max(1, node.Line-1)))
 		fd.WriteString(" \"")
 		fd.WriteString(gen.escapedFile(node.File))
 		fd.WriteString("\"\n")
@@ -4444,6 +4457,16 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	fd.WriteString("(")
 	fd.WriteString(paramList)
 	fd.WriteString(") {\n")
+	// The crash-report function marker is the one generated prologue line
+	// kept on the function's .ahoy line, so function-name breakpoints have a
+	// source location. Everything after it is synthetic until the first real
+	// statement installs its own #line.
+	if gen.enableSignalHandler && CrashLineTracking && node.File != "" {
+		fd.WriteString("    __ahoy_func = \"")
+		fd.WriteString(funcName)
+		fd.WriteString("\";\n")
+	}
+	fd.WriteString("#line 1 \"<ahoy-generated>\"\n")
 
 	// Function body
 	body := node.Children[1]
@@ -4547,12 +4570,6 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	gen.lastCrashFile = ""
 	gen.lastCrashFunc = funcName
 	gen.crashLocDirty = false
-	if gen.enableSignalHandler && CrashLineTracking {
-		gen.writeIndent()
-		gen.output.WriteString("__ahoy_func = \"")
-		gen.output.WriteString(funcName)
-		gen.output.WriteString("\";\n")
-	}
 
 	// Region lifecycle (unified plan): frame + scene arenas created once in
 	// main. The frame arena is no longer reset at engine_frame entry (marks
