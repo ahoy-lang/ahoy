@@ -16,7 +16,7 @@ func TestConditionalStaticOverOwned(t *testing.T) {
 @ main || do
 	loop i:0 to 2 do
 		eye_name: string = "icon_eye"
-		when i is 1 then
+		if i is 1 then
 			eye_name = "icon_eye_off"
 		$
 		n: eye_name.byte_len()

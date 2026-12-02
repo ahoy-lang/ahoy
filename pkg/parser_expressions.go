@@ -1452,8 +1452,7 @@ func (p *Parser) parseBlockUntilEnd(constructName string, startLine int) *ASTNod
 		// Only when the else is at this block's own level: an else one
 		// level up belongs to an outer if, and taking it here would
 		// leave the outer block one `$` short.
-		if constructName == "if" || constructName == "elif" || constructName == "when" ||
-			constructName == "#when" || constructName == "#elif" {
+		if constructName == "if" || constructName == "elif" || constructName == "#if" {
 			bareBranch := (p.current().Type == TOKEN_ELSE || p.current().Type == TOKEN_ELIF) &&
 				p.current().Indent == p.constructIndent
 			hashedBranch := p.current().Type == TOKEN_HASH &&

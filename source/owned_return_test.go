@@ -25,7 +25,7 @@ $
     $
 $
 @ model_name |names:array[string], index:int| string do
-    when index < 0 then return "" $
+    if index < 0 then return "" $
     return names[index]
 $
 @ main || do

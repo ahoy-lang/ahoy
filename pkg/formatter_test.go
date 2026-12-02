@@ -53,20 +53,20 @@ func TestFormatSpacesTightFunctionHeader(t *testing.T) {
 
 func TestFormatSplitsInlineElifOntoItsOwnLine(t *testing.T) {
 	expectFormat(t, "inline elif",
-		"@ f || do\nwhen num is \"bob\" then print(num) elif num is \"jkljklj\" then print(\"other\") $\n$\n",
-		"@ f || do\n  when num is \"bob\" then print(num)\n  elif num is \"jkljklj\" then print(\"other\") $\n$\n")
+		"@ f || do\nif num is \"bob\" then print(num) elif num is \"jkljklj\" then print(\"other\") $\n$\n",
+		"@ f || do\n  if num is \"bob\" then print(num)\n  elif num is \"jkljklj\" then print(\"other\") $\n$\n")
 }
 
 func TestFormatIndentsNestedBlocks(t *testing.T) {
 	expectFormat(t, "nested", `@ check |num:int| do
-when num > 0 then
+if num > 0 then
 loop i:0 to num do
 ahoy(i)
 $
 $
 $
 `, `@ check |num:int| do
-  when num > 0 then
+  if num > 0 then
     loop i:0 to num do ahoy(i) $
   $
 $
@@ -424,7 +424,7 @@ func TestFormatKeepsDollarAtOpeningLevel(t *testing.T) {
 	// Both single-statement blocks fit, so both inline and keep their body on
 	// the header line. Nested closers still sit at their opener's level.
 	expectFormat(t, "closers", `@ f || do
-when true then
+if true then
 ahoy("a")
 $
 loop i:0 to 1 do
@@ -432,7 +432,7 @@ ahoy(i)
 $
 $
 `, `@ f || do
-  when true then ahoy("a") $
+  if true then ahoy("a") $
   loop i:0 to 1 do ahoy(i) $
 $
 `)
@@ -440,36 +440,36 @@ $
 
 func TestFormatCollapsesShortSingleStatementIf(t *testing.T) {
 	expectFormat(t, "collapse if", `@ f || do
-when x > 0 then
+if x > 0 then
 print("pos")
 $
 $
 `, `@ f || do
-  when x > 0 then print("pos") $
+  if x > 0 then print("pos") $
 $
 `)
 }
 
 func TestFormatExpandsLongSingleStatementIf(t *testing.T) {
 	long := strings.Repeat("a", DefaultFormatMaxWidth)
-	input := "@ f || do\nwhen x > 0 then\nprint|\"" + long + "\"|\n$\n$\n"
+	input := "@ f || do\nif x > 0 then\nprint|\"" + long + "\"|\n$\n$\n"
 	got := FormatSource(input)
 	if strings.Contains(got, "then print|") {
 		t.Errorf("a block longer than %d columns should not be joined:\n%s", DefaultFormatMaxWidth, got)
 	}
-	if !strings.Contains(got, "  when x > 0 then\n    print|") {
+	if !strings.Contains(got, "  if x > 0 then\n    print|") {
 		t.Errorf("expected the body on its own indented line, got:\n%s", got)
 	}
 }
 
 func TestFormatIfWidthBoundary(t *testing.T) {
 	input := `@ f || do
-when x > 0 then
+if x > 0 then
 return 1
 $
 $
 `
-	inline := "  when x > 0 then return 1 $"
+	inline := "  if x > 0 then return 1 $"
 
 	atLimit := DefaultFormatOptions()
 	atLimit.MaxWidth = len(inline)
@@ -484,7 +484,7 @@ $
 	if strings.Contains(got, inline) {
 		t.Errorf("a line over %d columns should expand:\n%s", len(inline)-1, got)
 	}
-	if !strings.Contains(got, "  when x > 0 then\n    return 1\n  $") {
+	if !strings.Contains(got, "  if x > 0 then\n    return 1\n  $") {
 		t.Errorf("expected the expanded form, got:\n%s", got)
 	}
 }
@@ -558,13 +558,13 @@ $
 
 func TestFormatDoesNotCollapseMultiLineIfBody(t *testing.T) {
 	expectFormat(t, "multi-line if body", `@ f || do
-when a then
+if a then
 x: 1
 y: 2
 $
 $
 `, `@ f || do
-  when a then
+  if a then
     x: 1
     y: 2
   $
@@ -752,20 +752,20 @@ $
 
 func TestFormatWhenElse(t *testing.T) {
 	input := `@ pick || int do
-#when NEVER_DEFINED_XYZ then
+#if NEVER_DEFINED_XYZ then
 return 1
 $
-#else
+else
 return 2
 $
 $
 @ main || do
 expected: []
-#when NEVER_DEFINED_XYZ then
+#if NEVER_DEFINED_XYZ then
 print("defined path")
 expected.push("defined path")
 $
-#else
+else
 print("fallback path")
 expected.push("fallback path")
 $
@@ -774,18 +774,18 @@ print(v)
 $
 `
 	want := `@ pick || int do
-  #when NEVER_DEFINED_XYZ then
+  #if NEVER_DEFINED_XYZ then
     return 1
   $
-  #else return 2 $
+  else return 2 $
 $
 @ main || do
   expected: []
-  #when NEVER_DEFINED_XYZ then
+  #if NEVER_DEFINED_XYZ then
     print("defined path")
     expected.push("defined path")
   $
-  #else
+  else
     print("fallback path")
     expected.push("fallback path")
   $
@@ -802,7 +802,7 @@ $
 func TestFormatPerBranchCloserKeepsIfChain(t *testing.T) {
 	expectFormat(t, "per-branch elif closer", `@ f || do
   x: int = 1
-  when x is 1 then
+  if x is 1 then
     x = 2
   elif x is 2 then
     x = 3
@@ -814,7 +814,7 @@ func TestFormatPerBranchCloserKeepsIfChain(t *testing.T) {
 $
 `, `@ f || do
   x: int = 1
-  when x is 1 then
+  if x is 1 then
     x = 2
   elif x is 2 then x = 3 $
   elif x is 3 then x = 4 $
@@ -825,21 +825,21 @@ $
 
 func TestFormatWhenElseInsideIf(t *testing.T) {
 	want := `@ f |a:int| do
-  when a is 1 then
-    #when RELEASE then
+  if a is 1 then
+    #if RELEASE then
       print(1)
     $
-    #else print(2) $
+    else print(2) $
   $
   print(3)
 $
 `
 	input := `@ f |a:int| do
-  when a is 1 then
-    #when RELEASE then
+  if a is 1 then
+    #if RELEASE then
       print(1)
     $
-    #else
+    else
       print(2)
     $
   $
@@ -857,7 +857,7 @@ func TestFormatPowerOperator(t *testing.T) {
 print(2 ** 3)
 a: 2 ** 3
 print(2 ** 3 ** 2)
-when 2 ** 3 > 7 then
+if 2 ** 3 > 7 then
 print("big")
 $
 $
@@ -865,7 +865,7 @@ $
   print(2 ** 3)
   a: 2 ** 3
   print(2 ** 3 ** 2)
-  when 2 ** 3 > 7 then print("big") $
+  if 2 ** 3 > 7 then print("big") $
 $
 `)
 }
@@ -874,16 +874,16 @@ func TestFormatNestedElseIsStable(t *testing.T) {
 	// Collapsing `else body $` closes the if-chain, so the statements after it
 	// must stay at the enclosing block's level on every format pass.
 	input := `@ main || do
-when a is 1 then
-when a is 3 then
+if a is 1 then
+if a is 3 then
 print("inner then")
 $
 else
 print("outer else")
 $
 expected.push("outer else")
-when b is 1 then
-when b is 2 then
+if b is 1 then
+if b is 2 then
 print("inner then")
 else
 print("inner else")
@@ -893,12 +893,12 @@ $
 $
 `
 	want := `@ main || do
-  when a is 1 then
-    when a is 3 then print("inner then") $
+  if a is 1 then
+    if a is 3 then print("inner then") $
   else print("outer else") $
   expected.push("outer else")
-  when b is 1 then
-    when b is 2 then
+  if b is 1 then
+    if b is 2 then
       print("inner then")
     else print("inner else") $
     print("after inner")
@@ -913,8 +913,8 @@ $
 
 func TestFormatElifStaysAtIfLevel(t *testing.T) {
 	input := `@ main || do
-when c is 1 then
-when c is 3 then
+if c is 1 then
+if c is 3 then
 print("inner then")
 $
 print("outer then")
@@ -927,8 +927,8 @@ expected.push("outer elif")
 $
 `
 	want := `@ main || do
-  when c is 1 then
-    when c is 3 then print("inner then") $
+  if c is 1 then
+    if c is 3 then print("inner then") $
     print("outer then")
   elif c is 2 then
     print("outer elif")
@@ -945,14 +945,14 @@ $
 func TestFormatKeepsElseAtIfLevel(t *testing.T) {
 	// `else` must not be indented past its `if`, and its short body joins.
 	expectFormat(t, "else", `@ f || do
-when a then
+if a then
 print("a")
 else
 print("b")
 $
 $
 `, `@ f || do
-  when a then
+  if a then
     print("a")
   else print("b") $
 $
@@ -1059,12 +1059,12 @@ func TestFormatEndsWithSingleNewline(t *testing.T) {
 
 func TestFormatIsIdempotent(t *testing.T) {
 	inputs := []string{
-		"@ f || do\nwhen a then\nprint(1)\n$\n$\n",
+		"@ f || do\nif a then\nprint(1)\n$\n$\n",
 		"@ f || do\nswitch x do\non 1:\nprint(1)\n$\n$\n",
 		"? c\n@ f || do\nx:1\nloop i:0 to 2 do\nprint(i)\n$\n$\n",
 		"@ f |a:int| do\nprint(a)\n$\n",
 		"@ f || do\nx += 1\ny do array[int]= [1,2]\n$\n",
-		"@ get_texture || Texture2D do\nwhen index < 0 or index >= textures.length then\nreturn Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}\n$\n$\n",
+		"@ get_texture || Texture2D do\nif index < 0 or index >= textures.length then\nreturn Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}\n$\n$\n",
 		"@ joint_type_name |t:int| string do\n\tswitch t do\n\t\ton BoneJoint.bone_hinge:\n\t\t\treturn \"hinge\";\n\t\t_: return \"fixed\";\n\t$\n$\n",
 		"@ f || do\nloop i:0 to 2 do print(i) $\n$\n",
 	}
@@ -1140,12 +1140,12 @@ $
 func TestFormatUserIfExample(t *testing.T) {
 	// The inline form is 117 columns at this indentation, under the 120 limit.
 	expectFormat(t, "user if example", `@ get_texture || Texture2D do
-	when index < 0 or index >= textures.length then
+	if index < 0 or index >= textures.length then
 		return Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0}
 	$
 $
 `, `@ get_texture || Texture2D do
-  when index < 0 or index >= textures.length then return Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0} $
+  if index < 0 or index >= textures.length then return Texture2D{id: 0, width: 0, height: 0, mipmaps: 1, format: 0} $
 $
 `)
 }
@@ -1160,8 +1160,8 @@ func TestFormatPreservesSemicolonInInlinedBody(t *testing.T) {
 func TestFormatCustomIndent(t *testing.T) {
 	options := DefaultFormatOptions()
 	options.Indent = "    "
-	got := FormatSourceWithOptions("@ f || do\n\twhen a then\n\t\treturn 1\n\t$\n$\n", options)
-	if !strings.Contains(got, "    when a then return 1 $") {
+	got := FormatSourceWithOptions("@ f || do\n\tif a then\n\t\treturn 1\n\t$\n$\n", options)
+	if !strings.Contains(got, "    if a then return 1 $") {
 		t.Errorf("custom indent was not used, got:\n%s", got)
 	}
 }

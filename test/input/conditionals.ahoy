@@ -4,10 +4,10 @@ expected: []
 ? Basic if
 x:int= 10
 
-when x is 10 then print("ten") expected.push("ten") $
+if x is 10 then print("ten") expected.push("ten") $
 ? If-else
 y: int = 5
-when y > 10 then print("big"); expected.push("big");
+if y > 10 then print("big"); expected.push("big");
 else print("small") expected.push("small")
 $
 
@@ -46,7 +46,7 @@ expected.push("EXCELLENT 1")
 
 ? testing if else if chain with anif
 grade= 'B'
-when grade is 'A' then print("You did great!") expected.push("You did great!")
+if grade is 'A' then print("You did great!") expected.push("You did great!")
 elif grade is 'B' then print("You did good!") expected.push("You did good!")
 else print("Keep trying!") expected.push("Keep trying!")
 $
@@ -80,8 +80,8 @@ $
 ? test += or -= in conditionals
 KEY_RIGHT::true
 ball_position : vector2{x:0,y:0};
-when KEY_RIGHT then ball_position.x += 2.0 $
-when KEY_RIGHT then ball_position.y -= 2.0 $
+if KEY_RIGHT then ball_position.x += 2.0 $
+if KEY_RIGHT then ball_position.y -= 2.0 $
 print(ball_position.x)
 print(ball_position.y)
 expected.push("2")
@@ -89,15 +89,15 @@ expected.push("-2")
 
 ? test *= /= %= in conditionals
 value:10
-when value is 10 then value *= 3 $
+if value is 10 then value *= 3 $
 print(value)
 expected.push("30")
 
-when value is 30 then value /= 2 $
+if value is 30 then value /= 2 $
 print(value)
 expected.push("15")
 
-when value is 15 then value %= 7 $
+if value is 15 then value %= 7 $
 print(value)
 expected.push("1")
 
@@ -112,32 +112,32 @@ expected.push("15")
 ? Print expected values for test validation
 
 i:10
-when i is not 11 then ? this is the preferred syntax of checking if some
+if i is not 11 then ? this is the preferred syntax of checking if some
 		print("Not selected")
 $
 expected.push("Not selected")
 
-when i is not 11 then ? fixed: not i is -> is not
+if i is not 11 then ? fixed: not i is -> is not
 		print("Not selected")
 $
 expected.push("Not selected")
 
-when not false then ? this should be valid
+if not false then ? this should be valid
 		print("true")
 $
 expected.push("true")
 
-when i is not 11 then ? fixed: not is -> is not
+if i is not 11 then ? fixed: not is -> is not
 		print("Not selected")
 $
 expected.push("Not selected")
 
-when i is not 11 then ? fixed: is i not -> is not
+if i is not 11 then ? fixed: is i not -> is not
 		print("Not selected")
 $
 expected.push("Not selected")
 
-when i is 99 then print("Not selected");
+if i is 99 then print("Not selected");
 else print("else_bare"); ? else opens its block directly: else then / else: is an error.
 $
 expected.push("else_bare");

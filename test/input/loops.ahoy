@@ -13,7 +13,7 @@ numbers: [10, 20, 30, 40];
 
 loop num in numbers do
   ahoy(num) ? should print: 10, 20 (then halt)
-  when num is 20 then
+  if num is 20 then
 			halt
   $
 $
@@ -23,7 +23,7 @@ expected.push("20")
 
 values: [1, 2, 3, 4]
 loop val in values do
-    when val is 2 then
+    if val is 2 then
         next
     $
     print(val) ? should print: 1, 3, 4 (skips 2)
@@ -50,7 +50,7 @@ expected.push("Count 9")
 expected.push("Count 10")
 
 i:3
-when i < 10 then print("Less than 10")$
+if i < 10 then print("Less than 10")$
 expected.push("Less than 10");
 
 ? Loop conditional with word operators

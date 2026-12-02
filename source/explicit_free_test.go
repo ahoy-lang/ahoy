@@ -17,7 +17,7 @@ func TestExplicitFreeDisposesOnce(t *testing.T) {
 @ main || do
 	loop i:0 to 2 do
 		s: "a" + "b"
-		when s is not "" then
+		if s is not "" then
 			print(s)
 		$
 		unsafe:

@@ -66,12 +66,12 @@ func TestTypedIRReleaseDefineLowering(t *testing.T) {
 	if err := os.WriteFile(source, []byte(`program release_mode
 
 @ main || do
-    #when RELEASE then
+    #if RELEASE then
         p: pool = jobs(2)
         p.stop()
         print("release stopped")
     $
-    #else
+    else
         print("debug")
     $
 $

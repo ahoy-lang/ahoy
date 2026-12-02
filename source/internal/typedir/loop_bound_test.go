@@ -12,13 +12,13 @@ const loopBoundSnapshotSrc = `program snap
 	items: [1, 2]
 	loop i:0 to items.length do
 		print(i)
-		when items.length < 4 then
+		if items.length < 4 then
 			items.push(9)
 		$
 	$
 	loop v in items do
 		print(v)
-		when items.length < 6 then
+		if items.length < 6 then
 			items.push(8)
 		$
 	$
@@ -32,7 +32,7 @@ const loopBoundDynamicSrc = `program snap
 	i: int = 0
 	loop while i < items.length do
 		print(i)
-		when items.length < 4 then
+		if items.length < 4 then
 			items.push(9)
 		$
 		i += 1

@@ -39,7 +39,7 @@ program dict_bracket_access
 	expected.push("42")
 
 	? condition without parens around access
-	when d["k"] is "new" then
+	if d["k"] is "new" then
 		print("cond ok")
 		expected.push("cond ok")
 	$

@@ -58,10 +58,9 @@ func joinWrappedConditions(lines []*fLine) []*fLine {
 func conditionTerminatorFor(text string) string {
 	trimmed := strings.TrimSpace(text)
 	switch {
-	case strings.HasPrefix(trimmed, "when "), strings.HasPrefix(trimmed, "when("),
+	case strings.HasPrefix(trimmed, "if "), strings.HasPrefix(trimmed, "if("),
 		strings.HasPrefix(trimmed, "elif "), strings.HasPrefix(trimmed, "elif("),
-		strings.HasPrefix(trimmed, "#when "), strings.HasPrefix(trimmed, "#when("),
-		strings.HasPrefix(trimmed, "#elif "), strings.HasPrefix(trimmed, "#elif("):
+		strings.HasPrefix(trimmed, "#if "), strings.HasPrefix(trimmed, "#if("):
 		return "then"
 	case strings.HasPrefix(trimmed, "while "), strings.HasPrefix(trimmed, "until "),
 		strings.HasPrefix(trimmed, "loop "):
@@ -117,15 +116,15 @@ func expandWideConditions(lines []*fLine, options FormatOptions) []*fLine {
 	return out
 }
 
-// splitConditionHeader separates `when cond then body` into the keyword prefix,
+// splitConditionHeader separates `if cond then body` into the keyword prefix,
 // the condition, and the terminator (including any inline body). It returns
 // false for lines that are not conditional headers.
 func splitConditionHeader(text string) (prefix, cond, suffix string, ok bool) {
 	trimmed := strings.TrimSpace(text)
 	var keyword, terminator string
 	switch {
-	case strings.HasPrefix(trimmed, "when "), strings.HasPrefix(trimmed, "when("):
-		keyword, terminator = "when", "then"
+	case strings.HasPrefix(trimmed, "if "), strings.HasPrefix(trimmed, "if("):
+		keyword, terminator = "if", "then"
 	case strings.HasPrefix(trimmed, "elif "), strings.HasPrefix(trimmed, "elif("):
 		keyword, terminator = "elif", "then"
 	case strings.HasPrefix(trimmed, "while "):
@@ -134,10 +133,8 @@ func splitConditionHeader(text string) (prefix, cond, suffix string, ok bool) {
 		keyword, terminator = "until", "do"
 	case strings.HasPrefix(trimmed, "guard "):
 		keyword, terminator = "guard", "else"
-	case strings.HasPrefix(trimmed, "#when "), strings.HasPrefix(trimmed, "#when("):
-		keyword, terminator = "#when", "then"
-	case strings.HasPrefix(trimmed, "#elif "), strings.HasPrefix(trimmed, "#elif("):
-		keyword, terminator = "#elif", "then"
+	case strings.HasPrefix(trimmed, "#if "), strings.HasPrefix(trimmed, "#if("):
+		keyword, terminator = "#if", "then"
 	case strings.HasPrefix(trimmed, "loop "):
 		// `loop while cond do`; a counted loop (`loop i:0 to 9 do`) has no
 		// and/or/is and is left alone by wrapCondition.

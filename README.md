@@ -78,7 +78,7 @@ A language designed for games.
 - **Objects/Structs**: C-style with `{}` syntax
 - **Dictionaries**: Hash maps with `<>` literals, `[]` access
 - **F-Strings**: String interpolation with `f"...{var}..."`
-- **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `#when` accepts constant expressions
+- **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `#if` accepts constant expressions
 - **Sum types**: `sum Name:` declares tagged variants with generated constructors and exhaustive `switch` checking (Rust/Swift-style enums with associated data)
 - **Contracts**: `contract Name:` declares a method set; ordinary `@ (recv Type)` receiver methods satisfy it, checked at `Name.from(value)`; a 16-byte `{vtable, env}` value and constructor are generated behind the scenes. Pointer receivers and default method bodies are supported.
 - **Non-owning views**: `view[T]` is a borrowed window into an `array[T]`; `xs.view(lo, hi)` is O(1), bounds-checked, and never copies or frees
@@ -271,19 +271,19 @@ packed: r << 16 | g << 8 | b  ? colour packing
 
 **Comparison** (symbols only):
 ```ahoy
-when x > y then       ? greater than
-when x < y then       ? less than
-when x is y then      ? equality
-when x is not y then  ? inequality
+if x > y then       ? greater than
+if x < y then       ? less than
+if x is y then      ? equality
+if x is not y then  ? inequality
 ```
 
 **Match lists** (one subject, many values):
 ```ahoy
 ? x is A, B, C means x is A or x is B or x is C
-when kind is NodeKind.rect, NodeKind.shape2d, NodeKind.button2d then
+if kind is NodeKind.rect, NodeKind.shape2d, NodeKind.button2d then
 
 ? x is not A, B means x is not A and x is not B (none of them)
-when cur.kind is not NodeKind.dead, NodeKind.hidden then
+if cur.kind is not NodeKind.dead, NodeKind.hidden then
 ```
 The subject is evaluated once. Strings still compare by value, so
 `name is "alice", "bob"` is a `strcmp` against each. Inside array/object/dict
@@ -307,14 +307,14 @@ result: this or that
 
 ```ahoy
 ? If statements
-when condition then
+if condition then
     action()
 else
     other_action()
 $
 
 ? If/elif (else-if) statements
-when   condition then action()
+if   condition then action()
 elif other_condition then another_action()
 else no_action()
 $
@@ -325,7 +325,7 @@ guard v is not "" else return "none" $
 
 ? A guard `else` must leave (`return`, `halt`, `next`) — the compiler
 ? rejects a falling-through `else`. A conditional value wants plain `if`:
-when v < 8.0 then v = 8.0 $
+if v < 8.0 then v = 8.0 $
 ? Conditions test names; they never bind them:
 ? `guard (u := f(...) ...) ...` is an error — bind first, then test.
 ```
@@ -343,10 +343,10 @@ $
 
 ? Loops (halt = break, next = continue)
 loop i:0 to 10 do
-    when i is 5 then
+    if i is 5 then
         next  ? Skip 5
     $
-    when i is 8 then
+    if i is 8 then
         halt  ? Stop at 8
     $
     ahoy(f"i = {i}")
@@ -461,7 +461,7 @@ count: len(items)
 ahoy (f"items: {count}")
 
 ? Inequality is written 'is not'. 'not is' is rejected.
-when name is not "" then
+if name is not "" then
     ahoy ("has a name")
 $
 ```
@@ -562,10 +562,10 @@ libraries): put each behind a compile-time branch and choose it with `-D`.
 
 ```ahoy
 ? ahoy -f game.ahoy -r -D BACKEND_RAYLIB
-#when BACKEND_RAYLIB then
+#if BACKEND_RAYLIB then
     use_raylib_backend()
 $
-#when BACKEND_VULKAN then
+#if BACKEND_VULKAN then
     use_vulkan_backend()
 $
 
@@ -573,7 +573,7 @@ $
 
 `-D` accepts several names (repeat the flag or comma-separate them).
 
-Runtime conditionals are `when COND then ... elif COND then ... else ... $`. Compile-time conditionals use the same four-letter words with a `#` phase marker: `#when COND then ... #elif COND then ... #else ... $`. A bare `elif`/`else` inside a `#when` chain is an error — the `#` is what makes the phase explicit.
+Runtime conditionals are `if COND then ... elif COND then ... else ... $`. Compile-time conditionals use the same branch words with a `#` phase marker on the opener: `#if COND then ... elif COND then ... else ... $`. The formatter pads `if`/`#if` headers so their conditions line up with `elif`.
 
 ### Tasks (`ahoy`) and implicit wait groups
 
@@ -1221,7 +1221,7 @@ over the enum. See [docs/SWITCH_STATEMENT.md](docs/SWITCH_STATEMENT.md).
 
 ### Compile-time reflection and sum types
 
-`#when` accepts constant expressions, not just `-D` flags, and a set of
+`#if` accepts constant expressions, not just `-D` flags, and a set of
 reflection builtins (`field_count`, `member_name`, `type_name`, ...) fold to
 literals at compile time. `sum Name:` declares a sum type (a tagged union / ADT) whose tag is a
 real enum, so `switch` exhaustiveness applies to it:
@@ -1456,7 +1456,7 @@ Options:
   -f <file>        Input .ahoy source file (required)
   -r               Run the compiled program
   -lint            Run in lint-only mode (check for errors)
-  -D NAME          Define NAME for `#when NAME then` blocks (repeatable, comma-separated)
+  -D NAME          Define NAME for `#if NAME then` blocks (repeatable, comma-separated)
   -cache           Enable incremental builds (reuses parse, validation, codegen, and the linked executable when nothing changed)
   -typed-ir        Use the experimental typed-IR -> portable C11 backend (see source/TYPED_IR.md)
   -lock            Generate ahoy.lock from ahoy.toml (semver ranges + checksums)

@@ -32,7 +32,7 @@ func TestRangeLoopSnapshotsUpperBound(t *testing.T) {
 	items: [1, 2]
 	loop i:0 to items.length do
 		print(i)
-		when items.length < 4 then
+		if items.length < 4 then
 			items.push(9)
 		$
 	$
@@ -62,7 +62,7 @@ func TestForInArrayLoopSnapshotsLength(t *testing.T) {
 	items: [1, 2]
 	loop v in items do
 		print(v)
-		when items.length < 5 then
+		if items.length < 5 then
 			items.push(9)
 		$
 	$
@@ -93,7 +93,7 @@ func TestWhileLoopKeepsDynamicBound(t *testing.T) {
 	i: int = 0
 	loop while i < items.length do
 		print(i)
-		when items.length < 4 then
+		if items.length < 4 then
 			items.push(9)
 		$
 		i += 1

@@ -15,7 +15,7 @@ program power_op
 	a: 2 ** 3
 	print(a)
 	print(2 ** 3 ** 2)
-	when 2 ** 3 > 7 then
+	if 2 ** 3 > 7 then
 		print("big")
 	$
 	print(expected)

@@ -49,7 +49,7 @@ loop n in nums do print(n) $
 
 func TestTopLevelDeclarationsWithMainAccepted(t *testing.T) {
 	src := `answer: int = 42
-#when BACKEND then
+#if BACKEND then
   @ helper || do print("helper") $
 $
 @ main || do print(answer) $
@@ -60,7 +60,7 @@ $
 }
 
 func TestExecutableWhenArmWithMainRejected(t *testing.T) {
-	src := `#when BACKEND then
+	src := `#if BACKEND then
   print("when body")
 $
 @ main || do print("main") $

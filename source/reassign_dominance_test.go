@@ -29,7 +29,7 @@ $
 	loop i:0 to 3 do
 		cur: nodes[i]
 		label: string = cur.name
-		when cur.sub is not "" then
+		if cur.sub is not "" then
 			label = cur.name + " (" + cur.sub + ")"
 		$
 		n: label.byte_len()

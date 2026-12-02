@@ -1,25 +1,25 @@
 program when_else
 
-? `when NAME then A $ else B $` compiles to #ifdef/#else/#endif. This
+? `when NAME then A $ else B $` compiles to #ifdef/else/#endif. This
 ? harness passes no -D flags, so the else side runs; the -D side is
 ? covered by manual runs (both print below).
 
 @ pick || int do
-	#when NEVER_DEFINED_XYZ then
+	#if NEVER_DEFINED_XYZ then
 		return 1
 	$
-	#else
+	else
 		return 2
 	$
 $
 
 @ main || do
 	expected: []
-	#when NEVER_DEFINED_XYZ then
+	#if NEVER_DEFINED_XYZ then
 		print("defined path")
 		expected.push("defined path")
 	$
-	#else
+	else
 		print("fallback path")
 		expected.push("fallback path")
 	$

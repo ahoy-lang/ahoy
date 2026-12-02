@@ -19,7 +19,7 @@ $
 @ main || do
     v: int = calc()
     print(v)
-    when false then
+    if false then
         print("unreachable")
     $
     print("ok")
@@ -68,7 +68,7 @@ func TestOptimizePreservesShadowing(t *testing.T) {
 
 @ main || do
     x: int = 1
-    when true then
+    if true then
         x: int = 2
         print(x)
     $
@@ -157,7 +157,7 @@ func TestSSAAnalysisAndNewPasses(t *testing.T) {
     b: int = x + 1
     flag: bool = x > 0
     c: int = 0
-    when flag then
+    if flag then
         c = 10
     $
     else
@@ -204,7 +204,7 @@ func TestPhiNodeInsertionAndLowering(t *testing.T) {
 
 @ f |x:int| int do
     y: int = 0
-    when x > 0 then
+    if x > 0 then
         print("pos")
         y = 10
     $

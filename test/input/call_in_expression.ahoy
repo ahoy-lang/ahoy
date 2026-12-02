@@ -15,7 +15,7 @@ $
 	print(a)
 	expected.push("7")
 
-	when double_it(v) > 2 then
+	if double_it(v) > 2 then
 		print("big")
 		expected.push("big")
 	$
@@ -23,7 +23,7 @@ $
 	? A member access as the last argument of a call: the pipe after
 	? `arr.length` closes print, it does not open a method call.
 	arr: [1, 2, 3]
-	when arr.length > 0 then print(arr.length) $
+	if arr.length > 0 then print(arr.length) $
 	expected.push("3")
 
 	print(expected)

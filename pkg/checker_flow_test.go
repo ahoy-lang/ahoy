@@ -26,13 +26,13 @@ func TestFreeInDivergingBranchDoesNotLeak(t *testing.T) {
 	dir: start
 	owned: false
 	up: "x"
-	when owned then
+	if owned then
 		unsafe:
 			free(up)
 		$
 		return ""
 	$
-	when owned then
+	if owned then
 		unsafe:
 			free(dir)
 		$
@@ -52,7 +52,7 @@ func TestFreeInFallingBranchStillWarns(t *testing.T) {
 	src := `program p
 @ f |flag:bool| do
 	s: "x" + "y"
-	when flag then
+	if flag then
 		unsafe:
 			free(s)
 		$

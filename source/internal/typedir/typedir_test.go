@@ -25,7 +25,7 @@ func TestLowerAndEmitScalarProgram(t *testing.T) {
 $
 
 @ classify |x:int| string:
-	when x < 0 then
+	if x < 0 then
 		return "negative"
 	$
 	elif x is 0 then
@@ -41,7 +41,7 @@ $
 	loop i: 0 to 5 do
 		total = total + add(i, 1)
 	$
-	when total > 10 then
+	if total > 10 then
 		print("big")
 	$
 	else
@@ -77,10 +77,10 @@ $
 
 @ main ||:
 	n: int = 0
-	when false and bump(n) > 0 then
+	if false and bump(n) > 0 then
 		print("bad")
 	$
-	when true or bump(n) > 0 then
+	if true or bump(n) > 0 then
 		print("ok")
 	$
 	print(n)
@@ -151,7 +151,7 @@ func TestRecursionAndWhile(t *testing.T) {
 	src := `program p
 
 @ fact |n:int| int:
-	when n <= 1 then
+	if n <= 1 then
 		return 1
 	$
 	return n * fact(n - 1)
@@ -188,10 +188,10 @@ func TestUntilHaltAndNext(t *testing.T) {
 		i = i + 1
 	$
 	loop j: 0 to 5 do
-		when j is 2 then
+		if j is 2 then
 			next
 		$
-		when j is 4 then
+		if j is 4 then
 			halt
 		$
 		print(j)
@@ -217,7 +217,7 @@ func TestBlockScopingAndShadowing(t *testing.T) {
 
 @ main ||:
 	x: int = 1
-	when true then
+	if true then
 		x: int = 9
 		print(x)
 	$
@@ -1356,10 +1356,10 @@ func TestIsListSugar(t *testing.T) {
 	src := `program islist
 @ main ||:
 	x: int = 2
-	when x is 1, 2, 3 then
+	if x is 1, 2, 3 then
 		print("yes")
 	$
-	when x is 7, 8 then
+	if x is 7, 8 then
 		print("no")
 	$
 $
@@ -1605,10 +1605,10 @@ $
 	c: int = Color.green
 	print(c)
 	print(Color.blue)
-	when c is Color.green then
+	if c is Color.green then
 		print("green")
 	$
-	when c is Color.blue then
+	if c is Color.blue then
 		print("blue")
 	$
 $
@@ -1894,9 +1894,9 @@ $
 @ main ||:
 	h: Holder = Holder{}
 	print(h.items.length)
-	#when NOT_DEFINED then
+	#if NOT_DEFINED then
 		print(99)
-	#else
+	else
 		h.items.push(7)
 	$
 	print(h.items[0])

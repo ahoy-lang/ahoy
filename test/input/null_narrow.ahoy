@@ -21,13 +21,13 @@ $
 	ep: Ext* = &e
 
 	? checked deref is clean
-	when ep is not null pass else return $
+	if ep is not null pass else return $
 	v: ^ep
 	print(v.a)
 	expected.push("1.5")
 
 	? in-arm narrowing is clean too
-	when ep is not null then
+	if ep is not null then
 		w: ^ep
 		print(w.b)
 		expected.push("2")
@@ -44,7 +44,7 @@ $
 	? never runs, so the suite stays green)
 	q: Ext* = null
 	do_it: false
-	when do_it then
+	if do_it then
 		nq: ^q
 		print(nq.a)
 	$

@@ -33,21 +33,21 @@ program fs_stdlib
 	print(pnw)
 	expected.push("y.txt")
 
-	when path_ends_with("foo.png", ".png") then
+	if path_ends_with("foo.png", ".png") then
 		print("ends")
 		expected.push("ends")
 	$
-	when not path_ends_with("foo.jpg", ".png") then
+	if not path_ends_with("foo.jpg", ".png") then
 		print("notends")
 		expected.push("notends")
 	$
 
 	? --- case-insensitive substring ---
-	when "Hello World".contains_ci("world") then
+	if "Hello World".contains_ci("world") then
 		print("ci")
 		expected.push("ci")
 	$
-	when not "Hello".contains_ci("zzz") then
+	if not "Hello".contains_ci("zzz") then
 		print("cino")
 		expected.push("cino")
 	$
@@ -56,12 +56,12 @@ program fs_stdlib
 	here: cwd()
 	scrub: path_join(here, "__fixture_fs_stdlib")
 	deep: path_join(scrub, "sub/deep")
-	when fs_mkdirp(deep) then
+	if fs_mkdirp(deep) then
 		print("mkdirp")
 		expected.push("mkdirp")
 	$
 	f1: path_join(deep, "note.txt")
-	when fs_write(f1, "hello") then
+	if fs_write(f1, "hello") then
 		print("write")
 		expected.push("write")
 	$
@@ -70,30 +70,30 @@ program fs_stdlib
 	expected.push("hello")
 
 	mt: fs_mtime(f1)
-	when mt > 0 then
+	if mt > 0 then
 		print("mtime")
 		expected.push("mtime")
 	$
-	when fs_exists(f1) then
+	if fs_exists(f1) then
 		print("exists")
 		expected.push("exists")
 	$
-	when fs_is_dir(scrub) then
+	if fs_is_dir(scrub) then
 		print("isdir")
 		expected.push("isdir")
 	$
-	when not fs_is_dir(f1) then
+	if not fs_is_dir(f1) then
 		print("notdir")
 		expected.push("notdir")
 	$
 	gone: path_join(scrub, "nope")
-	when not fs_exists(gone) then
+	if not fs_exists(gone) then
 		print("missing")
 		expected.push("missing")
 	$
 	subd: path_join(scrub, "sub")
 	kids: fs_list(subd)
-	when kids.has("deep") then
+	if kids.has("deep") then
 		print("hasdeep")
 		expected.push("hasdeep")
 	$
@@ -102,32 +102,32 @@ program fs_stdlib
 	expected.push("deep")
 
 	f2: path_join(scrub, "copy.txt")
-	when fs_copy(f1, f2) then
+	if fs_copy(f1, f2) then
 		print("copy")
 		expected.push("copy")
 	$
 	f3: path_join(scrub, "moved.txt")
-	when fs_rename(f2, f3) then
+	if fs_rename(f2, f3) then
 		print("rename")
 		expected.push("rename")
 	$
-	when fs_remove(f3) then
+	if fs_remove(f3) then
 		print("rm1")
 		expected.push("rm1")
 	$
-	when fs_remove(f1) then
+	if fs_remove(f1) then
 		print("rm2")
 		expected.push("rm2")
 	$
-	when fs_remove(deep) then
+	if fs_remove(deep) then
 		print("rmdir1")
 		expected.push("rmdir1")
 	$
-	when fs_remove(subd) then
+	if fs_remove(subd) then
 		print("rmdir2")
 		expected.push("rmdir2")
 	$
-	when fs_remove(scrub) then
+	if fs_remove(scrub) then
 		print("rmdir3")
 		expected.push("rmdir3")
 	$
@@ -137,28 +137,28 @@ program fs_stdlib
 	print(cs.length)
 	expected.push("8")
 	ms: clock_ms()
-	when ms >= 0.0 then
+	if ms >= 0.0 then
 		print("ms")
 		expected.push("ms")
 	$
-	when here.length > 0 then
+	if here.length > 0 then
 		print("cwd")
 		expected.push("cwd")
 	$
 	ed: exe_dir()
-	when ed.length >= 0 then
+	if ed.length >= 0 then
 		print("exedir")
 		expected.push("exedir")
 	$
 
 	? --- process probes (no spawning: non-positive pids only) ---
 	pa: pid_alive(-1)
-	when not pa then
+	if not pa then
 		print("noalive")
 		expected.push("noalive")
 	$
 	pk: proc_kill(0)
-	when not pk then
+	if not pk then
 		print("nokill")
 		expected.push("nokill")
 	$

@@ -19,12 +19,12 @@ func slotProbeC(t *testing.T) string {
 	src := `program p
 @ main || do
 	arr: array[string] = ["", ""]
-	when true then
+	if true then
 		s: "hello_" + "world"
 		arr[0] = s
 	$
 	d: dict<string,string> = <"k": "old">
-	when true then
+	if true then
 		v: "val_" + "y"
 		d<"nk"> = v
 	$

@@ -4,7 +4,7 @@ expected: []
 
 ? A fallible loader: ok content + null, or "" + the reason.
 @ try_load |path:string| 2*string do
-	when path is "" then return "", "missing file" $
+	if path is "" then return "", "missing file" $
 	return "data:" + path, null
 $
 
@@ -12,7 +12,7 @@ $
 body: string = ""
 err: string = ""
 body, err := try_load("level.scene")
-when err then
+if err then
 	print("handled")
 	expected.push("handled")
 $
@@ -23,7 +23,7 @@ expected.push("data:level.scene")
 body2: string = ""
 err2: string = ""
 body2, err2 := try_load("hud.scene")
-when not err2 then
+if not err2 then
 	print(body2)
 	expected.push("data:hud.scene")
 $
@@ -33,7 +33,7 @@ $
 	t: string = ""
 	p: string = ""
 	t, p := try_load(path)
-	when p is null pass else return "fell back" $
+	if p is null pass else return "fell back" $
 	return t
 $
 
@@ -46,16 +46,16 @@ expected.push("fell back")
 
 ? null (not "") is the only ok-value: "" is truthy, null is falsy.
 e_ok: string = null
-when e_ok then
+if e_ok then
 	print("wrong branch")
 	expected.push("WRONG")
 $
-when not e_ok then
+if not e_ok then
 	print("null is falsy")
 	expected.push("null is falsy")
 $
 e_bad: string = ""
-when e_bad then
+if e_bad then
 	print("empty is truthy")
 	expected.push("empty is truthy")
 $
@@ -64,7 +64,7 @@ $
 m: string = ""
 re: string = ""
 m, re := try_load("")
-when re is not null then
+if re is not null then
 	print(re)
 	expected.push("missing file")
 $

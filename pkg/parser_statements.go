@@ -81,7 +81,7 @@ func (p *Parser) parseStatement() *ASTNode {
 			return p.parseWhenStatement()
 		}
 		if p.peek(1).Type == TOKEN_ELIF || p.peek(1).Type == TOKEN_ELSE {
-			p.recordError("`#elif` and `#else` must follow a `#when` block")
+			p.recordError("`elif` and `else` in a `#if` chain are written without `#`")
 			for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
 				p.advance()
 			}
@@ -89,7 +89,7 @@ func (p *Parser) parseStatement() *ASTNode {
 		}
 		return p.parseAssignmentOrExpression()
 	case TOKEN_IF_REMOVED:
-		p.recordError("`if` was removed; write `when` instead")
+		p.recordError("`when` was removed; write `if` instead")
 		for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
 			p.advance()
 		}
@@ -2407,7 +2407,7 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 		if p.current().Type == TOKEN_THEN || p.current().Type == TOKEN_DO {
 			p.advance()
 		} else {
-			errMsg := fmt.Sprintf("Expected 'then' in #when statement, got %s at line %d:%d",
+			errMsg := fmt.Sprintf("Expected 'then' in #if statement, got %s at line %d:%d",
 				tokenTypeName(p.current().Type), p.current().Line, p.current().Column)
 			if p.LintMode {
 				p.recordError(errMsg)
@@ -2423,7 +2423,7 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 		p.blockDepth++
 		savedConstructIndent := p.constructIndent
 		p.constructIndent = whenIndent
-		body := p.parseBlockUntilEnd("#when", startLine)
+		body := p.parseBlockUntilEnd("#if", startLine)
 		p.constructIndent = savedConstructIndent
 		arms = append(arms, &WhenArm{Condition: condExpr, Flag: condValue, Body: body})
 
@@ -2431,13 +2431,11 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 			p.advance()
 		}
 
-		if p.current().Type == TOKEN_HASH && p.peek(1).Type == TOKEN_ELIF && p.current().Indent == whenIndent {
-			p.advance()
+		if p.current().Type == TOKEN_ELIF && p.current().Indent == whenIndent {
 			p.advance()
 			continue
 		}
-		if p.current().Type == TOKEN_HASH && p.peek(1).Type == TOKEN_ELSE && p.current().Indent == whenIndent {
-			p.advance()
+		if p.current().Type == TOKEN_ELSE && p.current().Indent == whenIndent {
 			p.advance()
 			if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_THEN {
 				p.elseWordError()
@@ -2448,25 +2446,10 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 			}
 			p.skipWhitespace()
 			p.blockDepth++
-			elseBody = p.parseBlockUntilEnd("#else", startLine)
+			elseBody = p.parseBlockUntilEnd("else", startLine)
 			break
 		}
 
-		if (p.current().Type == TOKEN_ELIF || p.current().Type == TOKEN_ELSE) && p.current().Indent == whenIndent {
-			bare := p.current().Value
-			errMsg := fmt.Sprintf("compile-time `#when` uses `#%s`, not `%s`; add '#' (or close the #when with $ before a runtime %s)", bare, bare, bare)
-			if p.LintMode {
-				p.recordError(errMsg)
-			} else {
-				panic(errMsg)
-			}
-			for p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
-				p.advance()
-			}
-			if p.current().Type == TOKEN_END {
-				p.advance()
-			}
-		}
 		break
 	}
 

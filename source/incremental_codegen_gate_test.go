@@ -31,7 +31,7 @@ func writeIncrementalFixture(t *testing.T, dir string) string {
 		for i := 0; i < funcsPerFile; i++ {
 			fmt.Fprintf(&src, "@ f%d_%d |a:int| int do\n", f, i)
 			fmt.Fprintf(&src, "    x: int = a + %d\n", i+1)
-			fmt.Fprintf(&src, "    when x > 3 then return x $\n")
+			fmt.Fprintf(&src, "    if x > 3 then return x $\n")
 			src.WriteString("    return 0\n$\n\n")
 		}
 		name := fmt.Sprintf("part%d.ahoy", f)

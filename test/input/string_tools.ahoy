@@ -29,7 +29,7 @@ program string_tools
 	labelled: "label title 24 20 \"ahoy engine demo\" layer=3"
 	quoted: array[string] = labelled.split("\"")
 	text: ""
-	when quoted.length > 1 then
+	if quoted.length > 1 then
 		text = quoted[1]
 	$
 	print(text)

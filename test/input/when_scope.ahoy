@@ -9,16 +9,16 @@ program when_scope
 @ main || do
 	expected: []
 
-	#when DEBUG then
+	#if DEBUG then
 		message: "debug run"
 		print(message)
 		value: 1 + 1
-		when value is 2 then
+		if value is 2 then
 			print("math still works")
 		$
 	$
 
-	#when NEVER_DEFINED then
+	#if NEVER_DEFINED then
 		frame: 0
 		frame = frame + 1
 		print(frame)

@@ -7,11 +7,11 @@ program block_scope_redeclare
 
 @ main || do
 	expected: []
-	when true then
+	if true then
 		a: 1
 		print(a)
 	$
-	when true then
+	if true then
 		a: 2
 		print(a)
 	$
