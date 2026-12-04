@@ -1587,7 +1587,7 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 		}
 		return &Stmt{Kind: StmtWhile, Expr: cond, Body: body, Position: b.pos(node)}, nil
 	case ahoy.NODE_FOR_RANGE_LOOP:
-		if len(node.Children) != 4 || node.Children[0].Type != ahoy.NODE_IDENTIFIER {
+		if (len(node.Children) != 4 && len(node.Children) != 5) || node.Children[0].Type != ahoy.NODE_IDENTIFIER {
 			return nil, b.unsupported(node, "range loop form")
 		}
 		start, err := b.lowerExpr(node.Children[1])
@@ -1601,6 +1601,16 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 		if !numericLike(start.Type) || !numericLike(end.Type) {
 			return nil, b.errorf(node, "range loop bounds must be int, got %s and %s", start.Type, end.Type)
 		}
+		var step *Expr
+		if len(node.Children) == 5 {
+			step, err = b.lowerExpr(node.Children[4])
+			if err != nil {
+				return nil, err
+			}
+			if !numericLike(step.Type) {
+				return nil, b.errorf(node, "range loop step must be int, got %s", step.Type)
+			}
+		}
 		b.pushScope()
 		b.declare(node.Children[0].Value, TypeInt)
 		body, err := b.lowerStmts(node.Children[3].Children)
@@ -1608,7 +1618,7 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Stmt{Kind: StmtForRange, Name: node.Children[0].Value, Type: TypeInt, Expr: start, End: end, Body: body, Position: b.pos(node)}, nil
+		return &Stmt{Kind: StmtForRange, Name: node.Children[0].Value, Type: TypeInt, Expr: start, End: end, Step: step, Body: body, Position: b.pos(node)}, nil
 	case ahoy.NODE_HALT:
 		return &Stmt{Kind: StmtBreak, Position: b.pos(node)}, nil
 	case ahoy.NODE_NEXT:
@@ -2430,7 +2440,10 @@ func (b *builder) lowerArrayLiteral(node *ahoy.ASTNode, element Type) (*Expr, er
 func (b *builder) lowerIndex(node *ahoy.ASTNode) (*Expr, error) {
 	var base *Expr
 	if node.Value == "" {
-		if len(node.Children) != 2 || node.Children[0].Type != ahoy.NODE_MEMBER_ACCESS {
+		// Indexing the result of another expression (including a nested
+		// `grid[i][j]` access). The old restriction to a member access
+		// rejected perfectly ordinary nested arrays.
+		if len(node.Children) != 2 {
 			return nil, b.unsupported(node, "index expression form")
 		}
 		member, err := b.lowerExpr(node.Children[0])
@@ -2791,14 +2804,16 @@ func (b *builder) lowerMethodCall(node *ahoy.ASTNode) (*Expr, error) {
 			name   string
 			result Type
 		}{
-			"result": {"ahoy_jobs_result", TypeString},
-			"done":   {"ahoy_jobs_done", TypeBool},
-			"wait":   {"ahoy_jobs_wait", TypeInt},
-			"drain":  {"ahoy_jobs_drain", TypeInt},
-			"count":  {"ahoy_jobs_count", TypeInt},
-			"cancel": {"ahoy_jobs_cancel", TypeVoid},
-			"stop":   {"ahoy_jobs_stop", TypeVoid},
-			"submit": {"ahoy_jobs_submit", CStructType("job", "struct AhoyJob*")},
+			"result":        {"ahoy_jobs_result", TypeString},
+			"done":          {"ahoy_jobs_done", TypeBool},
+			"wait":          {"ahoy_jobs_wait", TypeInt},
+			"drain":         {"ahoy_jobs_drain", TypeInt},
+			"count":         {"ahoy_jobs_count", TypeInt},
+			"cancel":        {"ahoy_jobs_cancel", TypeVoid},
+			"stop":          {"ahoy_jobs_stop", TypeVoid},
+			"submit":        {"ahoy_jobs_submit", CStructType("job", "struct AhoyJob*")},
+			"parloop":       {"ahoy_parloop", TypeVoid},
+			"parloop_retry": {"ahoy_parloop_retry", TypeBool},
 		}
 		if mapped, ok := external[node.Value]; ok {
 			lowered := make([]*Expr, 0, len(callArgs))

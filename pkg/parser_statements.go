@@ -1891,9 +1891,14 @@ func (p *Parser) parseLoop() *ASTNode {
 		startExpr := p.parseExpression()
 
 		if p.current().Type == TOKEN_TO {
-			// loop i:start to end
+			// loop i:start to end [step s]
 			p.advance() // consume 'to'
 			endExpr := p.parseExpression()
+			var stepExpr *ASTNode
+			if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "step" {
+				p.advance()
+				stepExpr = p.parseExpression()
+			}
 
 			// Only accept 'do'
 			if p.current().Type == TOKEN_DO {
@@ -1933,9 +1938,13 @@ func (p *Parser) parseLoop() *ASTNode {
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
 			})
+			children := []*ASTNode{loopVarNode, startExpr, endExpr, body}
+			if stepExpr != nil {
+				children = append(children, stepExpr)
+			}
 			return p.newNode(ASTNode{
 				Type:     NODE_FOR_RANGE_LOOP,
-				Children: []*ASTNode{loopVarNode, startExpr, endExpr, body},
+				Children: children,
 				Line:     startLine,
 			})
 		} else if p.current().Type == TOKEN_TILL {
@@ -2064,6 +2073,11 @@ func (p *Parser) parseLoop() *ASTNode {
 		p.recordError("`loop i to` needs an explicit start; write `loop i:0 to` instead")
 		p.advance() // consume 'to'
 		endExpr := p.parseExpression()
+		var stepExpr *ASTNode
+		if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "step" {
+			p.advance()
+			stepExpr = p.parseExpression()
+		}
 
 		// Only accept 'do'
 		if p.current().Type == TOKEN_DO {
@@ -2088,9 +2102,13 @@ func (p *Parser) parseLoop() *ASTNode {
 
 		loopVarNode := p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: loopVar.Value})
 		zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
+		children := []*ASTNode{loopVarNode, zeroNode, endExpr, body}
+		if stepExpr != nil {
+			children = append(children, stepExpr)
+		}
 		return p.newNode(ASTNode{
 			Type:     NODE_FOR_RANGE_LOOP,
-			Children: []*ASTNode{loopVarNode, zeroNode, endExpr, body},
+			Children: children,
 		})
 	} else if p.current().Type == TOKEN_TO && loopVar == nil {
 		// loop to end (no variable, starts at 0)

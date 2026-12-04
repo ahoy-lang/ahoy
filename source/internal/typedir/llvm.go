@@ -1135,6 +1135,9 @@ func (g *llvmGen) forIn(s *Stmt) error {
 }
 
 func (g *llvmGen) forRange(s *Stmt) error {
+	if s.Step != nil {
+		return g.unsupported(s.Position, "stepped range loop (llvm backend)")
+	}
 	lt, err := llvmType(s.Type)
 	if err != nil {
 		return &Error{Pos: s.Position, Msg: err.Error()}

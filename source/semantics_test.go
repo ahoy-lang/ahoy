@@ -363,7 +363,7 @@ $
 	wantError(t, msgs, "'infer' is not allowed")
 }
 
-func TestNestedCallArgumentIsReported(t *testing.T) {
+func TestNestedCallArgumentIsAllowed(t *testing.T) {
 	msgs := diagnosticsFor(`program p
 @ g |n:int| int do
 	return n
@@ -373,7 +373,7 @@ $
 	print(a)
 $
 `)
-	wantError(t, msgs, "is not allowed as an argument")
+	wantNoError(t, msgs, "is not allowed as an argument")
 }
 
 // A cast is not a call, so int(x)/float(x)/char(x)/string(x) stay legal as an

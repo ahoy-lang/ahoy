@@ -114,6 +114,12 @@ var FreshStringMethods = map[string]bool{
 	"camel_case": true, "snake_case": true, "pascal_case": true, "kebab_case": true,
 	"get_file": true, "dup": true, "dupe": true,
 	"prefix": true, "byte_slice": true, "insert_at": true, "delete_range": true,
+	// dict.get returns a fresh heap copy of the value/default so callers can
+	// treat it like the other fresh-string methods.
+	"get": true,
+	// Array pop/pick duplicate the returned string so the array retains or
+	// releases its own slot independently of the caller.
+	"pop": true, "pick": true,
 }
 
 // isHeapTrackedType reports whether a type string denotes heap-owned data

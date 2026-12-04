@@ -182,6 +182,12 @@ write a loop instead.
 the dedicated `error` type with `null` for ok — the `(T, error)` convention
 every fallible function should follow. See `docs/ERROR_HANDLING.md`.
 
+The JSON reader is bounded (64 MiB input, 64 nested containers), decodes
+string escapes including `\uXXXX`, rejects trailing data and malformed
+syntax, and returns the diagnostic through the error slot. `write_json`
+serialises the complete tree with escaped keys/strings and returns `null` on
+success; the old placeholder that returned "Not implemented yet" is gone.
+
 ## Command line
 
 The generated C `main` has the normal signature, and copies its arguments

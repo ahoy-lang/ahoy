@@ -86,13 +86,22 @@ type ASTNode struct {
 	Children     []*ASTNode
 	DataType     string
 	Line         int
-	Column       int         // Column position in source
-	File         string      // Source file; set on top-level nodes only (see stampNodeFiles)
-	DefaultValue *ASTNode    // For default parameter values
-	Method       *MethodInfo // Non-nil for method/associated function declarations
-	IsMutable    bool        // For enum members marked as mutable
-	IsStatic     bool        // For struct fields prefixed with # (static/shared)
-	IsConst      bool        // For struct fields in SCREAMING_SNAKE_CASE (immutable)
+	Column       int      // Column position in source
+	File         string   // Source file; set on top-level nodes only (see stampNodeFiles)
+	DefaultValue *ASTNode // For default parameter values
+	// Generic bookkeeping: one string per node (params and function return),
+	// plus a bool so codegen can skip specialisation when unnecessary.
+	Method      *MethodInfo // Non-nil for method/associated function declarations
+	GenericVar  string      // declared type variable name, e.g. "T"
+	HasGenerics bool        // function declares implicit or named generic parameters
+	// GenericMeta is the gob-visible encoding of the generic parameter list.
+	// ASTNodeExtra is unexported and therefore not serialized by the file
+	// cache; without this a cached generic declaration would decode with no
+	// type parameters and silently skip monomorphization.
+	GenericMeta string
+	IsMutable   bool // For enum members marked as mutable
+	IsStatic    bool // For struct fields prefixed with # (static/shared)
+	IsConst     bool // For struct fields in SCREAMING_SNAKE_CASE (immutable)
 	// IsSumConstructor marks the object literal generated inside a sum
 	// variant constructor. User-written literals of a sum payload struct are
 	// rejected: they could pair a tag with the wrong payload.
@@ -117,15 +126,17 @@ type WhenArm struct {
 }
 
 type ASTNodeExtra struct {
-	RecvType      string   // Method call receiver type recorded at parse time
-	EnumType      string   // Enum element type (int, string, color, ...)
-	Bindings      []string // Payload names bound by `on .VARIANT(a, b):`
-	ReturnStruct  string   // Generated struct for a multi-return contract method
-	DefaultFunc   *ASTNode // Contract default implementation free function
-	Condition     *ASTNode // Parsed condition of the first `#when` arm
-	WhenArms      []*WhenArm
-	ElseBody      *ASTNode
-	GroupedScalar bool // Grouped local declaration filled names from one scalar initializer
+	GenericVars        []string            // Generic type parameters on a function or struct (T, U)
+	GenericConstraints map[string][]string // Optional allowed-type sets per generic parameter
+	RecvType           string              // Method call receiver type recorded at parse time
+	EnumType           string              // Enum element type (int, string, color, ...)
+	Bindings           []string            // Payload names bound by `on .VARIANT(a, b):`
+	ReturnStruct       string              // Generated struct for a multi-return contract method
+	DefaultFunc        *ASTNode            // Contract default implementation free function
+	Condition          *ASTNode            // Parsed condition of the first `#when` arm
+	WhenArms           []*WhenArm
+	ElseBody           *ASTNode
+	GroupedScalar      bool // Grouped local declaration filled names from one scalar initializer
 }
 
 // IsGroupedScalar reports whether a grouped local declaration used one scalar
@@ -154,6 +165,104 @@ func (n *ASTNode) ensureExtra() *ASTNodeExtra {
 		n.extra = &ASTNodeExtra{}
 	}
 	return n.extra
+}
+
+// EnsureOwnExtra replaces a shared extra record with a private copy. Parser
+// nodes and monomorphized clones must not share generic metadata: clearing a
+// clone's parameters would otherwise clear its declaration's parameters.
+func (n *ASTNode) EnsureOwnExtra() {
+	if n == nil || n.extra == nil {
+		return
+	}
+	e := *n.extra
+	if n.extra.GenericVars != nil {
+		e.GenericVars = append([]string(nil), n.extra.GenericVars...)
+	}
+	if n.extra.GenericConstraints != nil {
+		e.GenericConstraints = make(map[string][]string, len(n.extra.GenericConstraints))
+		for k, v := range n.extra.GenericConstraints {
+			e.GenericConstraints[k] = append([]string(nil), v...)
+		}
+	}
+	n.extra = &e
+}
+
+// GenericParams returns the declared generic type parameter names. The
+// parser keeps a fast copy in extra; a cache-decoded node only has the
+// exported GenericMeta encoding, so decode it on demand.
+func (n *ASTNode) GenericParams() []string {
+	if n == nil {
+		return nil
+	}
+	if n.extra != nil && len(n.extra.GenericVars) > 0 {
+		return n.extra.GenericVars
+	}
+	vars, _ := decodeGenericMeta(n.GenericMeta)
+	return vars
+}
+
+// GenericConstraints returns the allowed concrete types per generic parameter.
+func (n *ASTNode) GenericConstraints() map[string][]string {
+	if n == nil {
+		return nil
+	}
+	if n.extra != nil && n.extra.GenericConstraints != nil {
+		return n.extra.GenericConstraints
+	}
+	_, cons := decodeGenericMeta(n.GenericMeta)
+	return cons
+}
+
+// SetGenericParams records the generic parameters and their constraints.
+func (n *ASTNode) SetGenericParams(vars []string, constraints map[string][]string) {
+	if n == nil {
+		return
+	}
+	if len(vars) == 0 && len(constraints) == 0 {
+		n.GenericMeta = ""
+		if n.extra != nil {
+			n.extra.GenericVars = nil
+			n.extra.GenericConstraints = nil
+		}
+		return
+	}
+	e := n.ensureExtra()
+	e.GenericVars = vars
+	e.GenericConstraints = constraints
+	var b strings.Builder
+	for i, v := range vars {
+		if i > 0 {
+			b.WriteByte('\x1f')
+		}
+		b.WriteString(v)
+		if allowed := constraints[v]; len(allowed) > 0 {
+			b.WriteByte(':')
+			b.WriteString(strings.Join(allowed, "\x1e"))
+		}
+	}
+	n.GenericMeta = b.String()
+}
+
+func decodeGenericMeta(meta string) ([]string, map[string][]string) {
+	if meta == "" {
+		return nil, nil
+	}
+	var vars []string
+	cons := map[string][]string{}
+	for _, part := range strings.Split(meta, "\x1f") {
+		name, allowed, has := strings.Cut(part, ":")
+		if name == "" {
+			continue
+		}
+		vars = append(vars, name)
+		if has && allowed != "" {
+			cons[name] = strings.Split(allowed, "\x1e")
+		}
+	}
+	if len(cons) == 0 {
+		cons = nil
+	}
+	return vars, cons
 }
 
 // RecvType reports the method receiver type recorded at parse time.
@@ -483,6 +592,8 @@ type Parser struct {
 	globalVars          map[string]int                 // Top-level declarations, visible inside function bodies
 	programNames        map[string]bool                // names declared by sibling files (program lint)
 	functionScopeStack  []map[string]string            // Stack of function scopes for conditional blocks
+	genericVars         []map[string]bool              // Stack of declared generic type variables per function
+	genericConstraints  []map[string][]string          // Constraints parallel to genericVars
 	structs             map[string]*StructDefinition   // Track struct definitions
 	soaStructs          map[string]bool                // struct:soa containers (name -> true)
 	contracts           map[string]*ContractDefinition // contract name -> method set
@@ -1340,6 +1451,37 @@ func (p *Parser) inferType(node *ASTNode) string {
 	}
 }
 
+// splitGenericTypeSpelling splits Box[int,string] into ("Box", ["int","string"]).
+func splitGenericTypeSpelling(t string) (string, []string) {
+	t = strings.TrimSpace(t)
+	open := strings.IndexByte(t, '[')
+	if open <= 0 || !strings.HasSuffix(t, "]") {
+		return t, nil
+	}
+	inner := t[open+1 : len(t)-1]
+	var args []string
+	start, depth := 0, 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '[', '<':
+			depth++
+		case ']', '>':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if v := strings.TrimSpace(inner[start:]); v != "" {
+		args = append(args, v)
+	}
+	return t[:open], args
+}
+
 // checkTypeCompatibility checks if a value type is compatible with expected type
 // isLiteralNode reports whether n is a literal value (number, string,
 // boolean, char) as opposed to a computed expression. F-strings do not
@@ -1406,6 +1548,19 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 	if (expectedType == "string" && (actualType == "char*" || actualType == "const char*")) ||
 		(actualType == "string" && (expectedType == "char*" || expectedType == "const char*")) {
 		return true
+	}
+
+	// Generic struct annotations (`Box[int]`) accept the generic constructor
+	// spelling (`Box`) at the construction site. Two explicit instantiations
+	// must still agree on their concrete arguments.
+	normStruct := func(t string) string { return strings.TrimPrefix(t, "struct:") }
+	eBase, eArgs := splitGenericTypeSpelling(normStruct(expectedType))
+	aBase, aArgs := splitGenericTypeSpelling(normStruct(actualType))
+	if eBase == aBase && eBase != "" && (len(eArgs) > 0 || len(aArgs) > 0) {
+		if len(eArgs) == 0 || len(aArgs) == 0 {
+			return true
+		}
+		return strings.Join(eArgs, ",") == strings.Join(aArgs, ",")
 	}
 
 	// Allow int to float conversion for assignments and returns. Call

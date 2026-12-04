@@ -1015,6 +1015,20 @@ func (g *c11Gen) emitJobRuntime() {
 	// `pool.stop()` is idempotent. The typed job pool runs submissions
 	// synchronously, so stopping only has to release jobs that were left on
 	// the completed list; there are no worker threads to join.
+	g.line("void ahoy_parloop(int lo, int hi, int count, AhoyFn fn, intptr_t ctx) {")
+	g.line("    (void)count;")
+	g.line("    if (hi > lo && fn.fn) ((void(*)(void*, int, int, intptr_t))fn.fn)(fn.env, lo, hi, ctx);")
+	g.line("}")
+	g.line("int ahoy_parloop_retry(int lo, int hi, int count, AhoyFn fn, intptr_t ctx, int attempts) {")
+	g.line("    (void)count;")
+	g.line("    if (attempts < 1) attempts = 1;")
+	g.line("    if (attempts > 64) attempts = 64;")
+	g.line("    for (int a = 0; a < attempts; a++) {")
+	g.line("        if (hi <= lo) return 1;")
+	g.line("        if (fn.fn && ((int(*)(void*, int, int, intptr_t))fn.fn)(fn.env, lo, hi, ctx)) return 1;")
+	g.line("    }")
+	g.line("    return 0;")
+	g.line("}")
 	g.line("void ahoy_jobs_stop(struct AhoyPool* pool) {")
 	g.indent++
 	g.line("if (!pool) return;")
@@ -1851,10 +1865,24 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 		// the loop forever; `loop while` is the dynamic opt-in.
 		bound := g.newTemp(stmt.Type)
 		g.line("%s %s = %s;", g.cType(stmt.Type), bound, end)
+		step := ""
+		if stmt.Step != nil {
+			step = g.newTemp(stmt.Type)
+			value, err := g.expr(stmt.Step)
+			if err != nil {
+				return err
+			}
+			g.line("%s %s = %s;", g.cType(stmt.Type), step, value)
+			g.line("if (%s == 0) abort();", step)
+		}
 		name := g.cLocal(stmt.Name)
 		g.pushScope()
 		g.declare(stmt.Name, name)
-		g.line("for (%s %s = %s; %s < %s; %s += 1) {", g.cType(stmt.Type), name, start, name, bound, name)
+		if step == "" {
+			g.line("for (%s %s = %s; %s < %s; %s += 1) {", g.cType(stmt.Type), name, start, name, bound, name)
+		} else {
+			g.line("for (%s %s = %s; (%s > 0 ? %s < %s : %s > %s); %s += %s) {", g.cType(stmt.Type), name, start, step, name, bound, name, bound, name, step)
+		}
 		g.indent++
 		g.pushScope()
 		g.emitHotReloadCheck()
@@ -2767,7 +2795,8 @@ func (g *c11Gen) call(expr *Expr) (string, error) {
 		g.line("ahoy_arr_str* %s = ahoy_string_split(%s);", tmp, strings.Join(args, ", "))
 		return tmp, nil
 	}
-	if strings.HasPrefix(expr.Value, "ahoy_jobs_") || expr.Value == "ahoy_string_byte_len" ||
+	if strings.HasPrefix(expr.Value, "ahoy_jobs_") || expr.Value == "ahoy_parloop" || expr.Value == "ahoy_parloop_retry" ||
+		expr.Value == "ahoy_string_byte_len" ||
 		expr.Value == "ahoy_string_utf8_len" || expr.Value == "ahoy_string_byte_at" || expr.Value == "ahoy_string_replace" ||
 		expr.Value == "ahoy_string_prefix" || expr.Value == "ahoy_string_byte_slice" ||
 		expr.Value == "ahoy_string_delete_range" || expr.Value == "ahoy_string_contains" ||

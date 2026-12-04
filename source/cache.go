@@ -135,7 +135,10 @@ type CacheData struct {
 // PackageFile.SemanticErrors: without this, an existing v1 cache would decode
 // with empty diagnostics and silently skip semantic validation.
 // v3 added the whole-program Validation cache.
-const cacheFormatVersion = 3
+// v4 added the generic-function AST fields (HasGenerics/GenericVar); without
+// the bump an older cached AST would decode them as zero and generic calls
+// would skip monomorphization.
+const cacheFormatVersion = 4
 
 // getCacheFileName returns the cache file name for the current program
 func (bc *BuildCache) getCacheFileName() string {
@@ -228,7 +231,13 @@ func (bc *BuildCache) IsFileChanged(filePath string) bool {
 		return true
 	}
 
+	// Files is written by CacheFile under bc.mu; directory loads call this on
+	// several goroutines, so the lookup must take the same lock. Without it a
+	// concurrent -cache build can panic with "concurrent map read and map
+	// write" or silently read a torn map.
+	bc.mu.RLock()
 	cached, exists := bc.Files[absPath]
+	bc.mu.RUnlock()
 	if !exists {
 		return true
 	}

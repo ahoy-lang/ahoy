@@ -1360,6 +1360,9 @@ func (g *wasmGen) stmts(list []Stmt) error {
 }
 
 func (g *wasmGen) forRange(s *Stmt) error {
+	if s.Step != nil {
+		return g.unsupported(s.Position, "stepped range loop (wasm backend)")
+	}
 	idx, ok := g.localIndex[s]
 	if !ok {
 		return g.unsupported(s.Position, "range loop local")

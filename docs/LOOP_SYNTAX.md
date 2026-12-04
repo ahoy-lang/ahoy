@@ -158,3 +158,22 @@ Format specifiers are automatically determined based on variable type:
 
 ### Test Coverage
 See `test/input/new_loop_syntax_test.ahoy` for working examples.
+
+## Step
+
+Range loops accept an optional `step` after the end bound. It is evaluated once,
+like the upper bound, and may be negative:
+
+```ahoy
+loop i:0 to 10 step 2 do
+    print(i)          ? 0, 2, 4, 6, 8
+$
+
+loop j:10 to 0 step -3 do
+    print(j)          ? 10, 7, 4, 1
+$
+```
+
+A zero step is a runtime error instead of an infinite loop. A stepped loop
+keeps per-element bounds checks; the whole-range guard optimization is only
+used for the default `+1` stride.

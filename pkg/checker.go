@@ -2617,25 +2617,14 @@ func (c *checker) checkCall(node *ASTNode) {
 	}
 }
 
-// rejectNestedCall reports a call used as another call's argument. The parser
-// can make sense of `print(len(items))`, but the nested pipes are easy to
-// misread, so the result has to be named first: tmp: len(items) then print(tmp).
-//
-// A cast is not a call: int(x), float(x), char(x) and string(x) are type
-// conversions. They stay readable inline, so `draw_rectangle(..., int(w * p), ...)`
-// is legal; only a call to a function is rejected.
+// rejectNestedCall is kept as a no-op for compatibility with older tooling.
+// The `f(g(x))` restriction came from the old `f|...|` pipe-call spelling;
+// with `f(...)` parentheses, nested calls and method chains are unambiguous.
+// Casts have never been calls. Higher-order values are still rejected by the
+// function-reference checks, not here.
 func (c *checker) rejectNestedCall(arg *ASTNode, outer string) {
-	if arg == nil {
-		return
-	}
-	if arg.Type == NODE_CALL && isCastName(arg.Value) {
-		return
-	}
-	if arg.Type != NODE_CALL && arg.Type != NODE_METHOD_CALL {
-		return
-	}
-	c.errorAt(arg, "Function call '%s' is not allowed as an argument to '%s'; assign it to a variable first, then pass that variable",
-		arg.Value, outer)
+	_ = arg
+	_ = outer
 }
 
 // isCastName reports whether a call-shaped node with this callee is one of the
@@ -3296,6 +3285,13 @@ func (c *checker) checkMethodDeclaration(node *ASTNode) {
 	if c.isTypeName(t) {
 		return
 	}
+	// Generic receiver: the base struct is declared now; its concrete
+	// specializations are created by codegen and share this method body.
+	if open := strings.IndexByte(t, '['); open > 0 {
+		if def := c.p.structs[t[:open]]; def != nil {
+			return
+		}
+	}
 	switch t {
 	case "int", "float", "string", "char", "bool", "any", "pool", "job":
 		return
@@ -3541,6 +3537,15 @@ func (c *checker) resolveMethodCall(call *ASTNode) (string, bool, bool, bool) {
 	recvType = strings.TrimSuffix(recvType, "*")
 	if e, ok := c.methods[recvType][method]; ok && !e.Info.Associated {
 		return MangleMethodName(recvType, method), true, e.Info.Pointer, true
+	}
+	// A concrete generic receiver (Box[string]) resolves to the method
+	// declared on the generic base (Box[T]); codegen clones the body for the
+	// concrete tuple before emitting C.
+	if open := strings.IndexByte(recvType, '['); open > 0 {
+		base := recvType[:open]
+		if e, ok := c.methods[base][method]; ok && !e.Info.Associated {
+			return MangleMethodName(base, method), true, e.Info.Pointer, true
+		}
 	}
 	return "", false, false, false
 }

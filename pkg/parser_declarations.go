@@ -357,6 +357,16 @@ type groupedParamGroup struct {
 	defaults []*ASTNode
 }
 
+// normalizeGenericType maps an identifier that names a declared function-level
+// type variable (e.g. T in `@ f[T]`) onto the internal generic marker, keeping
+// the variable name so the specializer can group repeated uses.
+func (p *Parser) normalizeGenericType(t string) (string, string) {
+	if len(p.genericVars) > 0 && p.genericVars[len(p.genericVars)-1][t] {
+		return "generic", t
+	}
+	return t, ""
+}
+
 // parseGroupedParams parses a shared-type parameter group inside a function
 // or contract signature. There is exactly one spelling:
 //
@@ -554,6 +564,22 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		Method: method,
 	})
 
+	// Optional function-level generic type parameters: @ name[T, U] |...|
+	if p.current().Type == TOKEN_LBRACKET {
+		names, constraints := p.parseGenericParamList()
+		vars := map[string]bool{}
+		for _, name := range names {
+			vars[name] = true
+		}
+		fn.SetGenericParams(names, constraints)
+		p.genericVars = append(p.genericVars, vars)
+		p.genericConstraints = append(p.genericConstraints, constraints)
+		defer func() {
+			p.genericVars = p.genericVars[:len(p.genericVars)-1]
+			p.genericConstraints = p.genericConstraints[:len(p.genericConstraints)-1]
+		}()
+	}
+
 	p.expect(TOKEN_PIPE)
 	// While the parameter list is open, `|` closes the signature rather than
 	// acting as bitwise-or (a default value may still contain other operators).
@@ -600,10 +626,12 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 					}
 					reportedDefaultOrder = true
 				}
+				paramType, genericVar := p.normalizeGenericType(group.typ)
 				param := p.newNode(ASTNode{
 					Type:         NODE_IDENTIFIER,
 					Value:        groupName.Value,
-					DataType:     group.typ,
+					DataType:     paramType,
+					GenericVar:   genericVar,
 					DefaultValue: defaultValue,
 					Line:         groupName.Line,
 					Column:       groupName.Column,
@@ -661,10 +689,9 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 				ownPrefix = "own "
 				p.advance()
 			}
-			// Type is required. Untyped parameters used to mean `any` and
-			// triggered a whole-program call-site inference pass; that made
-			// every compile pay for a feature almost no real code used.
-			// `:any` remains as the explicit opt-in to generic handling.
+			// A missing or unrecognised type is an implicit generic
+			// parameter: the concrete type is inferred at each call site and
+			// the backend emits one specialised copy per type tuple.
 			if p.isTypeToken(p.current().Type) {
 				// Parse complex types like array[int] or dict<string,int>
 				paramType = p.parseComplexReturnType()
@@ -672,16 +699,13 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 					paramType = ownPrefix + paramType
 				}
 			} else {
-				p.recordErrorAtLine(fmt.Sprintf("Parameter '%s' must have an explicit type (write ': any' if you really want an untyped/generic parameter)", paramName.Value), paramName.Line)
-				paramType = "any"
+				paramType = "generic"
 				if ownPrefix != "" {
-					// `own` without a type means own any.
-					paramType = "own any"
+					paramType = "own generic"
 				}
 			}
 		} else {
-			p.recordErrorAtLine(fmt.Sprintf("Parameter '%s' must have an explicit type (write ': any' if you really want an untyped/generic parameter)", paramName.Value), paramName.Line)
-			paramType = "any"
+			paramType = "generic"
 		}
 
 		// Check for default value (= expression)
@@ -704,10 +728,12 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			}
 		}
 
+		paramType, genericVar := p.normalizeGenericType(paramType)
 		param := p.newNode(ASTNode{
 			Type:         NODE_IDENTIFIER,
 			Value:        paramName.Value,
 			DataType:     paramType,
+			GenericVar:   genericVar,
 			DefaultValue: defaultValue,
 			Line:         paramName.Line,
 			Column:       paramName.Column,
@@ -754,6 +780,16 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	p.expect(TOKEN_PIPE)
 	p.inSignature = false
 
+	// Remember at parse time that this function needs monomorphization. The
+	// backend can then skip the whole specialisation pass when a program has
+	// no generic functions, instead of walking the AST just to find out.
+	for _, param := range params.Children {
+		if strings.HasPrefix(param.DataType, "generic") {
+			fn.HasGenerics = true
+			break
+		}
+	}
+
 	// Go-style receiver: it becomes parameter zero, so the body, the scope
 	// tracking and the signature registration below all treat it like any
 	// other parameter.
@@ -785,7 +821,18 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		// LSP, the multi-return checks and every caller want to know exactly what
 		// a function returns.
 		if p.current().Type == TOKEN_INFER {
-			p.recordError("Return type must be explicit: 'infer' is not allowed; write the type (e.g. int, string, void)")
+			// A generic function is specialised per call site, so its return
+			// type can be inferred from each concrete body.
+			hasGenericParam := false
+			for _, param := range params.Children {
+				if strings.HasPrefix(param.DataType, "generic") {
+					hasGenericParam = true
+					break
+				}
+			}
+			if !hasGenericParam {
+				p.recordError("Return type must be explicit: 'infer' is not allowed; write the type (e.g. int, string, void)")
+			}
 			returnType = "infer"
 			p.advance()
 		} else if p.current().Type == TOKEN_VOID {
@@ -797,6 +844,13 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 
 			// Join multiple return types with comma
 			if len(returnTypes) > 0 {
+				for i, rt := range returnTypes {
+					normalized, gv := p.normalizeGenericType(rt)
+					if gv != "" {
+						returnTypes[i] = normalized
+						fn.GenericVar = gv
+					}
+				}
 				returnType = strings.Join(returnTypes, ",")
 				returnTypesArray = returnTypes
 			}
@@ -2006,6 +2060,9 @@ func (p *Parser) parseStructFieldType() (string, bool) {
 		default:
 			fieldType = p.current().Value
 			p.advance()
+			if p.current().Type == TOKEN_LBRACKET {
+				fieldType = p.parseGenericTypeSuffix(fieldType)
+			}
 		}
 	case TOKEN_INT_TYPE, TOKEN_FLOAT_TYPE, TOKEN_STRING_TYPE,
 		TOKEN_BOOL_TYPE, TOKEN_CHAR_TYPE, TOKEN_ANY_TYPE:
@@ -2033,12 +2090,19 @@ func (p *Parser) missingStructFieldType(name Token) {
 	panic(msg + fmt.Sprintf(" (line %d)", name.Line))
 }
 
+// skipGroupedFieldWhitespace crosses wrapped indentation inside a multi-line
+// grouped field such as (a, b,
+//
+//	c): T.
+func (p *Parser) skipGroupedFieldWhitespace() {
+	for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_INDENT || p.current().Type == TOKEN_DEDENT || p.current().Type == TOKEN_SEMICOLON {
+		p.advance()
+	}
+}
+
 // parseGroupedStructFields parses a shared-type field group inside a struct
 // body and expands it into one ordinary field node per name. Defaults may be
-// per-name (`(a = 1, b, c = 2): T`) and/or one scalar base after the type
-// (`(a, b, c = 2): T = 3`). The expansion keeps field order and lets
-// struct:soa, nested types and codegen see the same AST shape as separately
-// written fields.
+// per-name ((a = 1, b, c = 2): T) and/or one scalar base after the type.
 func (p *Parser) parseGroupedStructFields() []*ASTNode {
 	startLine := p.current().Line
 	p.advance() // (
@@ -2048,7 +2112,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 	var perName []*ASTNode
 
 	for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
-		p.skipNewlines()
+		p.skipGroupedFieldWhitespace()
 		if p.current().Type == TOKEN_RPAREN {
 			break
 		}
@@ -2059,7 +2123,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 		if p.current().Type == TOKEN_HASH {
 			isStatic = true
 			p.advance()
-			p.skipNewlines()
+			p.skipGroupedFieldWhitespace()
 		}
 		if p.current().Type != TOKEN_IDENTIFIER {
 			msg := fmt.Sprintf("Expected a struct field name inside the group at line %d", p.current().Line)
@@ -2075,11 +2139,11 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 		names = append(names, p.current())
 		statics = append(statics, isStatic)
 		p.advance()
-		p.skipNewlines()
+		p.skipGroupedFieldWhitespace()
 
 		if p.current().Type == TOKEN_EQUALS {
 			p.advance() // =
-			p.skipNewlines()
+			p.skipGroupedFieldWhitespace()
 			value := p.parseExpression()
 			if value == nil {
 				msg := fmt.Sprintf("Expected a default value for '%s' at line %d", names[len(names)-1].Value, names[len(names)-1].Line)
@@ -2090,7 +2154,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 				}
 			}
 			perName = append(perName, value)
-			p.skipNewlines()
+			p.skipGroupedFieldWhitespace()
 		} else {
 			perName = append(perName, nil)
 		}
@@ -2119,7 +2183,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 		panic(msg)
 	}
 	p.advance()
-	p.skipNewlines()
+	p.skipGroupedFieldWhitespace()
 	if p.current().Type != TOKEN_ASSIGN {
 		msg := fmt.Sprintf("Expected ':' after grouped struct fields at line %d", startLine)
 		if p.LintMode {
@@ -2129,7 +2193,7 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 		panic(msg)
 	}
 	p.advance() // :
-	p.skipNewlines()
+	p.skipGroupedFieldWhitespace()
 
 	fieldType, ok := p.parseStructFieldType()
 	if !ok {
@@ -2141,12 +2205,12 @@ func (p *Parser) parseGroupedStructFields() []*ASTNode {
 			panic(msg)
 		}
 	}
-	p.skipNewlines()
+	p.skipGroupedFieldWhitespace()
 
 	var scalarDefault *ASTNode
 	if p.current().Type == TOKEN_EQUALS {
 		p.advance() // =
-		p.skipNewlines()
+		p.skipGroupedFieldWhitespace()
 		if p.current().Type == TOKEN_LPAREN {
 			p.groupedTupleDefaultError(startLine, "struct fields")
 		} else {
@@ -2398,6 +2462,11 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 	} else {
 		name = p.expectDefName("struct")
 	}
+	var genericVars []string
+	var genericConstraints map[string][]string
+	if p.current().Type == TOKEN_LBRACKET {
+		genericVars, genericConstraints = p.parseGenericParamList()
+	}
 	p.expect(TOKEN_ASSIGN)
 
 	// Check if this is a one-line struct (no newline after colon)
@@ -2415,6 +2484,9 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 		Value: name.Value,
 		Line:  name.Line,
 	})
+	if len(genericVars) > 0 {
+		struc.SetGenericParams(genericVars, genericConstraints)
+	}
 
 	// Parse struct fields
 	// A comment line is emitted as a NEWLINE token, and the loop condition below
@@ -2585,6 +2657,9 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 									p.current().Type == TOKEN_STRING_TYPE ||
 									p.current().Type == TOKEN_BOOL_TYPE {
 									p.advance()
+									if p.current().Type == TOKEN_LBRACKET {
+										fieldType = p.parseGenericTypeSuffix(fieldType)
+									}
 								}
 								fieldType = p.parsePointerSuffix(fieldType)
 							}
@@ -2712,6 +2787,9 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 						p.current().Type == TOKEN_BOOL_TYPE ||
 						p.current().Type == TOKEN_CHAR_TYPE {
 						p.advance()
+						if p.current().Type == TOKEN_LBRACKET {
+							fieldType = p.parseGenericTypeSuffix(fieldType)
+						}
 					}
 					fieldType = p.parsePointerSuffix(fieldType)
 				}

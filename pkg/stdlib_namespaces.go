@@ -47,6 +47,11 @@ var stdlibNamespaceFunctions = map[string]map[string]string{
 		// command line (captured from the generated C main)
 		"argc": "argc", "argv": "argv",
 	},
+	"stats": {
+		"mean": "stats_mean", "avg": "stats_mean",
+		"median": "stats_median", "mode": "stats_mode",
+		"head": "stats_head",
+	},
 	"rand": {
 		"int": "rand", "rand_int": "rand", "range": "rand_range",
 		"i": "randi", "f": "randf",
@@ -145,7 +150,7 @@ func StdlibNamespaceMembers(ns string) map[string]string {
 
 // StdlibNamespaces lists the namespaces in a stable order for tooling.
 func StdlibNamespaces() []string {
-	return []string{"math", "time", "file", "os", "rand", "arena", "flags", "std"}
+	return []string{"math", "time", "file", "os", "stats", "rand", "arena", "flags", "std"}
 }
 
 // StdlibNamespaceFromNode reconstructs a dotted namespace path from an

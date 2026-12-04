@@ -47,6 +47,13 @@ type fastRunFlags struct {
 	TypedIR      bool
 	// TypedIRBackend separates cached executables for c11/llvm-ir/wasm/sea.
 	TypedIRBackend string
+	// Call is the -call entry point. It changes the generated program just as
+	// much as a source edit, so it belongs in the cache identity.
+	Call string
+	// DebugInfo changes the linked binary (DWARF), not the generated C.
+	DebugInfo bool
+	// CheckedArith changes the emitted C (overflow/div-zero traps).
+	CheckedArith bool
 }
 
 func (f fastRunFlags) eligible() bool {
@@ -77,6 +84,9 @@ type fastRunManifest struct {
 	TokenPass      bool               `json:"token_pass"`
 	TypedIR        bool               `json:"typed_ir"`
 	TypedIRBackend string             `json:"typed_ir_backend"`
+	Call           string             `json:"call"`
+	DebugInfo      bool               `json:"debug_info"`
+	CheckedArith   bool               `json:"checked_arith"`
 	Files          []fastRunFileStamp `json:"files"`
 	Dirs           []fastRunDirStamp  `json:"dirs"`
 }
@@ -96,9 +106,13 @@ func fastRunCacheKey(f fastRunFlags) string {
 		b.WriteString(d)
 		b.WriteByte('\x00')
 	}
-	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t;typed_ir=%t;typed_backend=%s",
+	fmt.Fprintf(&b, "\x00flags:single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;bounds=%t;arena_debug=%t;fast=%t;nocrash=%t;nosem=%t;strict=%t;release=%t;sea=%t;token=%t;typed_ir=%t;typed_backend=%s;checked_arith=%t;debug_info=%t",
 		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, inlineArraySlot, fstringLegacy,
-		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea, f.TokenPass, f.TypedIR, f.TypedIRBackend)
+		!noBoundsChecks, f.ShowLeaks, f.Fast, f.NoCrashLines, f.NoSemantics, f.Strict, f.Release, f.Sea, f.TokenPass, f.TypedIR, f.TypedIRBackend, f.CheckedArith, f.DebugInfo)
+	b.WriteString("\x00call:")
+	b.WriteString(f.Call)
+	b.WriteString("\x00edition:")
+	b.WriteString(currentEdition)
 	b.WriteString("\x00outdir:")
 	b.WriteString(f.OutputDir)
 	b.WriteString("\x00sea_sp:")
@@ -181,7 +195,8 @@ func runFastCachedBuild(f fastRunFlags) (int, bool) {
 	}
 	if manifest.SourceFile != f.SourceFile || manifest.OutputName != f.OutputName ||
 		manifest.OutputDir != f.OutputDir || manifest.TokenPass != f.TokenPass || manifest.TypedIR != f.TypedIR ||
-		manifest.TypedIRBackend != f.TypedIRBackend {
+		manifest.TypedIRBackend != f.TypedIRBackend || manifest.Call != f.Call ||
+		manifest.DebugInfo != f.DebugInfo || manifest.CheckedArith != f.CheckedArith {
 		return 0, false
 	}
 	if !fastRunStampsMatch(manifest.Files) || !fastRunDirsMatch(manifest.Dirs) {
@@ -253,13 +268,17 @@ func saveFastRunCache(f fastRunFlags, pkg *Package, imports map[string]*Package,
 		return
 	}
 	manifest := fastRunManifest{
-		SourceFile: f.SourceFile,
-		OutputName: f.OutputName,
-		OutputDir:  f.OutputDir,
-		TokenPass:  f.TokenPass,
-		TypedIR:    f.TypedIR,
-		Files:      files,
-		Dirs:       dirs,
+		SourceFile:     f.SourceFile,
+		OutputName:     f.OutputName,
+		OutputDir:      f.OutputDir,
+		TokenPass:      f.TokenPass,
+		TypedIR:        f.TypedIR,
+		TypedIRBackend: f.TypedIRBackend,
+		Call:           f.Call,
+		DebugInfo:      f.DebugInfo,
+		CheckedArith:   f.CheckedArith,
+		Files:          files,
+		Dirs:           dirs,
 	}
 	data, err := json.Marshal(manifest)
 	if err != nil {

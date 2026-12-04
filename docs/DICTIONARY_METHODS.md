@@ -133,43 +133,53 @@ loop val in vals do
 
 ## Sorting Methods
 
-### `.sort()`
+### `.sort_keys()`
 Sorts the dictionary by keys in ascending order.
 
 **Syntax:**
 ```ahoy
-sorted_dict : my_dict.sort()
+sorted_keys : my_dict.sort_keys()
 ```
 
-**Returns:** `dict` - A new dictionary with keys sorted alphabetically
+**Returns:** `array[string]` - The keys sorted alphabetically
 
 **Example:**
 ```ahoy
 data : {"zebra": 1, "apple": 2, "mango": 3}
-sorted : data.sort()
-keys : sorted.keys()
+sorted_keys : data.sort_keys()
+keys : sorted_keys
 loop key in keys do
     print | key |  ? Output: apple, mango, zebra
 ```
 
 ---
 
-### `.stable_sort()`
-Sorts the dictionary by keys using a stable sorting algorithm. This preserves the relative order of entries with equal keys (though dict keys are unique, this ensures consistent ordering).
+### `.sort_values()`
+Sorts the dictionary by values in ascending order. Numeric values compare
+numerically; strings compare alphabetically. Value types are preserved in the
+returned dictionary.
 
 **Syntax:**
 ```ahoy
-sorted_dict : my_dict.stable_sort()
+sorted_values : my_dict.sort_values()
 ```
 
-**Returns:** `dict` - A new dictionary with keys sorted alphabetically (stable)
+**Returns:** `array` - The values sorted ascending (original value types preserved)
 
-**Example:**
+---
+
+### `.sort_keys_by_value()`
+Returns the dictionary keys ordered by their values (ascending). Reverse the
+result and take the first N to get the keys with the highest values.
+
 ```ahoy
-data : {"c": 3, "a": 1, "b": 2}
-sorted : data.stable_sort()
-? Guaranteed stable ordering
+top: stats.head(counts.sort_keys_by_value().reverse(), 10)
 ```
+
+---
+
+### `.sort()` / `.stable_sort()`
+Deprecated aliases for `.sort_keys()`.
 
 ---
 
@@ -247,8 +257,10 @@ print | users.size() |  ? Output: 0
 | `.has_all(keys)` | `bool` | Check if all keys exist |
 | `.keys()` | `array` | Get all keys |
 | `.values()` | `array` | Get all values |
-| `.sort()` | `dict` | Sort by keys (ascending) |
-| `.stable_sort()` | `dict` | Stable sort by keys |
+| `.sort_keys()` | `array[string]` | Keys sorted ascending |
+| `.sort_values()` | `array` | Values sorted ascending |
+| `.sort_keys_by_value()` | `array[string]` | Keys ordered by value ascending |
+| `.sort()` / `.stable_sort()` | `array[string]` | Deprecated aliases for sort_keys() |
 | `.merge(dict)` | `dict` | Merge two dictionaries |
 
 ---
@@ -300,3 +312,28 @@ print|"People older than 25 ordered by last name:\n"|
 loop person in query_result do
 		print|"%s %s, Age: %d\n", person{"first_name"}, person{"last_name"}, person{"Age"}|
 		? Output: Alice Smith, Age: 30 Charlie Brown, Age: 40
+
+## Value access and deletion
+
+`.get(key, default)` returns the value for `key`, or `default` when the key is
+absent. The key is checked by presence, so a stored `0` is not confused with a
+missing entry:
+
+```ahoy
+d: dict<string,int> = <"zero": 0, "one": 1>
+print(d.get("zero", -1))   ? 0
+print(d.get("missing", -1)) ? -1
+```
+
+`.remove(key)` and its alias `.delete(key)` remove the entry and return `true`
+when it existed. The removed key and any heap-owned string/float value are
+released:
+
+```ahoy
+if d.remove("one") then
+  print("removed")
+$
+```
+
+`has`/`has_all` also use presence rather than the value, so keys whose value is
+`0` or `null` are reported correctly.

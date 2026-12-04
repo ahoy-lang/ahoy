@@ -76,3 +76,27 @@ print(has_bob)  ? Outputs: true
 new_array  : [].fill|-1, 4|
 print(new_array)  ? Outputs: [-1, -1, -1, -1]
 ```
+
+## Value search, sorting by a key, and the recursive printer
+
+`index_of(value)` compares values rather than slots: strings use `strcmp` and
+boxed floats compare numerically. `find(value)` is the value form of `find`;
+when an argument is a lambda it remains the predicate form.
+
+`sort_by(key)` sorts in place using a one-parameter key lambda. The key must be
+numeric or string:
+
+```ahoy
+xs: [3, 1, 2]
+print(xs.sort_by(x do -x))       ? [3, 2, 1]
+
+items: array[Item] = ...
+items.sort_by(it do it.hp)
+```
+
+`print(array)` and `print(dict)` use a recursive, type-aware formatter. It
+prints fixed-width integers at full width, boxed floats, nested arrays,
+dictionaries (including zero values), and applies the same formatting in
+`log`, assertions and f-strings. Bool slots follow the language scalar
+convention (1/0). Empty/circular containers are bounded at 32
+levels.

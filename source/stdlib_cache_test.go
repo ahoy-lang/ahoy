@@ -10,7 +10,7 @@ import (
 func TestGenerateStdlibCFileIncludesOnDemandBodies(t *testing.T) {
 	c := generateStdlibCFile()
 	for _, want := range []string{
-		" * @ array_push |arr:array, value:any| array do", // registry method
+		" * @ array_push |arr:array, value:generic| array do", // registry method
 		"AhoyArray* ahoy_array_push(AhoyArray* arr,",
 		" * @ fs_list || do", // codegen-emitted helper
 		"AhoyArray* ahoy_std_fs_list(const char* dir) {",

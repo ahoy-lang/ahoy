@@ -22,17 +22,17 @@
 	print(expected)
 $
 
-@ print_array_len |arr:any| void do
+@ print_array_len |arr| void do
 	len: arr.length()
 	print("Array length:", len)
 $
 
-@ print_dict_size |my_dict:any| void do
+@ print_dict_size |my_dict| void do
 	sz: my_dict.size()
 	print("Dict size:", sz)
 $
 
-@ process_items |items:any, lookup:any| void do
+@ process_items |items, lookup| void do
 	count: items.length()
 	dict_sz: lookup.size()
 	print("Processing", count, "items with", dict_sz, "lookups")

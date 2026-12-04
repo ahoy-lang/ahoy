@@ -65,6 +65,8 @@ func init() {
 		"clock_string", "clock_ms", "cwd", "exe_dir",
 		"spawn_detached", "pid_alive", "proc_kill", "open_folder",
 		"open_file", // (array[string], error): lines of a text file
+		// stats.*
+		"stats_mean", "stats_median", "stats_mode", "stats_head",
 		// low-level OS errors for user-authored syscalls (Tier-3 Feature 1)
 		"errno", "errno_str",
 		// wall-clock formatting (strftime wrapper; complements clock_string)
@@ -92,11 +94,11 @@ func init() {
 	// tolerated as bare calls.
 	for _, name := range []string{
 		// array
-		"length", "push", "pop", "total", "has", "sort", "sort_strings", "reverse", "shuffle",
+		"length", "push", "pop", "total", "has", "sort", "sort_strings", "sort_by", "reverse", "shuffle",
 		"pick", "fill", "remove", "dup", "dupe", "clear", "size",
-		"slice", "index_of", "reduce", "insert", "join", "append", "erase",
+		"slice", "index_of", "find", "reduce", "insert", "join", "append", "erase",
 		// dict
-		"has_all", "keys", "values", "stable_sort", "merge",
+		"has_all", "get", "remove", "delete", "keys", "values", "stable_sort", "merge",
 		// string
 		"upper", "lower", "replace", "contains", "contains_ci", "strip", "count", "lpad",
 		"rpad", "pad", "match", "get_file", "camel_case", "snake_case",

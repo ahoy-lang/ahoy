@@ -94,9 +94,9 @@ rejects `return value, ""` from a function whose second result is `error`.
 
 ## What not to do
 
-- **Do not nest the call.** `use|load_text|p||` is rejected like every other
-  nested call: name the results first. Every fallible step already has a name,
-  which is exactly where the check goes.
+- **Do not hide a fallible call inside another call.** Nested calls and method
+  chains are legal expressions now, but a `(value, error)` pair must be named
+  and checked before its value is used — `guard err is null else return $`.
 - **Do not use `""` as ok** — it is truthy. Success is always `null`.
 - **Do not invent a `Result` struct** with `ok/value/err` fields. Without type
   parameters it is either `any`-typed (worse than a second return) or

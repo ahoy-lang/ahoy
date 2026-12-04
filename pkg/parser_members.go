@@ -1296,12 +1296,16 @@ func (p *Parser) parseComplexReturnType() string {
 		return p.parseFunctionTypeString()
 	}
 
-	baseType := p.current().Value
+	typeTok := p.current()
+	baseType := typeTok.Value
 	p.advance()
 
-	// Map 'any' to internal 'any' type (generic)
+	// `any` used to mean "generic value". That is now spelled by an omitted
+	// parameter type or `[T]`. Keep the word as a deprecated alias for the
+	// raw pointer-sized slot so low-level code keeps compiling.
 	if baseType == "any" {
-		return "any"
+		p.recordWarningAtLine("'any' is deprecated and now means a raw intptr_t slot; omit the parameter type (or use [T]) for a generic", typeTok.Line, typeTok.Column)
+		return "intptr_t"
 	}
 
 	// Check for view[type] syntax - a non-owning window into an array.
@@ -1358,7 +1362,76 @@ func (p *Parser) parseComplexReturnType() string {
 		}
 	}
 
+	// Generic struct type: Box[int], Pair[K, V], Box[Box[int]]. These are
+	// monomorphized by the code generator; the parser only records the
+	// concrete spelling.
+	if p.current().Type == TOKEN_LBRACKET {
+		return p.parseGenericTypeSuffix(baseType)
+	}
+
 	return baseType
+}
+
+// parseGenericParamList parses `[T, U: int|float]` after a function or struct
+// name. Constraint lists are optional; the current token is '['.
+func (p *Parser) parseGenericParamList() ([]string, map[string][]string) {
+	var vars []string
+	constraints := map[string][]string{}
+	p.expect(TOKEN_LBRACKET)
+	for p.current().Type != TOKEN_RBRACKET && p.current().Type != TOKEN_EOF {
+		if p.current().Type != TOKEN_IDENTIFIER {
+			p.advance()
+			continue
+		}
+		name := p.current().Value
+		p.advance()
+		vars = append(vars, name)
+		if p.current().Type == TOKEN_ASSIGN {
+			p.advance() // :
+			var allowed []string
+			for p.current().Type != TOKEN_COMMA && p.current().Type != TOKEN_RBRACKET && p.current().Type != TOKEN_EOF {
+				if p.current().Type == TOKEN_PIPE || p.current().Type == TOKEN_BOR {
+					p.advance()
+					continue
+				}
+				if p.isTypeToken(p.current().Type) {
+					allowed = append(allowed, p.current().Value)
+					p.advance()
+					continue
+				}
+				break
+			}
+			if len(allowed) > 0 {
+				constraints[name] = allowed
+			}
+		}
+		if p.current().Type == TOKEN_COMMA {
+			p.advance()
+			continue
+		}
+		break
+	}
+	p.expect(TOKEN_RBRACKET)
+	return vars, constraints
+}
+
+// parseGenericTypeSuffix parses the type arguments after a generic type name.
+func (p *Parser) parseGenericTypeSuffix(base string) string {
+	p.expect(TOKEN_LBRACKET)
+	var args []string
+	for p.current().Type != TOKEN_RBRACKET && p.current().Type != TOKEN_EOF {
+		if !p.isTypeToken(p.current().Type) {
+			break
+		}
+		args = append(args, p.parseComplexReturnType())
+		if p.current().Type == TOKEN_COMMA {
+			p.advance()
+			continue
+		}
+		break
+	}
+	p.expect(TOKEN_RBRACKET)
+	return base + "[" + strings.Join(args, ",") + "]"
 }
 
 // isScreamingSnakeCase checks if a string is in SCREAMING_SNAKE_CASE format

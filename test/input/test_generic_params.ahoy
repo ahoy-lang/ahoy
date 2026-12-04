@@ -1,16 +1,16 @@
 expected: []
 
-@ add_ints |a:any, b:any| int do
+@ add_ints |a, b| int do
 result: a + b
 return result
 $
 
-@ multiply |a:any, b:any| int do
+@ multiply |a, b| int do
 result: a * b
 return result
 $
 
-@ add_floats |a:any, b:any| float do
+@ add_floats |a, b| float do
 	result: a + b
 	return result
 $

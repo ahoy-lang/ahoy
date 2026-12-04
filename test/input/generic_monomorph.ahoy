@@ -1,0 +1,39 @@
+program generic_monomorph
+
+? An omitted parameter type is an implicit generic: one specialised C
+? function is emitted per distinct call-site type tuple.
+
+@ add |a, b| infer do
+  return a + b
+$
+
+@ twice |x| infer do
+  return x + x
+$
+
+? Named generics: repeated uses of [T] must infer one shared type.
+@ scaled[T] |a:T, b:T| T do
+  return a + b
+$
+
+@ main || do
+  expected: []
+  x: add(10, 20)
+  y: add(1.5, 2.5)
+  s: twice("ab")
+  z: scaled(7, 8)
+  words: array[string] = []
+  words.push("hello")
+  last: words.pop()
+  print(x)
+  print(y)
+  print(s)
+  print(z)
+  print(last)
+  expected.push("30")
+  expected.push("4")
+  expected.push("abab")
+  expected.push("15")
+  expected.push("hello")
+  print(expected)
+$

@@ -580,6 +580,7 @@ type Stmt struct {
 	Base        *Expr    // StmtAssign member receiver (local or nested member)
 	Lvalue      bool     // StmtAssign writes through Base as an expression lvalue
 	End         *Expr    // StmtForRange exclusive upper bound
+	Step        *Expr    // StmtForRange optional stride (nil = 1)
 	Body        []Stmt
 	Else        []Stmt
 	Cases       []SwitchCase

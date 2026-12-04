@@ -199,6 +199,7 @@ type CodeGenerator struct {
 	arrayMethods                  map[string]bool                          // Track which array methods are used
 	mathBuiltins                  map[string]bool                          // Track which math/geometry builtins are used
 	fsBuiltins                    map[string]bool                          // Track which fs/path/clock/proc stdlib builtins are used
+	statsBuiltins                 map[string]bool                          // Track which stats.* builtins are used
 	sbBuiltins                    map[string]bool                          // Track which string-builder builtins are used
 	randHelperEmitted             bool                                     // rand/rand_range used: helpers emitted in final assembly
 	stringMethods                 map[string]bool                          // Track which string methods are used
@@ -238,6 +239,8 @@ type CodeGenerator struct {
 	currentFunctionHasMultiReturn bool                                     // Whether current function has multiple returns
 	hasMainFunc                   bool                                     // Whether there's an Ahoy main function
 	hasUntypedParams              bool                                     // Any function parameter without an explicit type (enables call-site inference)
+	printReserveEmitted           bool                                     // ahoy_print_reserve helper already written
+	formatRuntimeEmitted          bool                                     // recursive value formatter already written
 	funcHasStructLiteral          map[string]bool                          // function name -> body declares a Type{...} literal
 	parallelEmittedRefThunks      map[string]bool                          // parallel codegen: &func thunk names already emitted
 	parallelCapture               bool                                     // parallel codegen: body goes to a small per-function buffer
@@ -463,7 +466,13 @@ func sourceBuilderCapacity(path string) int {
 	return outputBuilderInitialSize
 }
 
+// codegenFatalErrors counts errors found during backend-only passes (such as
+// generic specialisation). The front-end checker cannot see call-site type
+// arguments, so these have to fail the build after generateC returns.
+var codegenFatalErrors int
+
 func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
+	codegenFatalErrors = 0
 	SpawnUsed = false
 	// Crash-location tracking writes three process-wide globals from every
 	// statement. Concurrent tasks would race on them. It is a diagnostic
@@ -499,6 +508,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		arrayMethods:           make(map[string]bool),
 		mathBuiltins:           make(map[string]bool),
 		fsBuiltins:             make(map[string]bool),
+		statsBuiltins:          make(map[string]bool),
 		sbBuiltins:             make(map[string]bool),
 		stringMethods:          make(map[string]bool),
 		dictMethods:            make(map[string]bool),
@@ -637,6 +647,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.writeHashMapImplementation()
 	traceMark("hashmap-impl")
 
+	// Generic structs must be monomorphized before type scanning; generic
+	// function shapes are validated before their specializer runs.
+	gen.specializeGenericStructs(ast)
+	gen.checkGenericFunctionShapes(ast)
+	traceMark("generic-structs")
+
 	// First pass: scan imports to populate C type definitions BEFORE code generation
 	gen.scanImports(ast)
 	traceMark("scan-imports")
@@ -649,6 +665,13 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// walk records every flat column type for the header.
 	gen.promoteSoaStructColumns(ast)
 	traceMark("soa")
+
+	// Implicit generics: clone each generic function once per distinct
+	// call-site type tuple and rewrite calls to the mangled clones. This has
+	// to run before signature scanning so the clones get ordinary typed
+	// signatures like any other user function.
+	gen.specializeImplicitGenerics(ast)
+	traceMark("generics")
 
 	// Method table: user-defined methods (@ (recv T) name, @ T.name) keyed by
 	// receiver type, built once from the whole (possibly merged) program AST.
@@ -769,6 +792,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// Generate the math and geometry builtins the program uses
 	gen.writeMathHelperFunctions()
 
+	// Generate the stats.* helpers the program uses
+	gen.writeStatsHelperFunctions()
+
 	// Generate the fs/path/clock/process stdlib builtins the program uses
 	gen.writeFsStdlibHelpers()
 
@@ -852,7 +878,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// __STDC_VERSION__ so the generic fallback used to emit __thread and fail.
 	// Give tcc an empty qualifier: its builds were single-threaded before the
 	// TLS conversion anyway. gcc/clang keep real thread-local arenas.
-	gen.header.WriteString("#if defined(_MSC_VER)\n#define AHOY_TLS __declspec(thread)\n#elif defined(__TINYC__)\n#define AHOY_TLS\n#elif defined(__SEA__)\n// sea has no ELF TLS backend yet; the arena slots go through pthread keys.\n#define AHOY_TLS\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define AHOY_TLS _Thread_local\n#else\n#define AHOY_TLS __thread\n#endif\n")
+	gen.header.WriteString("#if defined(_MSC_VER)\n#define AHOY_TLS __declspec(thread)\n#elif defined(__TINYC__)\n// tcc has no TLS model: AHOY_TLS stays empty; the per-thread arena\n// slots below use pthread keys instead.\n#define AHOY_TLS\n#elif defined(__SEA__)\n// sea has no ELF TLS backend yet; the arena slots go through pthread keys.\n#define AHOY_TLS\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define AHOY_TLS _Thread_local\n#else\n#define AHOY_TLS __thread\n#endif\n")
 	gen.header.WriteString("void ahoy_alloc_fail(const char* what);\n")
 	gen.header.WriteString("size_t ahoy_checked_mul(size_t a, size_t b);\n")
 	gen.header.WriteString("size_t ahoy_checked_add(size_t a, size_t b);\n")
@@ -867,8 +893,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("int ahoy_checked_imod(int a, int b);\n")
 	gen.header.WriteString("typedef struct AhoyArenaBlock AhoyArenaBlock;\n")
 	gen.header.WriteString("typedef struct { AhoyArenaBlock* block; size_t used; size_t live; unsigned gen; } AhoyArenaMark;\n")
-	gen.header.WriteString("#if defined(__SEA__)\n")
-	gen.header.WriteString("// pthread-key-backed thread-local arena pointers (sea backend).\n")
+	gen.header.WriteString("#if defined(__SEA__) || defined(__TINYC__)\n")
+	gen.header.WriteString("// pthread-key-backed thread-local arena pointers (sea/tcc backends).\n")
 	gen.header.WriteString("void ahoy_sea_tls_init(void);\n")
 	gen.header.WriteString("AhoyArena** ahoy_sea_arena_slot(int which);\n")
 	gen.header.WriteString("#define __ahoy_current_arena (*ahoy_sea_arena_slot(0))\n")
@@ -967,7 +993,11 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("    AHOY_TYPE_STRING,\n")
 	gen.header.WriteString("    AHOY_TYPE_FLOAT,\n")
 	gen.header.WriteString("    AHOY_TYPE_CHAR,\n")
-	gen.header.WriteString("    AHOY_TYPE_STRUCT\n")
+	gen.header.WriteString("    AHOY_TYPE_STRUCT,\n")
+	gen.header.WriteString("    AHOY_TYPE_BOOL,\n")
+	gen.header.WriteString("    AHOY_TYPE_I64,\n")
+	gen.header.WriteString("    AHOY_TYPE_ARRAY,\n")
+	gen.header.WriteString("    AHOY_TYPE_DICT\n")
 	gen.header.WriteString("} AhoyValueType;\n\n")
 	gen.header.WriteString("intptr_t ahoy_float_box(intptr_t slot, double value);\n\n")
 
@@ -996,6 +1026,11 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("    AhoyValueType element_type;\n")
 		gen.header.WriteString("};\n\n")
 		gen.header.WriteString("intptr_t ahoy_array_slot(struct AhoyArray* arr, intptr_t idx, const char* file, int line, const char* name);\n")
+		gen.header.WriteString("int ahoy_array_has_float(struct AhoyArray* arr, double value);\n")
+		gen.header.WriteString("char* ahoy_array_pop_string(struct AhoyArray* arr, int free_old);\n")
+		gen.header.WriteString("char* ahoy_array_pick_string(struct AhoyArray* arr);\n")
+		gen.header.WriteString("double ahoy_array_pop_float(struct AhoyArray* arr);\n")
+		gen.header.WriteString("double ahoy_array_pick_float(struct AhoyArray* arr);\n")
 		gen.header.WriteString("AhoyArray* ahoy_array_new_shell(AhoyArena* arena, int typed, AhoyValueType element_type, size_t length, size_t capacity);\n")
 		gen.header.WriteString("AhoyArray* ahoy_array_from_values(AhoyArena* arena, int typed, AhoyValueType element_type, const intptr_t* values, const AhoyValueType* types, size_t length);\n")
 		gen.header.WriteString("intptr_t ahoy_box_struct(const void* src, size_t size);\n")
@@ -1107,7 +1142,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 			gen.header.WriteString("size_t ahoy_array_length(AhoyArray* arr);\n")
 		}
 		if gen.arrayMethods["fill"] {
-			gen.header.WriteString("AhoyArray* ahoy_array_fill(AhoyArray* arr, intptr_t value, AhoyValueType type, int count);\n")
+			gen.header.WriteString("AhoyArray* ahoy_array_fill(AhoyArray* arr, intptr_t value, AhoyValueType type, int free_old_strings, int count);\n")
 		}
 		if gen.arrayMethods["remove"] {
 			gen.header.WriteString("AhoyArray* ahoy_array_remove(AhoyArray* arr, int index);\n")
@@ -1120,6 +1155,18 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		}
 		if gen.arrayMethods["sort"] {
 			gen.header.WriteString("AhoyArray* ahoy_array_sort(AhoyArray* arr);\n")
+		}
+		if gen.arrayMethods["sort_strings"] {
+			gen.header.WriteString("AhoyArray* ahoy_array_sort_strings(AhoyArray* arr);\n")
+		}
+		if gen.arrayMethods["reverse"] {
+			gen.header.WriteString("AhoyArray* ahoy_array_reverse(AhoyArray* arr);\n")
+		}
+		if gen.arrayMethods["shuffle"] {
+			gen.header.WriteString("AhoyArray* ahoy_array_shuffle(AhoyArray* arr);\n")
+		}
+		if gen.arrayMethods["pick"] {
+			gen.header.WriteString("intptr_t ahoy_array_pick(AhoyArray* arr);\n")
 		}
 	}
 	gen.header.WriteString("\n")
@@ -1473,7 +1520,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
 		}
-		result.WriteString("#if defined(__SEA__)\n    ahoy_sea_tls_init();\n#endif\n")
+		result.WriteString("#if defined(__SEA__) || defined(__TINYC__)\n    ahoy_sea_tls_init();\n#endif\n")
 		if gen.useSpawn {
 			result.WriteString("    ahoy_go_init();\n")
 		}
@@ -1497,7 +1544,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
 		}
-		result.WriteString("#if defined(__SEA__)\n    ahoy_sea_tls_init();\n#endif\n")
+		result.WriteString("#if defined(__SEA__) || defined(__TINYC__)\n    ahoy_sea_tls_init();\n#endif\n")
 		if gen.useSpawn {
 			result.WriteString("    ahoy_go_init();\n")
 		}
@@ -1713,6 +1760,45 @@ intptr_t ahoy_box_struct(const void* src, size_t size) {
 }
 `
 	src += `
+char* ahoy_array_pop_string(AhoyArray* arr, int free_old) {
+    if (arr == NULL || arr->length == 0) return NULL;
+    arr->length--;
+    char* out = arr->data[arr->length] ? strdup((char*)(intptr_t)arr->data[arr->length]) : NULL;
+    if (free_old && arr->data[arr->length]) free((void*)arr->data[arr->length]);
+    return out;
+}
+
+char* ahoy_array_pick_string(AhoyArray* arr) {
+    if (arr == NULL || arr->length == 0) return NULL;
+    size_t i = (size_t)(rand() % arr->length);
+    return arr->data[i] ? strdup((char*)(intptr_t)arr->data[i]) : NULL;
+}
+
+double ahoy_array_pop_float(AhoyArray* arr) {
+    if (arr == NULL || arr->length == 0) return 0.0;
+    arr->length--;
+    double out = arr->data[arr->length] ? *(double*)(intptr_t)arr->data[arr->length] : 0.0;
+    if (arr->data[arr->length]) free((void*)arr->data[arr->length]);
+    return out;
+}
+
+double ahoy_array_pick_float(AhoyArray* arr) {
+    if (arr == NULL || arr->length == 0) return 0.0;
+    size_t i = (size_t)(rand() % arr->length);
+    return arr->data[i] ? *(double*)(intptr_t)arr->data[i] : 0.0;
+}
+
+// Numeric containment for boxed-float arrays.
+int ahoy_array_has_float(AhoyArray* arr, double value) {
+    if (arr == NULL) return 0;
+    for (size_t i = 0; i < arr->length; i++) {
+        if (arr->types && arr->types[i] == AHOY_TYPE_FLOAT && arr->data[i]) {
+            if (*(double*)(intptr_t)arr->data[i] == value) return 1;
+        }
+    }
+    return 0;
+}
+
 // Dynamic Array Implementation
 typedef struct {
     void** data;
@@ -1798,10 +1884,10 @@ static AhoyArenaBlock* ahoy_arena_new_block(size_t cap) {
 
 // Global current arena used by compiler-routed allocations.
 // Declared early: helpers below reference it. Thread-local (phase 6).
-#if defined(__SEA__)
-// sea has no ELF TLS yet. pthread keys give the same per-thread semantics
-// (and are what the ahoy task runtime already uses for its wait-group
-// pointer), without requiring a TLS code model in the backend.
+#if defined(__SEA__) || defined(__TINYC__)
+// sea and tcc have no usable ELF TLS. pthread keys give the same per-thread
+// semantics (and are what the ahoy task runtime already uses for its
+// wait-group pointer), without requiring a TLS code model in the backend.
 #include <pthread.h>
 typedef struct { AhoyArena* slot[4]; } AhoySeaArenaSlots;
 static pthread_key_t __ahoy_sea_arena_key;
@@ -2073,7 +2159,7 @@ typedef struct AhoyArenaArrayEntry {
     struct AhoyArenaArrayEntry* next;
 } AhoyArenaArrayEntry;
 
-#if defined(__SEA__)
+#if defined(__SEA__) || defined(__TINYC__)
 #include <pthread.h>
 static pthread_key_t __ahoy_sea_arrays_key;
 static pthread_once_t __ahoy_sea_arrays_once = PTHREAD_ONCE_INIT;
@@ -2310,6 +2396,46 @@ void hashMapPut(HashMap* map, const char* key, void* value) {
     hashMapPutTyped(map, key, value, AHOY_TYPE_STRING);
 }
 
+// Copy a value for a derived map (sort/merge). Strings and floats are
+// heap-owned by the map, so the copy must own its own storage; scalars
+// travel by value.
+void* ahoy_dict_copy_value(void* value, AhoyValueType type) {
+    if (value == NULL) return NULL;
+    if (type == AHOY_TYPE_STRING) return (void*)strdup((const char*)value);
+    if (type == AHOY_TYPE_FLOAT) {
+        double* copy = (double*)ahoy_checked_malloc(sizeof(double));
+        *copy = *(double*)value;
+        return (void*)copy;
+    }
+    return value;
+}
+
+// Shared row type and comparator for the dict-by-value sort helpers.
+typedef struct {
+    const char* key;
+    void* value;
+    AhoyValueType type;
+} AhoyDictSortRow;
+
+static int ahoy_dict_cmp_value(const void* a, const void* b) {
+    const AhoyDictSortRow* x = (const AhoyDictSortRow*)a;
+    const AhoyDictSortRow* y = (const AhoyDictSortRow*)b;
+    if (x->type != y->type) return (int)x->type - (int)y->type;
+    if (x->value == NULL) return y->value == NULL ? strcmp(x->key, y->key) : -1;
+    if (y->value == NULL) return 1;
+    int order = 0;
+    if (x->type == AHOY_TYPE_INT) {
+        intptr_t xi = (intptr_t)x->value, yi = (intptr_t)y->value;
+        order = xi < yi ? -1 : (xi > yi ? 1 : 0);
+    } else if (x->type == AHOY_TYPE_FLOAT) {
+        double xd = *(double*)x->value, yd = *(double*)y->value;
+        order = xd < yd ? -1 : (xd > yd ? 1 : 0);
+    } else if (x->type == AHOY_TYPE_STRING) {
+        order = strcmp((const char*)x->value, (const char*)y->value);
+    }
+    return order != 0 ? order : strcmp(x->key, y->key);
+}
+
 void* hashMapGet(HashMap* map, const char* key) {
     size_t index = hash(key) % map->capacity;
     HashMapEntry* entry = map->buckets[index];
@@ -2324,6 +2450,77 @@ void* hashMapGet(HashMap* map, const char* key) {
 }
 
 // Get value with automatic type conversion - dereferences floats to actual double bits
+// Find an entry without conflating a missing key with a stored zero value.
+// dict.has/get/remove all need presence, and NULL is a valid int slot.
+HashMapEntry* ahoy_dict_find(HashMap* map, const char* key) {
+    if (map == NULL || key == NULL) return NULL;
+    size_t index = hash(key) % map->capacity;
+    HashMapEntry* entry = map->buckets[index];
+    while (entry != NULL) {
+        if (strcmp(entry->key, key) == 0) return entry;
+        entry = entry->next;
+    }
+    return NULL;
+}
+
+int ahoy_dict_has_key(HashMap* map, const char* key) {
+    return ahoy_dict_find(map, key) != NULL;
+}
+
+intptr_t ahoy_dict_get_int(HashMap* map, const char* key, intptr_t fallback) {
+    HashMapEntry* entry = ahoy_dict_find(map, key);
+    if (entry == NULL) return fallback;
+    if (entry->valueType == AHOY_TYPE_FLOAT && entry->value != NULL)
+        return (intptr_t)(*(double*)entry->value);
+    return (intptr_t)entry->value;
+}
+
+double ahoy_dict_get_float(HashMap* map, const char* key, double fallback) {
+    HashMapEntry* entry = ahoy_dict_find(map, key);
+    if (entry == NULL) return fallback;
+    if (entry->valueType == AHOY_TYPE_FLOAT && entry->value != NULL)
+        return *(double*)entry->value;
+    return (double)(intptr_t)entry->value;
+}
+
+char* ahoy_dict_get_str(HashMap* map, const char* key, const char* fallback) {
+    HashMapEntry* entry = ahoy_dict_find(map, key);
+    if (entry == NULL || entry->valueType != AHOY_TYPE_STRING || entry->value == NULL)
+        return strdup(fallback != NULL ? fallback : "");
+    return strdup((const char*)entry->value);
+}
+
+intptr_t ahoy_dict_get_ptr(HashMap* map, const char* key, intptr_t fallback) {
+    HashMapEntry* entry = ahoy_dict_find(map, key);
+    if (entry == NULL) return fallback;
+    return (intptr_t)entry->value;
+}
+
+// Remove and free one entry. Returns true when the key was present. The
+// value ownership mirrors freeHashMap()/clear(): strings and boxed floats
+// are heap-owned; scalar slots travel by value.
+int ahoy_dict_remove_key(HashMap* map, const char* key) {
+    if (map == NULL || key == NULL) return 0;
+    size_t index = hash(key) % map->capacity;
+    HashMapEntry** link = &map->buckets[index];
+    while (*link != NULL) {
+        HashMapEntry* entry = *link;
+        if (strcmp(entry->key, key) == 0) {
+            *link = entry->next;
+            free(entry->key);
+            if (entry->value != NULL) {
+                if (entry->valueType == AHOY_TYPE_FLOAT || entry->valueType == AHOY_TYPE_STRING)
+                    free(entry->value);
+            }
+            free(entry);
+            map->size--;
+            return 1;
+        }
+        link = &entry->next;
+    }
+    return 0;
+}
+
 intptr_t hashMapGetTyped(HashMap* map, const char* key) {
     size_t index = hash(key) % map->capacity;
     HashMapEntry* entry = map->buckets[index];
@@ -2466,6 +2663,13 @@ func (gen *CodeGenerator) getHashMapDeclarations() string {
 	decls.WriteString("void hashMapPutTyped(HashMap* map, const char* key, void* value, AhoyValueType valueType);\n")
 	decls.WriteString("void hashMapPutOwned(HashMap* map, const char* key, void* value, AhoyValueType valueType);\n")
 	decls.WriteString("void* hashMapGet(HashMap* map, const char* key);\n")
+	decls.WriteString("HashMapEntry* ahoy_dict_find(HashMap* map, const char* key);\n")
+	decls.WriteString("int ahoy_dict_has_key(HashMap* map, const char* key);\n")
+	decls.WriteString("intptr_t ahoy_dict_get_int(HashMap* map, const char* key, intptr_t fallback);\n")
+	decls.WriteString("double ahoy_dict_get_float(HashMap* map, const char* key, double fallback);\n")
+	decls.WriteString("char* ahoy_dict_get_str(HashMap* map, const char* key, const char* fallback);\n")
+	decls.WriteString("intptr_t ahoy_dict_get_ptr(HashMap* map, const char* key, intptr_t fallback);\n")
+	decls.WriteString("int ahoy_dict_remove_key(HashMap* map, const char* key);\n")
 	decls.WriteString("intptr_t hashMapGetTyped(HashMap* map, const char* key);\n")
 	decls.WriteString("double hashMapGetDouble(HashMap* map, const char* key);\n")
 	decls.WriteString("char* format_dict_value(HashMap* map, const char* key);\n")
@@ -3963,9 +4167,17 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 						gen.output.WriteString("char* ")
 						gen.output.WriteString(tmp)
 						gen.output.WriteString(" = ")
-						gen.generateCall(arg)
+						// This argument may be a NODE_CALL or NODE_METHOD_CALL.
+						// generateCall only understands the former; dispatch
+						// through generateNode so `print(obj.upper())` emits a
+						// method call rather than `upper(obj, ...)`.
+						gen.generateNode(arg)
 						gen.output.WriteString(";\n")
 						wroteOne = true
+						// Register the synthetic temp's type. inferType reads the
+						// functionVars map, not ASTNode.DataType; without this a
+						// generic/user string call is printed with %d.
+						gen.functionVars[tmp] = "string"
 						modNode.Children[i] = &ahoy.ASTNode{
 							Type:     ahoy.NODE_IDENTIFIER,
 							Value:    tmp,
@@ -6143,6 +6355,10 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			// Use explicit type if provided, otherwise infer
 			if explicitType != "" {
 				varType = explicitType
+			} else if elem := typedArrayPopElemType(gen, valueNode); elem != "" {
+				// array[T].pop()/pick() return a raw intptr_t slot in C. Give
+				// the binding T instead so printing/formatting uses T.
+				varType = elem
 			}
 
 			// Track variable in appropriate scope
@@ -6350,14 +6566,16 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 						// Callee-propagated piece ownership (see
 						// generateReturnStatement): the caller's array
 						// takes over the returned pieces by reference.
-						if gen.funcReturnsOwnedStrings[valueNode.Value] || valueNode.Value == "fs_list" {
+						if gen.funcReturnsOwnedStrings[valueNode.Value] || valueNode.Value == "fs_list" ||
+							strings.HasPrefix(gen.inferType(valueNode), "array[string]") {
 							gen.heapArrayOwnsStrings[node.Value] = true
 						}
 					}
 				} else if valueNode.Type != ahoy.NODE_IDENTIFIER &&
 					valueNode.Type != ahoy.NODE_MEMBER_ACCESS && valueNode.Type != ahoy.NODE_ARRAY_ACCESS &&
 					valueNode.Type != ahoy.NODE_DICT_ACCESS && valueNode.Type != ahoy.NODE_OBJECT_ACCESS &&
-					!gen.selectHasHeapAlias(valueNode) {
+					!gen.selectHasHeapAlias(valueNode) &&
+					!arrayMethodAliasesReceiver(valueNode) {
 					// Literal (array, dict, object) - track it. Accesses borrow
 					// their container's storage (no copy), so they alias and
 					// must never be freed: freeing one corrupts its owner.
@@ -6417,11 +6635,18 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			// Declaration-alias tracking for the reassign path below: `y: x`
 			// shares x's storage, so reassigning x while y is live must not
 			// free eagerly. Edges are pruned when the alias's scope exits.
-			if gen.currentFunction != "" && valueNode.Type == ahoy.NODE_IDENTIFIER && gen.heapAllocatedVars[valueNode.Value] {
-				edges := gen.aliasEdges[valueNode.Value]
+			aliasSource := ""
+			if valueNode.Type == ahoy.NODE_IDENTIFIER && gen.heapAllocatedVars[valueNode.Value] {
+				aliasSource = valueNode.Value
+			} else if arrayMethodAliasesReceiver(valueNode) && len(valueNode.Children) > 0 &&
+				valueNode.Children[0].Type == ahoy.NODE_IDENTIFIER && gen.heapAllocatedVars[valueNode.Children[0].Value] {
+				aliasSource = valueNode.Children[0].Value
+			}
+			if gen.currentFunction != "" && aliasSource != "" {
+				edges := gen.aliasEdges[aliasSource]
 				if edges == nil {
 					edges = make(map[string]int)
-					gen.aliasEdges[valueNode.Value] = edges
+					gen.aliasEdges[aliasSource] = edges
 				}
 				edges[node.Value] = gen.scopeDepth
 			}
@@ -7918,10 +8143,14 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 	// 2. Variable range: Children[0] is start, Children[1] is end, Children[2] is body (old syntax)
 	// 3. New syntax: Children[0] is loop var, Children[1] is start, Children[2] is end, Children[3] is body
 
-	if len(node.Children) == 4 && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
-		// Pattern 3: New syntax (loop i from 1 to 5 or loop i to 5)
+	if (len(node.Children) == 4 || len(node.Children) == 5) && node.Children[0].Type == ahoy.NODE_IDENTIFIER {
+		// Pattern 3: New syntax (loop i from 1 to 5, optionally step s)
 		loopVar = node.Children[0].Value
 		body := node.Children[3]
+		var stepNode *ahoy.ASTNode
+		if len(node.Children) == 5 {
+			stepNode = node.Children[4]
+		}
 
 		// Hoisted range guard: when every buffer access in the body is
 		// buf[loopVar], one check proves the whole loop. This removes the
@@ -7947,6 +8176,22 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		gen.output.WriteString("{ int " + hiTmp + " = ")
 		gen.generateNode(node.Children[2])
 		gen.output.WriteString(";\n")
+
+		stepTmp := ""
+		if stepNode != nil {
+			// A step is evaluated once, like the upper bound. A zero step
+			// would spin forever; report it instead of hanging the program.
+			stepTmp = "__ahoy_step_" + strconv.Itoa(gen.varCounter)
+			gen.varCounter++
+			gen.output.WriteString("int " + stepTmp + " = ")
+			gen.generateNode(stepNode)
+			gen.output.WriteString(";\n")
+			gen.writeIndent()
+			gen.output.WriteString("if (" + stepTmp + " == 0) { fprintf(stderr, \"RUNTIME ERROR: loop step is zero\\n\"); ahoy_fatal_exit_at(NULL, 0); }\n")
+			// The optimized whole-range buffer proof assumes a +1 stride.
+			// Per-element checks remain for a stepped loop.
+			versioned = false
+		}
 
 		if versioned {
 			loTmp := "__ahoy_lo_" + strconv.Itoa(gen.varCounter)
@@ -8007,12 +8252,21 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 			gen.output.WriteString(" = ")
 			gen.generateNode(node.Children[1])
 			gen.output.WriteString("; ")
-			gen.output.WriteString(loopVar)
-			gen.output.WriteString(" < ")
-			gen.output.WriteString(hiTmp)
+			if stepTmp != "" {
+				gen.output.WriteString("(" + stepTmp + " > 0 ? " + loopVar + " < " + hiTmp + " : " + loopVar + " > " + hiTmp + ")")
+			} else {
+				gen.output.WriteString(loopVar)
+				gen.output.WriteString(" < ")
+				gen.output.WriteString(hiTmp)
+			}
 			gen.output.WriteString("; ")
 			gen.output.WriteString(loopVar)
-			gen.output.WriteString("++) {\n")
+			if stepTmp != "" {
+				gen.output.WriteString(" += " + stepTmp)
+			} else {
+				gen.output.WriteString("++")
+			}
+			gen.output.WriteString(") {\n")
 		}
 
 		gen.indent++
@@ -9233,9 +9487,47 @@ func (gen *CodeGenerator) setArrayStringOwnership(varName string, valueNode *aho
 	}
 	// fs_list returns a fresh array of fresh name strings: same ownership
 	// as split pieces, so scope exit frees the pieces with the shell.
-	if valueNode != nil && valueNode.Type == ahoy.NODE_CALL && valueNode.Value == "fs_list" {
-		gen.heapArrayOwnsStrings[varName] = true
-		return
+	if valueNode != nil && valueNode.Type == ahoy.NODE_CALL {
+		if valueNode.Value == "fs_list" {
+			gen.heapArrayOwnsStrings[varName] = true
+			return
+		}
+		// A user/helper call returning array[string] follows the same return
+		// contract as a string return: the caller owns the elements. This is
+		// what lets a returned slice own its deep-copied pieces.
+		if t := gen.inferType(valueNode); strings.HasPrefix(t, "array[string]") {
+			gen.heapArrayOwnsStrings[varName] = true
+			return
+		}
+	}
+	// slice/dupe/filter/map now deep-copy owned string elements; their
+	// result is an independent owner. Cleanup must free those copies.
+	if valueNode != nil && valueNode.Type == ahoy.NODE_METHOD_CALL {
+		switch valueNode.Value {
+		case "keys", "sort_keys", "sort_keys_by_value":
+			gen.heapArrayOwnsStrings[varName] = true
+			return
+		case "slice", "dupe", "dup", "filter", "map", "values":
+			elem := gen.arrayElementTypeOf(valueNode)
+			if !isStringLikeType(elem) {
+				// map/filter inferType still reports the source array type;
+				// the declared destination is authoritative when it says
+				// array[string].
+				declared := ""
+				if t, ok := gen.functionVars[varName]; ok {
+					declared = t
+				} else if t, ok := gen.variables[varName]; ok {
+					declared = t
+				}
+				if strings.HasPrefix(declared, "array[") && strings.HasSuffix(declared, "]") {
+					elem = strings.TrimSuffix(strings.TrimPrefix(declared, "array["), "]")
+				}
+			}
+			if isStringLikeType(elem) {
+				gen.heapArrayOwnsStrings[varName] = true
+				return
+			}
+		}
 	}
 	delete(gen.heapArrayOwnsStrings, varName)
 }
@@ -9536,6 +9828,35 @@ func (gen *CodeGenerator) prepareOwnedStructLocals(body *ahoy.ASTNode) {
 		}
 	}
 	stores(body)
+}
+
+// arrayMethodAliasesReceiver reports in-place array methods that return the
+// receiver itself. Binding their result (`rev: vals.reverse()`) must not
+// register a second owner: scope cleanup would free the same array twice.
+func arrayMethodAliasesReceiver(value *ahoy.ASTNode) bool {
+	if value == nil || value.Type != ahoy.NODE_METHOD_CALL {
+		return false
+	}
+	switch value.Value {
+	case "reverse", "sort", "sort_strings", "sort_by", "shuffle", "push", "fill", "remove":
+		return true
+	}
+	return false
+}
+
+// typedArrayPopElemType reports the element type of `arr.pop()` / `arr.pick()`
+// when the receiver is a typed array. The C helper returns an intptr_t slot,
+// but a new binding should carry the element's Ahoy type.
+func typedArrayPopElemType(gen *CodeGenerator, value *ahoy.ASTNode) string {
+	if value == nil || value.Type != ahoy.NODE_METHOD_CALL ||
+		(value.Value != "pop" && value.Value != "pick") || len(value.Children) == 0 {
+		return ""
+	}
+	recvType := strings.TrimSpace(gen.inferType(value.Children[0]))
+	if !strings.HasPrefix(recvType, "array[") || !strings.HasSuffix(recvType, "]") {
+		return ""
+	}
+	return strings.TrimSpace(recvType[len("array[") : len(recvType)-1])
 }
 
 // emitStructPoppedValue handles `v: Struct = arr.pop()` for an array of
@@ -10709,8 +11030,16 @@ func (gen *CodeGenerator) exitScope() string {
 		for i := len(sortedVars) - 1; i >= 0; i-- {
 			varName := sortedVars[i]
 
-			// Skip if escaping or manually freed
-			if gen.escapingVars[varName] || gen.manuallyFreedVars[varName] || gen.autoFreedVars[varName] {
+			// Skip if escaping, manually freed, or an alias of another
+			// heap variable (the owner frees the shared storage).
+			isAlias := false
+			for _, edges := range gen.aliasEdges {
+				if _, ok := edges[varName]; ok {
+					isAlias = true
+					break
+				}
+			}
+			if gen.escapingVars[varName] || gen.manuallyFreedVars[varName] || gen.autoFreedVars[varName] || isAlias {
 				continue
 			}
 
@@ -11071,8 +11400,8 @@ func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string)
 		// For dicts/HashMaps, use the dict cleanup function
 		return fmt.Sprintf("    if (%s) { freeHashMap(%s); }\n", varName, varName)
 	} else if varType == "AhoyJSON*" {
-		// For JSON objects
-		return fmt.Sprintf("    if (%s) { free(%s); }\n", varName, varName)
+		// Recursively release object/array/string payloads, then the shell.
+		return fmt.Sprintf("    if (%s) { ahoy_json_free(%s); }\n", varName, varName)
 	} else if varType == "char*" || varType == "string" {
 		// For heap-allocated strings
 		return fmt.Sprintf("    if (%s) { free(%s); }\n", varName, varName)
@@ -11332,10 +11661,14 @@ func (gen *CodeGenerator) generateImportStatement(node *ahoy.ASTNode) {
 // otherwise emit the bare identifier 'len'. Storing the result first means the
 // temporary is an ordinary variable of the call's return type, so every
 // existing type branch - scalars, arrays, dicts, structs - keeps working.
+// Method calls count too: print(d.sort_values().reverse()).
 func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTNode, []string) {
+	isCall := func(n *ahoy.ASTNode) bool {
+		return n != nil && (n.Type == ahoy.NODE_CALL || n.Type == ahoy.NODE_METHOD_CALL)
+	}
 	needsHoist := false
 	for _, arg := range args {
-		if arg != nil && arg.Type == ahoy.NODE_CALL {
+		if isCall(arg) {
 			needsHoist = true
 			break
 		}
@@ -11350,7 +11683,7 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 	var hoisted []string
 	wroteOne := false
 	for i, arg := range out {
-		if arg == nil || arg.Type != ahoy.NODE_CALL {
+		if !isCall(arg) {
 			continue
 		}
 		resultType := gen.inferType(arg)
@@ -11375,7 +11708,10 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 
 		gen.functionVars[tmp] = resultType
 		out[i] = &ahoy.ASTNode{Type: ahoy.NODE_IDENTIFIER, Value: tmp, DataType: resultType}
-		if isStringLikeType(resultType) {
+		// Only owned string results may be freed after the print. Borrowed
+		// results (dict.find, array element access, borrowed C returns) are
+		// still hoisted for evaluation order, but must not be freed.
+		if isStringLikeType(resultType) && gen.isOwnedStringReturningCall(arg) {
 			hoisted = append(hoisted, tmp)
 		}
 	}
@@ -11511,6 +11847,19 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 				gen.orderedIncludes = append(gen.orderedIncludes, "math.h")
 			}
 		}
+		gen.output.WriteString("ahoy_")
+		gen.output.WriteString(node.Value)
+		gen.output.WriteString("(")
+		for i, child := range node.Children {
+			if i > 0 {
+				gen.output.WriteString(", ")
+			}
+			gen.generateNodeInternal(child, false)
+		}
+		gen.output.WriteString(")")
+		return
+	case "stats_mean", "stats_median", "stats_mode", "stats_head":
+		gen.statsBuiltins[node.Value] = true
 		gen.output.WriteString("ahoy_")
 		gen.output.WriteString(node.Value)
 		gen.output.WriteString("(")
@@ -13277,6 +13626,11 @@ func (gen *CodeGenerator) printHelperName(arg *ahoy.ASTNode) string {
 		gen.dictMethods["print_dict"] = true
 		return "print_dict_helper"
 	}
+	if argType == "AhoyJSON*" || argType == "json" {
+		gen.useJSON = true
+		gen.registerJSONFunctionTypes()
+		return "ahoy_json_stringify"
+	}
 	if strings.HasPrefix(argType, "buffer[") {
 		gen.arrayMethods["print_buffer"] = true
 		if bufferElemOf(argType) == "int" {
@@ -14631,6 +14985,107 @@ func (gen *CodeGenerator) ensureSoaDestroyHelper(name string) {
 	gen.funcDecls.WriteString(b.String())
 }
 
+// dictValueType returns the declared value type of a dictionary expression,
+// or "" when the dictionary is untyped. inferType normalizes dict<k,v> to
+// "dict", so read the raw maps first for identifiers.
+func (gen *CodeGenerator) dictExprValueType(node *ahoy.ASTNode) string {
+	t := ""
+	if node != nil && node.Type == ahoy.NODE_IDENTIFIER {
+		if v, ok := gen.functionVars[node.Value]; ok {
+			t = v
+		} else if v, ok := gen.variables[node.Value]; ok {
+			t = v
+		} else if v, ok := gen.heapVarTypes[node.Value]; ok {
+			t = v
+		}
+	}
+	if t == "" && node != nil {
+		t = gen.inferType(node)
+	}
+	open, close := "<", ">"
+	if strings.HasPrefix(t, "dict[") {
+		open, close = "[", "]"
+	}
+	if !strings.HasPrefix(t, "dict"+open) || !strings.HasSuffix(t, close) {
+		return ""
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(t, "dict"+open), close)
+	depth := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '[', '<':
+			depth++
+		case ']', '>':
+			depth--
+		case ',':
+			if depth == 0 {
+				return strings.TrimSpace(inner[i+1:])
+			}
+		}
+	}
+	return ""
+}
+
+func (gen *CodeGenerator) generateDictGet(object *ahoy.ASTNode, args *ahoy.ASTNode) {
+	gen.dictMethods["get"] = true
+	gen.arrayImpls = true // helpers may return containers
+	key := argOrZero(args, 0)
+	def := argOrZero(args, 1)
+	if args != nil && len(args.Children) > 1 {
+		def = args.Children[1]
+	}
+	valueType := gen.dictExprValueType(object)
+	if valueType == "" {
+		valueType = gen.inferType(def)
+	}
+	cType := gen.mapType(valueType)
+	gen.output.WriteString("({ HashMap* __ahoy_d = ")
+	gen.generateNodeInternal(object, false)
+	gen.output.WriteString("; ")
+	switch {
+	case isStringLikeType(valueType):
+		gen.output.WriteString("char* __ahoy_v = ahoy_dict_get_str(__ahoy_d, ")
+		gen.generateNodeInternal(key, false)
+		gen.output.WriteString(", ")
+		if def.Type == ahoy.NODE_STRING || def.Type == ahoy.NODE_RAW_STRING {
+			gen.generateNodeInternal(def, false)
+		} else if def.Type == ahoy.NODE_NULL_LITERAL {
+			gen.output.WriteString("NULL")
+		} else {
+			gen.output.WriteString("(const char*)(intptr_t)(")
+			gen.generateNodeInternal(def, false)
+			gen.output.WriteString(")")
+		}
+		gen.output.WriteString("); __ahoy_v; })")
+	case cType == "double" || cType == "float":
+		gen.output.WriteString("double __ahoy_v = ahoy_dict_get_float(__ahoy_d, ")
+		gen.generateNodeInternal(key, false)
+		gen.output.WriteString(", (double)(")
+		gen.generateNodeInternal(def, false)
+		gen.output.WriteString(")); __ahoy_v; })")
+	case cType == "int" || cType == "intptr_t" || cType == "uintptr_t" ||
+		strings.HasPrefix(cType, "int") || strings.HasPrefix(cType, "uint") ||
+		cType == "bool" || cType == "char":
+		gen.output.WriteString(cType)
+		gen.output.WriteString(" __ahoy_v = (")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(")ahoy_dict_get_int(__ahoy_d, ")
+		gen.generateNodeInternal(key, false)
+		gen.output.WriteString(", (intptr_t)(")
+		gen.generateNodeInternal(def, false)
+		gen.output.WriteString(")); __ahoy_v; })")
+	default:
+		gen.output.WriteString(cType)
+		gen.output.WriteString(" __ahoy_v = (")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(")ahoy_dict_get_ptr(__ahoy_d, ")
+		gen.generateNodeInternal(key, false)
+		gen.output.WriteString(", (intptr_t)(")
+		gen.generateNodeInternal(def, false)
+		gen.output.WriteString(")); __ahoy_v; })")
+	}
+}
+
 func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	gen.crashLocDirty = true
 	object := node.Children[0]
@@ -15035,6 +15490,52 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		return
 	}
 
+	// String/float pop and pick need copied values, but keeping the call as
+	// a direct helper (rather than an inline statement expression) keeps the
+	// generated editor's GNU-construct budget flat.
+	if (methodName == "pop" || methodName == "pick") && isArrayLikeType(gen.inferType(object)) {
+		elem := gen.arrayElementTypeOf(object)
+		if isStringLikeType(elem) || elem == "float" || elem == "f32" || elem == "double" {
+			gen.arrayImpls = true
+			gen.arrayMethods["pop_pick_value"] = true
+			if isStringLikeType(elem) {
+				gen.output.WriteString("ahoy_array_" + methodName + "_string(")
+			} else {
+				gen.output.WriteString("ahoy_array_" + methodName + "_float(")
+			}
+			gen.generateNodeInternal(object, false)
+			if methodName == "pop" && isStringLikeType(elem) {
+				gen.output.WriteString(", ")
+				if object != nil && object.Type == ahoy.NODE_IDENTIFIER && gen.heapArrayOwnsStrings[object.Value] {
+					gen.output.WriteString("1")
+				} else {
+					gen.output.WriteString("0")
+				}
+			}
+			gen.output.WriteString(")")
+			return
+		}
+	}
+
+	// Float containment needs a value comparator, not the slot-identity
+	// helper. Keep it as a direct function call so this hot method does not
+	// add a GNU statement expression at every call site.
+	if methodName == "has" && isArrayLikeType(gen.inferType(object)) &&
+		(gen.arrayElementTypeOf(object) == "float" || gen.arrayElementTypeOf(object) == "f32" || gen.arrayElementTypeOf(object) == "double") {
+		gen.arrayImpls = true
+		gen.arrayMethods["has_float"] = true
+		gen.output.WriteString("ahoy_array_has_float(")
+		gen.generateNodeInternal(object, false)
+		gen.output.WriteString(", (double)(")
+		if args != nil && len(args.Children) > 0 {
+			gen.generateNodeInternal(args.Children[0], false)
+		} else {
+			gen.output.WriteString("0.0")
+		}
+		gen.output.WriteString("))")
+		return
+	}
+
 	// Handle map and filter with inline code generation
 	if methodName == "map" || methodName == "filter" {
 		if len(args.Children) > 0 && args.Children[0].Type == ahoy.NODE_LAMBDA {
@@ -15074,8 +15575,8 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 
 	// List of dictionary-only methods (not ambiguous)
 	dictMethodsList := []string{
-		"size", "clear", "has_all", "keys", "values",
-		"stable_sort", "merge",
+		"size", "clear", "has", "has_all", "get", "remove", "delete", "keys", "values",
+		"sort_keys", "sort_values", "sort_keys_by_value", "sort", "stable_sort", "merge",
 	}
 
 	// Check if this is a string-only method
@@ -15169,6 +15670,8 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 			}
 		}
 		gen.output.WriteString(")")
+	} else if (isDictMethod || objectType == "dict") && methodName == "get" {
+		gen.generateDictGet(object, args)
 	} else if isDictMethod || objectType == "dict" {
 		// Track which dict method is used
 		gen.dictMethods[methodName] = true
@@ -15339,9 +15842,9 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 					}
 					// A borrowed static pushed/filled into an owned-strings
 					// array demotes element ownership (shell-only freeing).
-					if methodName == "fill" {
-						gen.demoteArrayStringOwnershipOnPush(object, arg)
-					}
+					// fill duplicates string values into every slot (the
+					// runtime helper copies them), so the array keeps its
+					// owning-strings status instead of being demoted.
 					// Pushed closures (by name or directly) carry their captures.
 					if (methodName == "push" || methodName == "fill") && arg.Type == ahoy.NODE_IDENTIFIER {
 						gen.markLambdaCapturesOf(arg.Value)
@@ -15356,7 +15859,8 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 					// A float goes in as a heap double: the array runtime reads
 					// AHOY_TYPE_FLOAT elements as double* (same as dicts).
 					argValueType := gen.inferType(arg)
-					if methodName == "push" && (argValueType == "float" || argValueType == "double") {
+					if (methodName == "push" || methodName == "fill" || methodName == "has") &&
+						(argValueType == "float" || argValueType == "double") {
 						gen.output.WriteString("ahoy_float_box(0, ")
 						gen.generateNodeInternal(arg, false)
 						gen.output.WriteString(")")
@@ -15450,6 +15954,12 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 					valueType := gen.getValueType(arg)
 					gen.output.WriteString(", ")
 					gen.output.WriteString(gen.getAhoyTypeEnum(valueType))
+					gen.output.WriteString(", ")
+					if object != nil && object.Type == ahoy.NODE_IDENTIFIER && gen.heapArrayOwnsStrings[object.Value] {
+						gen.output.WriteString("1")
+					} else {
+						gen.output.WriteString("0")
+					}
 				}
 			}
 		}
@@ -16321,7 +16831,24 @@ func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 			gen.output.WriteString("ahoy_box_struct(&(")
 			gen.output.WriteString(cType)
 			gen.output.WriteString("[1]){")
+			// Array-of-struct teardown deep-frees string fields; literal
+			// strings must therefore be duplicated during construction.
+			savedOwned := gen.pendingOwnedLiteralFields
+			if child.Type == ahoy.NODE_OBJECT_LITERAL {
+				if info := gen.structs[valueType]; info != nil {
+					owned := make(map[string]bool)
+					for _, f := range info.Fields {
+						if isStringLikeType(f.AhoyType) || isStringLikeType(f.Type) {
+							owned[f.Name] = true
+						}
+					}
+					if len(owned) > 0 {
+						gen.pendingOwnedLiteralFields = owned
+					}
+				}
+			}
 			gen.generateNode(child)
+			gen.pendingOwnedLiteralFields = savedOwned
 			gen.output.WriteString("}[0], sizeof(")
 			gen.output.WriteString(cType)
 			gen.output.WriteString("))")
@@ -18024,6 +18551,12 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		if node.Value == "format" {
 			return "string"
 		}
+		// stats.head copies elements without changing their type.
+		if node.Value == "stats_head" && len(node.Children) > 0 {
+			if at := gen.inferType(node.Children[0]); strings.HasPrefix(at, "array[") {
+				return at
+			}
+		}
 		// grow|buf, n| keeps the source buffer's element type.
 		if node.Value == "grow" && len(node.Children) > 0 {
 			if at := gen.inferType(node.Children[0]); strings.HasPrefix(at, "buffer[") {
@@ -18188,6 +18721,11 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 				if canonical, ok := ahoy.StdlibNamespaceFunction(nsPath, node.Value); ok {
 					if canonical == "jobs" {
 						return "pool"
+					}
+					if canonical == "stats_head" && len(node.Children) > 1 && len(node.Children[1].Children) > 0 {
+						if at := gen.inferType(node.Children[1].Children[0]); strings.HasPrefix(at, "array[") {
+							return at
+						}
 					}
 					if rt := stdlibReturnType(canonical); rt != "" {
 						return rt
@@ -18389,28 +18927,68 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			if node.Value == "size" {
 				return "int"
 			}
-			if node.Value == "has" || node.Value == "has_all" {
+			if node.Value == "has" || node.Value == "has_all" ||
+				node.Value == "remove" || node.Value == "delete" {
 				return "bool"
 			}
-			if node.Value == "keys" || node.Value == "values" {
+			if node.Value == "get" {
+				if len(node.Children) > 0 {
+					if vt := gen.dictExprValueType(node.Children[0]); vt != "" {
+						return vt
+					}
+				}
+				if len(node.Children) > 1 && len(node.Children[1].Children) > 0 {
+					if dt := gen.inferType(node.Children[1].Children[0]); dt != "" && dt != "null" {
+						return dt
+					}
+				}
+				return "intptr_t"
+			}
+			if node.Value == "keys" || node.Value == "values" || node.Value == "sort_values" {
 				return "array"
 			}
-			if node.Value == "sort" || node.Value == "stable_sort" || node.Value == "merge" {
+			if node.Value == "sort_keys" || node.Value == "sort_keys_by_value" ||
+				node.Value == "sort" || node.Value == "stable_sort" {
+				return "array[string]"
+			}
+			if node.Value == "merge" {
 				return "dict"
 			}
 		}
 
 		// Array methods that return arrays
 		if node.Value == "map" || node.Value == "filter" ||
-			node.Value == "sort" || node.Value == "sort_strings" || node.Value == "reverse" ||
+			node.Value == "sort" || node.Value == "sort_strings" || node.Value == "sort_by" || node.Value == "reverse" ||
 			node.Value == "shuffle" || node.Value == "push" ||
 			node.Value == "fill" || node.Value == "remove" {
+			if strings.HasPrefix(objectType, "array[") {
+				return objectType
+			}
 			return "array"
 		}
+		// find returns the element type: the value form returns the matching
+		// element, and the predicate form returns the element body's type.
+		if node.Value == "find" {
+			if len(node.Children) > 1 && len(node.Children[1].Children) > 0 &&
+				node.Children[1].Children[0].Type == ahoy.NODE_LAMBDA {
+				return gen.predicateElementType(node.Children[0])
+			}
+			if elem := gen.arrayElementTypeOf(node.Children[0]); elem != "" {
+				return elem
+			}
+			return "int"
+		}
 		// Array methods that return int
-		if node.Value == "total" || node.Value == "pop" ||
-			node.Value == "pick" || node.Value == "has" ||
-			node.Value == "count_if" || node.Value == "find_index" {
+		if node.Value == "has" {
+			return "bool"
+		}
+		if node.Value == "pop" || node.Value == "pick" {
+			if t := typedArrayPopElemType(gen, node); t != "" {
+				return t
+			}
+			return "int"
+		}
+		if node.Value == "total" || node.Value == "count_if" || node.Value == "find_index" {
 			return "int"
 		}
 		// The predicate builtins that answer with a yes or a no
@@ -21991,53 +22569,23 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 	// Growable buffers for the print helpers. A fixed 4 KiB buffer used to
 	// overflow when printing a large array (for example the lines returned
 	// by os.open_file), corrupting the heap and crashing at scope cleanup.
-	// snprintf(NULL, 0, ...) measures each piece before we grow. Keep this
-	// variadic-free: the Sea compiler does not support __VA_ARGS__.
-	if gen.arrayMethods["print_array"] || gen.arrayMethods["print_buffer"] || gen.arrayMethods["print_string_array"] {
-		gen.funcDecls.WriteString("static void ahoy_print_reserve(char** buf, size_t* cap, size_t off, size_t need) {\n")
-		gen.funcDecls.WriteString("    if (off + need <= *cap) return;\n")
-		gen.funcDecls.WriteString("    while (off + need > *cap) *cap *= 2;\n")
-		gen.funcDecls.WriteString("    *buf = (char*)ahoy_checked_realloc(*buf, *cap);\n")
-		gen.funcDecls.WriteString("}\n\n")
+	// The recursive formatter handles all scalar widths and nested
+	// collections; buffer printing still uses the measured append path.
+	if gen.arrayMethods["print_array"] || gen.arrayMethods["print_string_array"] || gen.dictMethods["print_dict"] {
+		writeValueFormatRuntime(gen)
+	}
+	if gen.arrayMethods["print_buffer"] || gen.arrayMethods["print_buffer_int"] {
+		writePrintReserve(gen)
 	}
 	// appendPrint emits a measured, bounds-checked append for one printf
 	// fragment. args already includes the leading comma and arguments.
-	appendPrint := func(format, args string) {
-		gen.funcDecls.WriteString("        { int __ahoy_pn = snprintf(NULL, 0, \"" + format + "\"" + args + ");\n")
-		gen.funcDecls.WriteString("          ahoy_print_reserve(&buffer, &cap, off, (size_t)__ahoy_pn + 1);\n")
-		gen.funcDecls.WriteString("          off += (size_t)sprintf(buffer + off, \"" + format + "\"" + args + "); }\n")
-	}
+	appendPrint := func(format, args string) { appendPrintTo(gen, format, args) }
 
-	// print_array helper - formats array for printing with type support
+	// print_array helper - the recursive formatter handles int64, bools,
+	// chars, nested arrays and dictionaries with one shared implementation.
 	if gen.arrayMethods["print_array"] {
 		gen.funcForwardDecls.WriteString("char* print_array_helper(AhoyArray* arr);\n")
-		gen.funcDecls.WriteString("char* print_array_helper(AhoyArray* arr) {\n")
-		gen.funcDecls.WriteString("    if (arr == NULL || arr->length == 0) return strdup(\"[]\");\n")
-		gen.funcDecls.WriteString("    size_t cap = 256, off = 0;\n")
-		gen.funcDecls.WriteString("    char* buffer = (char*)ahoy_checked_malloc(cap);\n")
-		appendPrint("[", "")
-		gen.funcDecls.WriteString("    for (size_t i = 0; i < arr->length; i++) {\n")
-		gen.funcDecls.WriteString("        if (i > 0) {\n")
-		appendPrint(", ", "")
-		gen.funcDecls.WriteString("        }\n")
-		gen.funcDecls.WriteString("        switch (arr->types[i]) {\n")
-		gen.funcDecls.WriteString("            case AHOY_TYPE_INT:\n")
-		appendPrint("%d", ", (int)arr->data[i]")
-		gen.funcDecls.WriteString("                break;\n")
-		gen.funcDecls.WriteString("            case AHOY_TYPE_FLOAT:\n")
-		appendPrint("%f", ", *((double*)(intptr_t)arr->data[i])")
-		gen.funcDecls.WriteString("                break;\n")
-		gen.funcDecls.WriteString("            case AHOY_TYPE_STRING:\n")
-		appendPrint("\\\"%s\\\"", ", (char*)(intptr_t)arr->data[i]")
-		gen.funcDecls.WriteString("                break;\n")
-		gen.funcDecls.WriteString("            case AHOY_TYPE_CHAR:\n")
-		appendPrint("'%c'", ", (char)arr->data[i]")
-		gen.funcDecls.WriteString("                break;\n")
-		gen.funcDecls.WriteString("        }\n")
-		gen.funcDecls.WriteString("    }\n")
-		appendPrint("]", "")
-		gen.funcDecls.WriteString("    return buffer;\n")
-		gen.funcDecls.WriteString("}\n\n")
+		gen.funcDecls.WriteString("char* print_array_helper(AhoyArray* arr) { return ahoy_fmt_array(arr, 0); }\n\n")
 	}
 
 	// print_buffer helper - formats buffer[f32] for printing
@@ -22074,24 +22622,10 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 		gen.funcDecls.WriteString("}\n\n")
 	}
 
-	// print_string_array helper - formats string array for printing
+	// print_string_array helper - delegates to the same typed formatter.
 	if gen.arrayMethods["print_string_array"] {
 		gen.funcForwardDecls.WriteString("char* print_string_array_helper(AhoyArray* arr);\n")
-		gen.funcDecls.WriteString("char* print_string_array_helper(AhoyArray* arr) {\n")
-		gen.funcDecls.WriteString("    if (arr == NULL || arr->length == 0) return strdup(\"[]\");\n")
-		gen.funcDecls.WriteString("    size_t cap = 256, off = 0;\n")
-		gen.funcDecls.WriteString("    char* buffer = (char*)ahoy_checked_malloc(cap);\n")
-		appendPrint("[", "")
-		gen.funcDecls.WriteString("    for (size_t i = 0; i < arr->length; i++) {\n")
-		gen.funcDecls.WriteString("        if (i > 0) {\n")
-		appendPrint(", ", "")
-		gen.funcDecls.WriteString("        }\n")
-		gen.funcDecls.WriteString("        char* str = (char*)(intptr_t)arr->data[i];\n")
-		appendPrint("\\\"%s\\\"", ", str")
-		gen.funcDecls.WriteString("    }\n")
-		appendPrint("]", "")
-		gen.funcDecls.WriteString("    return buffer;\n")
-		gen.funcDecls.WriteString("}\n\n")
+		gen.funcDecls.WriteString("char* print_string_array_helper(AhoyArray* arr) { return ahoy_fmt_array(arr, 0); }\n\n")
 	}
 
 	// bytes framing (little-endian): [u32 count][u8 lane][payload].
@@ -22225,6 +22759,9 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 	if len(gen.dictMethods) == 0 {
 		return
 	}
+	if gen.dictMethods["print_dict"] {
+		writeValueFormatRuntime(gen)
+	}
 
 	gen.funcDecls.WriteString("\n// Dictionary Helper Methods\n")
 
@@ -22232,9 +22769,41 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 	if gen.dictMethods["keys"] || gen.dictMethods["values"] {
 		gen.arrayImpls = true
 	}
+	// The deprecated sort aliases call sort_keys(); make sure its body is
+	// emitted even when the program only spells the old name.
+	if gen.dictMethods["sort"] || gen.dictMethods["stable_sort"] || gen.dictMethods["sort_values"] {
+		gen.dictMethods["sort_keys"] = true
+	}
+	if gen.dictMethods["sort_keys"] || gen.dictMethods["sort_values"] {
+		gen.arrayImpls = true
+	}
 
-	// Use stdlib definitions for standard dict methods
-	stdlibMethods := []string{"size", "clear", "has", "has_all", "keys", "values", "sort", "stable_sort", "merge"}
+	// Use stdlib definitions for standard dict methods. Front-declare them:
+	// method calls are emitted in per-source translation units while these
+	// definitions live in the runtime unit.
+	stdlibMethods := []string{"size", "clear", "has", "has_all", "get", "remove", "delete", "keys", "values", "sort_keys", "sort_values", "sort_keys_by_value", "sort", "stable_sort", "merge"}
+	dictPrototypes := map[string]string{
+		"size":               "int ahoy_dict_size(HashMap* dict);",
+		"clear":              "void ahoy_dict_clear(HashMap* dict);",
+		"has":                "int ahoy_dict_has(HashMap* dict, char* key);",
+		"has_all":            "int ahoy_dict_has_all(HashMap* dict, AhoyArray* keys);",
+		"get":                "", // emitted inline by generateDictGet
+		"remove":             "int ahoy_dict_remove(HashMap* dict, char* key);",
+		"delete":             "int ahoy_dict_delete(HashMap* dict, char* key);",
+		"keys":               "AhoyArray* ahoy_dict_keys(HashMap* dict);",
+		"values":             "AhoyArray* ahoy_dict_values(HashMap* dict);",
+		"sort_keys":          "AhoyArray* ahoy_dict_sort_keys(HashMap* dict);",
+		"sort_keys_by_value": "AhoyArray* ahoy_dict_sort_keys_by_value(HashMap* dict);",
+		"sort_values":        "AhoyArray* ahoy_dict_sort_values(HashMap* dict);",
+		"sort":               "AhoyArray* ahoy_dict_sort(HashMap* dict);",
+		"stable_sort":        "AhoyArray* ahoy_dict_stable_sort(HashMap* dict);",
+		"merge":              "HashMap* ahoy_dict_merge(HashMap* dict1, HashMap* dict2);",
+	}
+	for _, method := range stdlibMethods {
+		if gen.dictMethods[method] {
+			gen.funcForwardDecls.WriteString(dictPrototypes[method] + "\n")
+		}
+	}
 	for _, method := range stdlibMethods {
 		if gen.dictMethods[method] {
 			if stdlibFunc, ok := DictMethods[method]; ok {
@@ -22247,43 +22816,7 @@ func (gen *CodeGenerator) writeDictHelperFunctions() {
 	// print_dict helper - formats dict for printing (keep inline since it's complex)
 	if gen.dictMethods["print_dict"] {
 		gen.funcForwardDecls.WriteString("char* print_dict_helper(HashMap* dict);\n")
-		gen.funcDecls.WriteString("char* print_dict_helper(HashMap* dict) {\n")
-		gen.funcDecls.WriteString("    if (dict == NULL || dict->size == 0) return strdup(\"{}\");\n")
-		gen.funcDecls.WriteString("    char* buffer = malloc(4096);\n")
-		gen.funcDecls.WriteString("    int offset = 0;\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"{\");\n")
-		gen.funcDecls.WriteString("    int count = 0;\n")
-		gen.funcDecls.WriteString("    for (size_t i = 0; i < dict->capacity; i++) {\n")
-		gen.funcDecls.WriteString("        HashMapEntry* entry = dict->buckets[i];\n")
-		gen.funcDecls.WriteString("        while (entry != NULL) {\n")
-		gen.funcDecls.WriteString("            if (count > 0) offset += sprintf(buffer + offset, \", \");\n")
-		gen.funcDecls.WriteString("            offset += sprintf(buffer + offset, \"\\\"%s\\\": \", entry->key);\n")
-		gen.funcDecls.WriteString("            // Print value based on type\n")
-		gen.funcDecls.WriteString("            if (entry->value != NULL) {\n")
-		gen.funcDecls.WriteString("                switch(entry->valueType) {\n")
-		gen.funcDecls.WriteString("                    case AHOY_TYPE_INT:\n")
-		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"%d\", (int)(intptr_t)entry->value);\n")
-		gen.funcDecls.WriteString("                        break;\n")
-		gen.funcDecls.WriteString("                    case AHOY_TYPE_FLOAT:\n")
-		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"%g\", *((double*)entry->value));\n")
-		gen.funcDecls.WriteString("                        break;\n")
-		gen.funcDecls.WriteString("                    case AHOY_TYPE_STRING:\n")
-		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"\\\"%s\\\"\", (char*)entry->value);\n")
-		gen.funcDecls.WriteString("                        break;\n")
-		gen.funcDecls.WriteString("                    default:\n")
-		gen.funcDecls.WriteString("                        offset += sprintf(buffer + offset, \"%p\", entry->value);\n")
-		gen.funcDecls.WriteString("                        break;\n")
-		gen.funcDecls.WriteString("                }\n")
-		gen.funcDecls.WriteString("            } else {\n")
-		gen.funcDecls.WriteString("                offset += sprintf(buffer + offset, \"null\");\n")
-		gen.funcDecls.WriteString("            }\n")
-		gen.funcDecls.WriteString("            count++;\n")
-		gen.funcDecls.WriteString("            entry = entry->next;\n")
-		gen.funcDecls.WriteString("        }\n")
-		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    offset += sprintf(buffer + offset, \"}\");\n")
-		gen.funcDecls.WriteString("    return buffer;\n")
-		gen.funcDecls.WriteString("}\n\n")
+		gen.funcDecls.WriteString("char* print_dict_helper(HashMap* dict) { return ahoy_fmt_dict(dict, 0); }\n\n")
 
 		// Helper to format a single HashMap value as string
 		gen.funcDecls.WriteString("char* format_hashmap_value(HashMap* dict, const char* key) {\n")
@@ -22355,137 +22888,26 @@ func (gen *CodeGenerator) registerJSONFunctionTypes() {
 	gen.functionReturnTypes["ahoy_json_get_index"] = []string{"AhoyJSON*"}
 }
 
-// writeJSONHelperFunctions generates JSON parsing and writing functions
+// writeJSONHelperFunctions generates the JSON runtime. The parser is
+// bounded (64 MiB input, 64 nested containers), reports syntax errors through
+// the (value, error) convention, and decodes string escapes. The writer
+// serialises the whole tree to a growable buffer instead of the old 8 KiB
+// static placeholder.
 func (gen *CodeGenerator) writeJSONHelperFunctions() {
 	if !gen.useJSON {
 		return
 	}
+	// The dynamic-array implementation carries DynamicArray, and its
+	// AhoyArray helpers need the full struct declaration in main.h.
+	gen.arrayImpls = true
 
-	// Add JSON type definition and functions
-	gen.funcDecls.WriteString("\n// JSON Support\n")
-	gen.funcDecls.WriteString("struct AhoyJSON {\n")
-	gen.funcDecls.WriteString("    HashMap* data;  // For objects\n")
-	gen.funcDecls.WriteString("    DynamicArray* array_data;  // For arrays\n")
-	gen.funcDecls.WriteString("    char* string_value;  // For strings\n")
-	gen.funcDecls.WriteString("    double number_value;  // For numbers\n")
-	gen.funcDecls.WriteString("    int bool_value;  // For booleans\n")
-	gen.funcDecls.WriteString("    int is_null;\n")
-	gen.funcDecls.WriteString("    enum { JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER, JSON_BOOL, JSON_NULL } type;\n")
-	gen.funcDecls.WriteString("};\n\n")
-
-	// Forward declarations
-	gen.funcDecls.WriteString("AhoyJSON* ahoy_json_parse_value(const char** p);\n")
-	gen.funcDecls.WriteString("void ahoy_json_skip_whitespace(const char** p);\n\n")
-
-	// Skip whitespace
-	gen.funcDecls.WriteString("void ahoy_json_skip_whitespace(const char** p) {\n")
-	gen.funcDecls.WriteString("    while (**p == ' ' || **p == '\\t' || **p == '\\n' || **p == '\\r') (*p)++;\n")
-	gen.funcDecls.WriteString("}\n\n")
-
-	// Parse string
-	gen.funcDecls.WriteString("char* ahoy_json_parse_string(const char** p) {\n")
-	gen.funcDecls.WriteString("    (*p)++;  // Skip opening quote\n")
-	gen.funcDecls.WriteString("    const char* start = *p;\n")
-	gen.funcDecls.WriteString("    while (**p && **p != '\"') {\n")
-	gen.funcDecls.WriteString("        if (**p == '\\\\') (*p)++;  // Skip escaped char\n")
-	gen.funcDecls.WriteString("        (*p)++;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    int len = *p - start;\n")
-	gen.funcDecls.WriteString("    char* result = ahoy_checked_malloc(ahoy_checked_add((size_t)len, 1));\n")
-	gen.funcDecls.WriteString("    strncpy(result, start, len);\n")
-	gen.funcDecls.WriteString("    result[len] = 0;\n")
-	gen.funcDecls.WriteString("    (*p)++;  // Skip closing quote\n")
-	gen.funcDecls.WriteString("    return result;\n")
-	gen.funcDecls.WriteString("}\n\n")
-
-	// Parse number
-	gen.funcDecls.WriteString("double ahoy_json_parse_number(const char** p) {\n")
-	gen.funcDecls.WriteString("    return strtod(*p, (char**)p);\n")
-	gen.funcDecls.WriteString("}\n\n")
-
-	// Parse object
-	gen.funcDecls.WriteString("AhoyJSON* ahoy_json_parse_object(const char** p) {\n")
-	gen.funcDecls.WriteString("    AhoyJSON* json = malloc(sizeof(AhoyJSON));\n")
-	gen.funcDecls.WriteString("    json->type = JSON_OBJECT;\n")
-	gen.funcDecls.WriteString("    json->data = createHashMap(16);\n")
-	gen.funcDecls.WriteString("    (*p)++;  // Skip '{'\n")
-	gen.funcDecls.WriteString("    ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("    if (**p == '}') { (*p)++; return json; }\n")
-	gen.funcDecls.WriteString("    while (1) {\n")
-	gen.funcDecls.WriteString("        ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("        if (**p != '\"') break;\n")
-	gen.funcDecls.WriteString("        char* key = ahoy_json_parse_string(p);\n")
-	gen.funcDecls.WriteString("        ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("        if (**p == ':') (*p)++;\n")
-	gen.funcDecls.WriteString("        ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("        AhoyJSON* value = ahoy_json_parse_value(p);\n")
-	gen.funcDecls.WriteString("        hashMapPut(json->data, key, value);\n")
-	gen.funcDecls.WriteString("        ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("        if (**p == ',') { (*p)++; continue; }\n")
-	gen.funcDecls.WriteString("        if (**p == '}') break;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    if (**p == '}') (*p)++;\n")
-	gen.funcDecls.WriteString("    return json;\n")
-	gen.funcDecls.WriteString("}\n\n")
-
-	// Parse array
-	gen.funcDecls.WriteString("AhoyJSON* ahoy_json_parse_array(const char** p) {\n")
-	gen.funcDecls.WriteString("    AhoyJSON* json = malloc(sizeof(AhoyJSON));\n")
-	gen.funcDecls.WriteString("    json->type = JSON_ARRAY;\n")
-	gen.funcDecls.WriteString("    json->array_data = createArray(16);\n")
-	gen.funcDecls.WriteString("    (*p)++;  // Skip '['\n")
-	gen.funcDecls.WriteString("    ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("    if (**p == ']') { (*p)++; return json; }\n")
-	gen.funcDecls.WriteString("    while (1) {\n")
-	gen.funcDecls.WriteString("        ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("        AhoyJSON* value = ahoy_json_parse_value(p);\n")
-	gen.funcDecls.WriteString("        arrayPush(json->array_data, value);\n")
-	gen.funcDecls.WriteString("        ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("        if (**p == ',') { (*p)++; continue; }\n")
-	gen.funcDecls.WriteString("        if (**p == ']') break;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    if (**p == ']') (*p)++;\n")
-	gen.funcDecls.WriteString("    return json;\n")
-	gen.funcDecls.WriteString("}\n\n")
-
-	// Parse value (main parser)
-	gen.funcDecls.WriteString("AhoyJSON* ahoy_json_parse_value(const char** p) {\n")
-	gen.funcDecls.WriteString("    ahoy_json_skip_whitespace(p);\n")
-	gen.funcDecls.WriteString("    AhoyJSON* json = malloc(sizeof(AhoyJSON));\n")
-	gen.funcDecls.WriteString("    if (**p == '{') return ahoy_json_parse_object(p);\n")
-	gen.funcDecls.WriteString("    if (**p == '[') return ahoy_json_parse_array(p);\n")
-	gen.funcDecls.WriteString("    if (**p == '\"') {\n")
-	gen.funcDecls.WriteString("        json->type = JSON_STRING;\n")
-	gen.funcDecls.WriteString("        json->string_value = ahoy_json_parse_string(p);\n")
-	gen.funcDecls.WriteString("        return json;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    if (strncmp(*p, \"true\", 4) == 0) {\n")
-	gen.funcDecls.WriteString("        json->type = JSON_BOOL; json->bool_value = 1; *p += 4; return json;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    if (strncmp(*p, \"false\", 5) == 0) {\n")
-	gen.funcDecls.WriteString("        json->type = JSON_BOOL; json->bool_value = 0; *p += 5; return json;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    if (strncmp(*p, \"null\", 4) == 0) {\n")
-	gen.funcDecls.WriteString("        json->type = JSON_NULL; json->is_null = 1; *p += 4; return json;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    // Number\n")
-	gen.funcDecls.WriteString("    json->type = JSON_NUMBER;\n")
-	gen.funcDecls.WriteString("    json->number_value = ahoy_json_parse_number(p);\n")
-	gen.funcDecls.WriteString("    return json;\n")
-	gen.funcDecls.WriteString("}\n\n")
-
-	// JSON type must be forward declared first, then define return struct
 	gen.funcReturnStructs.WriteString("// Forward declare JSON type\n")
 	gen.funcReturnStructs.WriteString("typedef struct AhoyJSON AhoyJSON;\n\n")
-
-	// json_read function - use multi-return struct naming convention
 	gen.funcReturnStructs.WriteString("// JSON read return type\n")
 	gen.funcReturnStructs.WriteString("typedef struct {\n")
 	gen.funcReturnStructs.WriteString("    AhoyJSON* ret0;\n")
 	gen.funcReturnStructs.WriteString("    char* ret1;\n")
 	gen.funcReturnStructs.WriteString("} json_read_return;\n\n")
-
-	// Forward declare the read_json function and helpers
 	gen.funcReturnStructs.WriteString("json_read_return ahoy_json_read(const char* filename);\n")
 	gen.funcReturnStructs.WriteString("char* ahoy_json_write(const char* filename, AhoyJSON* json);\n")
 	gen.funcReturnStructs.WriteString("AhoyJSON* ahoy_json_get(AhoyJSON* json, const char* key);\n")
@@ -22494,125 +22916,372 @@ func (gen *CodeGenerator) writeJSONHelperFunctions() {
 	gen.funcReturnStructs.WriteString("double ahoy_json_number(AhoyJSON* json);\n")
 	gen.funcReturnStructs.WriteString("int ahoy_json_int(AhoyJSON* json);\n")
 	gen.funcReturnStructs.WriteString("int ahoy_json_bool(AhoyJSON* json);\n")
-	gen.funcReturnStructs.WriteString("char* ahoy_json_stringify(AhoyJSON* json);\n\n")
+	gen.funcReturnStructs.WriteString("char* ahoy_json_stringify(AhoyJSON* json);\n")
+	gen.funcReturnStructs.WriteString("void ahoy_json_free(AhoyJSON* json);\n\n")
 
-	gen.funcDecls.WriteString("json_read_return ahoy_json_read(const char* filename) {\n")
-	gen.funcDecls.WriteString("    json_read_return result = {NULL, NULL};\n")
-	gen.funcDecls.WriteString("    FILE* f = fopen(filename, \"r\");\n")
-	gen.funcDecls.WriteString("    if (!f) {\n")
-	gen.funcDecls.WriteString("        result.ret1 = strdup(\"Failed to open file\");\n")
-	gen.funcDecls.WriteString("        return result;\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("    fseek(f, 0, SEEK_END);\n")
-	gen.funcDecls.WriteString("    long size = ftell(f);\n")
-	gen.funcDecls.WriteString("    fseek(f, 0, SEEK_SET);\n")
-	gen.funcDecls.WriteString("    char* content = ahoy_checked_malloc(ahoy_checked_add(size, 1));\n")
-	gen.funcDecls.WriteString("    fread(content, 1, size, f);\n")
-	gen.funcDecls.WriteString("    content[size] = 0;\n")
-	gen.funcDecls.WriteString("    fclose(f);\n")
-	gen.funcDecls.WriteString("    const char* p = content;\n")
-	gen.funcDecls.WriteString("    result.ret0 = ahoy_json_parse_value(&p);\n")
-	gen.funcDecls.WriteString("    return result;\n")
-	gen.funcDecls.WriteString("}\n\n")
+	jsonRuntime := `
+// ---- JSON runtime (parser, writer, accessors) ----
+struct AhoyJSON {
+    HashMap* data;
+    DynamicArray* array_data;
+    char* string_value;
+    double number_value;
+    int bool_value;
+    int is_null;
+    enum { JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER, JSON_BOOL, JSON_NULL } type;
+};
 
-	// json_write function (simplified - just converts to string)
-	gen.funcDecls.WriteString("char* ahoy_json_write(const char* filename, AhoyJSON* json) {\n")
-	gen.funcDecls.WriteString("    // TODO: Implement JSON serialization\n")
-	gen.funcDecls.WriteString("    return \"Not implemented yet\";\n")
-	gen.funcDecls.WriteString("}\n\n")
+static const char* __ahoy_json_error = NULL;
+static int __ahoy_json_depth = 0;
 
-	// Helper to access JSON properties
-	gen.funcDecls.WriteString("AhoyJSON* ahoy_json_get(AhoyJSON* json, const char* key) {\n")
-	gen.funcDecls.WriteString("    if (!json || json->type != JSON_OBJECT) return NULL;\n")
-	gen.funcDecls.WriteString("    return (AhoyJSON*)hashMapGet(json->data, key);\n")
-	gen.funcDecls.WriteString("}\n\n")
+static void ahoy_json_fail(const char* msg) {
+    if (__ahoy_json_error == NULL) __ahoy_json_error = msg;
+}
 
-	gen.funcDecls.WriteString("AhoyJSON* ahoy_json_get_index(AhoyJSON* json, int index) {\n")
-	gen.funcDecls.WriteString("    if (!json || json->type != JSON_ARRAY) return NULL;\n")
-	gen.funcDecls.WriteString("    if (index < 0 || index >= json->array_data->size) return NULL;\n")
-	gen.funcDecls.WriteString("    return (AhoyJSON*)json->array_data->data[index];\n")
-	gen.funcDecls.WriteString("}\n\n")
+static void ahoy_json_skip_whitespace(const char** p) {
+    while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+}
 
-	// Add value extraction helpers
-	gen.funcDecls.WriteString("// Extract string value from JSON\n")
-	gen.funcDecls.WriteString("char* ahoy_json_string(AhoyJSON* json) {\n")
-	gen.funcDecls.WriteString("    if (!json) return \"\";\n")
-	gen.funcDecls.WriteString("    if (json->type == JSON_STRING) return json->string_value;\n")
-	gen.funcDecls.WriteString("    return \"\";\n")
-	gen.funcDecls.WriteString("}\n\n")
+static int ahoy_json_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+    if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+    return -1;
+}
 
-	gen.funcDecls.WriteString("// Extract number value from JSON\n")
-	gen.funcDecls.WriteString("double ahoy_json_number(AhoyJSON* json) {\n")
-	gen.funcDecls.WriteString("    if (!json) return 0.0;\n")
-	gen.funcDecls.WriteString("    if (json->type == JSON_NUMBER) return json->number_value;\n")
-	gen.funcDecls.WriteString("    return 0.0;\n")
-	gen.funcDecls.WriteString("}\n\n")
+static char* ahoy_json_parse_string(const char** p) {
+    if (**p != '"') { ahoy_json_fail("expected string"); return NULL; }
+    (*p)++;
+    char* out = (char*)ahoy_checked_malloc(64);
+    size_t cap = 64, len = 0;
+    while (**p && **p != '"') {
+        unsigned char c = (unsigned char)**p;
+        if (c == '\\') {
+            (*p)++;
+            switch (**p) {
+                case '"': c = '"'; break;
+                case '\\': c = '\\'; break;
+                case '/': c = '/'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case 'u': {
+                    int code = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int h = ahoy_json_hex((*p)[1 + i]);
+                        if (h < 0) { ahoy_json_fail("bad unicode escape"); free(out); return NULL; }
+                        code = code * 16 + h;
+                    }
+                    *p += 4;
+                    if (code < 0x80) c = (unsigned char)code;
+                    else if (code < 0x800) {
+                        if (len + 2 > cap) { cap *= 2; out = (char*)ahoy_checked_realloc(out, cap); }
+                        out[len++] = (char)(0xC0 | (code >> 6));
+                        out[len++] = (char)(0x80 | (code & 0x3F));
+                        (*p)++;
+                        continue;
+                    } else {
+                        if (len + 3 > cap) { cap *= 2; out = (char*)ahoy_checked_realloc(out, cap); }
+                        out[len++] = (char)(0xE0 | (code >> 12));
+                        out[len++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                        out[len++] = (char)(0x80 | (code & 0x3F));
+                        (*p)++;
+                        continue;
+                    }
+                    break;
+                }
+                default: ahoy_json_fail("bad escape"); free(out); return NULL;
+            }
+        }
+        if (len + 2 > cap) { cap *= 2; out = (char*)ahoy_checked_realloc(out, cap); }
+        out[len++] = (char)c;
+        (*p)++;
+    }
+    if (**p != '"') { ahoy_json_fail("unterminated string"); free(out); return NULL; }
+    (*p)++;
+    out[len] = 0;
+    return out;
+}
 
-	gen.funcDecls.WriteString("// Extract int value from JSON\n")
-	gen.funcDecls.WriteString("int ahoy_json_int(AhoyJSON* json) {\n")
-	gen.funcDecls.WriteString("    if (!json) return 0;\n")
-	gen.funcDecls.WriteString("    if (json->type == JSON_NUMBER) return (int)json->number_value;\n")
-	gen.funcDecls.WriteString("    return 0;\n")
-	gen.funcDecls.WriteString("}\n\n")
+static double ahoy_json_parse_number(const char** p) {
+    char* end = NULL;
+    double value = strtod(*p, &end);
+    if (end == *p) { ahoy_json_fail("expected number"); return 0.0; }
+    *p = end;
+    return value;
+}
 
-	gen.funcDecls.WriteString("// Extract bool value from JSON\n")
-	gen.funcDecls.WriteString("int ahoy_json_bool(AhoyJSON* json) {\n")
-	gen.funcDecls.WriteString("    if (!json) return 0;\n")
-	gen.funcDecls.WriteString("    if (json->type == JSON_BOOL) return json->bool_value;\n")
-	gen.funcDecls.WriteString("    return 0;\n")
-	gen.funcDecls.WriteString("}\n\n")
+static AhoyJSON* ahoy_json_parse_value(const char** p);
+void ahoy_json_free(AhoyJSON* json);
 
-	// JSON stringify function (forward declare helper)
-	gen.funcDecls.WriteString("// Forward declare recursive helper\n")
-	gen.funcDecls.WriteString("void ahoy_json_stringify_helper(AhoyJSON* json, char* buffer, int* pos, int max_size);\n\n")
+static AhoyJSON* ahoy_json_new(void) {
+    AhoyJSON* json = (AhoyJSON*)calloc(1, sizeof(AhoyJSON));
+    if (!json) ahoy_json_fail("out of memory");
+    return json;
+}
 
-	gen.funcDecls.WriteString("// Recursive helper for stringify\n")
-	gen.funcDecls.WriteString("void ahoy_json_stringify_helper(AhoyJSON* json, char* buffer, int* pos, int max_size) {\n")
-	gen.funcDecls.WriteString("    if (!json || *pos >= max_size - 1) return;\n")
-	gen.funcDecls.WriteString("    \n")
-	gen.funcDecls.WriteString("    switch(json->type) {\n")
-	gen.funcDecls.WriteString("        case JSON_STRING:\n")
-	gen.funcDecls.WriteString("            *pos += snprintf(buffer + *pos, max_size - *pos, \"\\\"%s\\\"\", json->string_value ? json->string_value : \"\");\n")
-	gen.funcDecls.WriteString("            break;\n")
-	gen.funcDecls.WriteString("        case JSON_NUMBER:\n")
-	gen.funcDecls.WriteString("            if (json->number_value == (int)json->number_value) {\n")
-	gen.funcDecls.WriteString("                *pos += snprintf(buffer + *pos, max_size - *pos, \"%d\", (int)json->number_value);\n")
-	gen.funcDecls.WriteString("            } else {\n")
-	gen.funcDecls.WriteString("                *pos += snprintf(buffer + *pos, max_size - *pos, \"%g\", json->number_value);\n")
-	gen.funcDecls.WriteString("            }\n")
-	gen.funcDecls.WriteString("            break;\n")
-	gen.funcDecls.WriteString("        case JSON_BOOL:\n")
-	gen.funcDecls.WriteString("            *pos += snprintf(buffer + *pos, max_size - *pos, \"%s\", json->bool_value ? \"true\" : \"false\");\n")
-	gen.funcDecls.WriteString("            break;\n")
-	gen.funcDecls.WriteString("        case JSON_NULL:\n")
-	gen.funcDecls.WriteString("            *pos += snprintf(buffer + *pos, max_size - *pos, \"null\");\n")
-	gen.funcDecls.WriteString("            break;\n")
-	gen.funcDecls.WriteString("        case JSON_OBJECT:\n")
-	gen.funcDecls.WriteString("            // For objects, we'd need to iterate the internal HashMap\n")
-	gen.funcDecls.WriteString("            // For now, just show it's an object\n")
-	gen.funcDecls.WriteString("            *pos += snprintf(buffer + *pos, max_size - *pos, \"{...}\");\n")
-	gen.funcDecls.WriteString("            break;\n")
-	gen.funcDecls.WriteString("        case JSON_ARRAY: {\n")
-	gen.funcDecls.WriteString("            *pos += snprintf(buffer + *pos, max_size - *pos, \"[\");\n")
-	gen.funcDecls.WriteString("            for (int i = 0; i < json->array_data->size && *pos < max_size - 1; i++) {\n")
-	gen.funcDecls.WriteString("                if (i > 0) *pos += snprintf(buffer + *pos, max_size - *pos, \",\");\n")
-	gen.funcDecls.WriteString("                ahoy_json_stringify_helper((AhoyJSON*)json->array_data->data[i], buffer, pos, max_size);\n")
-	gen.funcDecls.WriteString("            }\n")
-	gen.funcDecls.WriteString("            *pos += snprintf(buffer + *pos, max_size - *pos, \"]\");\n")
-	gen.funcDecls.WriteString("            break;\n")
-	gen.funcDecls.WriteString("        }\n")
-	gen.funcDecls.WriteString("    }\n")
-	gen.funcDecls.WriteString("}\n\n")
+static AhoyJSON* ahoy_json_parse_object(const char** p) {
+    AhoyJSON* json = ahoy_json_new();
+    if (!json) return NULL;
+    json->type = JSON_OBJECT;
+    json->data = createHashMap(16);
+    (*p)++;
+    if (++__ahoy_json_depth > 64) { ahoy_json_fail("JSON nesting too deep"); ahoy_json_free(json); return NULL; }
+    ahoy_json_skip_whitespace(p);
+    if (**p == '}') { (*p)++; __ahoy_json_depth--; return json; }
+    for (;;) {
+        ahoy_json_skip_whitespace(p);
+        char* key = ahoy_json_parse_string(p);
+        if (!key) { ahoy_json_free(json); return NULL; }
+        ahoy_json_skip_whitespace(p);
+        if (**p != ':') { free(key); ahoy_json_fail("expected ':'"); ahoy_json_free(json); return NULL; }
+        (*p)++;
+        ahoy_json_skip_whitespace(p);
+        AhoyJSON* value = ahoy_json_parse_value(p);
+        if (!value) { free(key); ahoy_json_free(json); return NULL; }
+        hashMapPutTyped(json->data, key, value, AHOY_TYPE_STRUCT);
+        free(key);
+        ahoy_json_skip_whitespace(p);
+        if (**p == ',') { (*p)++; continue; }
+        if (**p == '}') { (*p)++; break; }
+        ahoy_json_fail("expected ',' or '}'");
+        ahoy_json_free(json);
+        return NULL;
+    }
+    __ahoy_json_depth--;
+    return json;
+}
 
-	gen.funcDecls.WriteString("// Stringify JSON object for printing\n")
-	gen.funcDecls.WriteString("char* ahoy_json_stringify(AhoyJSON* json) {\n")
-	gen.funcDecls.WriteString("    static char buffer[8192];\n")
-	gen.funcDecls.WriteString("    int pos = 0;\n")
-	gen.funcDecls.WriteString("    if (!json) return \"null\";\n")
-	gen.funcDecls.WriteString("    ahoy_json_stringify_helper(json, buffer, &pos, 8192);\n")
-	gen.funcDecls.WriteString("    buffer[pos] = '\\0';\n")
-	gen.funcDecls.WriteString("    return buffer;\n")
-	gen.funcDecls.WriteString("}\n\n")
+static AhoyJSON* ahoy_json_parse_array(const char** p) {
+    AhoyJSON* json = ahoy_json_new();
+    if (!json) return NULL;
+    json->type = JSON_ARRAY;
+    json->array_data = createArray(8);
+    (*p)++;
+    if (++__ahoy_json_depth > 64) { ahoy_json_fail("JSON nesting too deep"); ahoy_json_free(json); return NULL; }
+    ahoy_json_skip_whitespace(p);
+    if (**p == ']') { (*p)++; __ahoy_json_depth--; return json; }
+    for (;;) {
+        ahoy_json_skip_whitespace(p);
+        AhoyJSON* value = ahoy_json_parse_value(p);
+        if (!value) { ahoy_json_free(json); return NULL; }
+        arrayPush(json->array_data, value);
+        ahoy_json_skip_whitespace(p);
+        if (**p == ',') { (*p)++; continue; }
+        if (**p == ']') { (*p)++; break; }
+        ahoy_json_fail("expected ',' or ']'");
+        ahoy_json_free(json);
+        return NULL;
+    }
+    __ahoy_json_depth--;
+    return json;
+}
+
+static AhoyJSON* ahoy_json_parse_value(const char** p) {
+    ahoy_json_skip_whitespace(p);
+    if (**p == 0) { ahoy_json_fail("unexpected end of JSON"); return NULL; }
+    if (**p == '{') return ahoy_json_parse_object(p);
+    if (**p == '[') return ahoy_json_parse_array(p);
+    AhoyJSON* json = ahoy_json_new();
+    if (!json) return NULL;
+    if (**p == '"') {
+        json->type = JSON_STRING;
+        json->string_value = ahoy_json_parse_string(p);
+        if (!json->string_value) { free(json); return NULL; }
+        return json;
+    }
+    if (strncmp(*p, "true", 4) == 0) { json->type = JSON_BOOL; json->bool_value = 1; *p += 4; return json; }
+    if (strncmp(*p, "false", 5) == 0) { json->type = JSON_BOOL; json->bool_value = 0; *p += 5; return json; }
+    if (strncmp(*p, "null", 4) == 0) { json->type = JSON_NULL; json->is_null = 1; *p += 4; return json; }
+    json->type = JSON_NUMBER;
+    json->number_value = ahoy_json_parse_number(p);
+    if (__ahoy_json_error) { free(json); return NULL; }
+    return json;
+}
+
+void ahoy_json_free(AhoyJSON* json) {
+    if (!json) return;
+    if (json->type == JSON_STRING) free(json->string_value);
+    else if (json->type == JSON_OBJECT && json->data) {
+        for (size_t i = 0; i < json->data->capacity; i++) {
+            for (HashMapEntry* e = json->data->buckets[i]; e; e = e->next) ahoy_json_free((AhoyJSON*)e->value);
+        }
+        freeHashMap(json->data);
+    } else if (json->type == JSON_ARRAY && json->array_data) {
+        for (size_t i = 0; i < json->array_data->size; i++) ahoy_json_free((AhoyJSON*)json->array_data->data[i]);
+        freeArray(json->array_data);
+    }
+    free(json);
+}
+
+static int ahoy_json_put(char** buf, size_t* cap, size_t* off, const char* s) {
+    size_t n = strlen(s);
+    if (*off + n + 1 > *cap) {
+        while (*off + n + 1 > *cap) *cap = (*cap ? *cap * 2 : 128);
+        *buf = (char*)ahoy_checked_realloc(*buf, *cap);
+    }
+    memcpy(*buf + *off, s, n);
+    *off += n;
+    (*buf)[*off] = 0;
+    return 1;
+}
+
+static void ahoy_json_put_escaped(char** buf, size_t* cap, size_t* off, const char* s) {
+    ahoy_json_put(buf, cap, off, "\"");
+    for (size_t i = 0; s && s[i]; i++) {
+        char tmp[8];
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"': ahoy_json_put(buf, cap, off, "\\\""); break;
+            case '\\': ahoy_json_put(buf, cap, off, "\\\\"); break;
+            case '\n': ahoy_json_put(buf, cap, off, "\\n"); break;
+            case '\r': ahoy_json_put(buf, cap, off, "\\r"); break;
+            case '\t': ahoy_json_put(buf, cap, off, "\\t"); break;
+            case '\b': ahoy_json_put(buf, cap, off, "\\b"); break;
+            case '\f': ahoy_json_put(buf, cap, off, "\\f"); break;
+            default:
+                if (c < 0x20) { snprintf(tmp, sizeof(tmp), "\\u%04x", c); ahoy_json_put(buf, cap, off, tmp); }
+                else { tmp[0] = (char)c; tmp[1] = 0; ahoy_json_put(buf, cap, off, tmp); }
+        }
+    }
+    ahoy_json_put(buf, cap, off, "\"");
+}
+
+static void ahoy_json_serialize(AhoyJSON* json, char** buf, size_t* cap, size_t* off) {
+    if (!json) { ahoy_json_put(buf, cap, off, "null"); return; }
+    char tmp[64];
+    switch (json->type) {
+        case JSON_NULL: ahoy_json_put(buf, cap, off, "null"); break;
+        case JSON_BOOL: ahoy_json_put(buf, cap, off, json->bool_value ? "true" : "false"); break;
+        case JSON_NUMBER:
+            if (json->number_value == (long long)json->number_value)
+                snprintf(tmp, sizeof(tmp), "%lld", (long long)json->number_value);
+            else snprintf(tmp, sizeof(tmp), "%.17g", json->number_value);
+            ahoy_json_put(buf, cap, off, tmp);
+            break;
+        case JSON_STRING: ahoy_json_put_escaped(buf, cap, off, json->string_value); break;
+        case JSON_ARRAY:
+            ahoy_json_put(buf, cap, off, "[");
+            for (size_t i = 0; i < json->array_data->size; i++) {
+                if (i) ahoy_json_put(buf, cap, off, ",");
+                ahoy_json_serialize((AhoyJSON*)json->array_data->data[i], buf, cap, off);
+            }
+            ahoy_json_put(buf, cap, off, "]");
+            break;
+        case JSON_OBJECT:
+            ahoy_json_put(buf, cap, off, "{");
+            {
+                int count = 0;
+                for (size_t i = 0; i < json->data->capacity; i++) {
+                    for (HashMapEntry* e = json->data->buckets[i]; e; e = e->next) {
+                        if (count++) ahoy_json_put(buf, cap, off, ",");
+                        ahoy_json_put_escaped(buf, cap, off, e->key);
+                        ahoy_json_put(buf, cap, off, ":");
+                        ahoy_json_serialize((AhoyJSON*)e->value, buf, cap, off);
+                    }
+                }
+            }
+            ahoy_json_put(buf, cap, off, "}");
+            break;
+    }
+}
+
+static char* ahoy_json_serialize_alloc(AhoyJSON* json) {
+    char* buf = (char*)ahoy_checked_malloc(128);
+    size_t cap = 128, off = 0;
+    buf[0] = 0;
+    ahoy_json_serialize(json, &buf, &cap, &off);
+    return buf;
+}
+
+json_read_return ahoy_json_read(const char* filename) {
+    json_read_return result = {NULL, NULL};
+    if (!filename || !filename[0]) { result.ret1 = strdup("empty JSON path"); return result; }
+    FILE* f = fopen(filename, "rb");
+    if (!f) { result.ret1 = strdup("failed to open JSON file"); return result; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); result.ret1 = strdup("cannot seek JSON file"); return result; }
+    long size = ftell(f);
+    if (size < 0 || size > 64L * 1024L * 1024L) {
+        fclose(f); result.ret1 = strdup(size < 0 ? "cannot size JSON file" : "JSON file too large"); return result;
+    }
+    rewind(f);
+    char* content = (char*)ahoy_checked_malloc((size_t)size + 1);
+    size_t got = fread(content, 1, (size_t)size, f);
+    fclose(f);
+    if (got != (size_t)size) { free(content); result.ret1 = strdup("failed to read JSON file"); return result; }
+    content[size] = 0;
+    __ahoy_json_error = NULL;
+    __ahoy_json_depth = 0;
+    const char* p = content;
+    result.ret0 = ahoy_json_parse_value(&p);
+    ahoy_json_skip_whitespace(&p);
+    if (__ahoy_json_error || result.ret0 == NULL) {
+        if (__ahoy_json_error == NULL) __ahoy_json_error = "invalid JSON";
+        free(content);
+        if (result.ret0) ahoy_json_free(result.ret0);
+        result.ret0 = NULL;
+        result.ret1 = strdup(__ahoy_json_error);
+        return result;
+    }
+    if (*p != 0) {
+        free(content);
+        ahoy_json_free(result.ret0);
+        result.ret0 = NULL;
+        result.ret1 = strdup("trailing data after JSON value");
+        return result;
+    }
+    free(content);
+    return result;
+}
+
+char* ahoy_json_write(const char* filename, AhoyJSON* json) {
+    if (!filename || !filename[0]) return strdup("empty JSON path");
+    char* text = ahoy_json_serialize_alloc(json);
+    FILE* f = fopen(filename, "wb");
+    if (!f) { free(text); return strdup("failed to open JSON output"); }
+    size_t len = strlen(text);
+    size_t wrote = fwrite(text, 1, len, f);
+    int closeErr = fclose(f);
+    free(text);
+    if (wrote != len || closeErr != 0) return strdup("failed to write JSON");
+    return NULL;
+}
+
+char* ahoy_json_stringify(AhoyJSON* json) {
+    return ahoy_json_serialize_alloc(json);
+}
+
+AhoyJSON* ahoy_json_get(AhoyJSON* json, const char* key) {
+    if (!json || json->type != JSON_OBJECT || !key) return NULL;
+    return (AhoyJSON*)hashMapGet(json->data, key);
+}
+
+AhoyJSON* ahoy_json_get_index(AhoyJSON* json, int index) {
+    if (!json || json->type != JSON_ARRAY) return NULL;
+    if (index < 0 || (size_t)index >= json->array_data->size) return NULL;
+    return (AhoyJSON*)json->array_data->data[index];
+}
+
+char* ahoy_json_string(AhoyJSON* json) {
+    if (!json || json->type != JSON_STRING || !json->string_value) return "";
+    return json->string_value;
+}
+
+double ahoy_json_number(AhoyJSON* json) {
+    return json && json->type == JSON_NUMBER ? json->number_value : 0.0;
+}
+
+int ahoy_json_int(AhoyJSON* json) {
+    return json && json->type == JSON_NUMBER ? (int)json->number_value : 0;
+}
+
+int ahoy_json_bool(AhoyJSON* json) {
+    return json && json->type == JSON_BOOL ? json->bool_value : 0;
+}
+`
+	gen.funcDecls.WriteString(jsonRuntime)
 }
 
 // Process format string to replace %v and %t with appropriate C format specifiers
@@ -22874,7 +23543,7 @@ func (gen *CodeGenerator) getValueType(node *ahoy.ASTNode) string {
 	case ahoy.NODE_CHAR:
 		return "char"
 	case ahoy.NODE_BOOLEAN:
-		return "int" // bool stored as int
+		return "bool" // tagged separately so array/container printing can show true/false
 	case ahoy.NODE_BINARY_OP:
 		// Mirror inferType promotion so e.g. a pushed or literal
 		// `a.x * b.y` boxes as float instead of truncating to int.
@@ -22991,15 +23660,30 @@ func (gen *CodeGenerator) getValueType(node *ahoy.ASTNode) string {
 // Get AhoyValueType enum for a type string
 func (gen *CodeGenerator) getAhoyTypeEnum(typeName string) string {
 	switch typeName {
-	case "int", "bool":
+	case "int":
 		return "AHOY_TYPE_INT"
-	case "float", "double":
+	case "bool":
+		return "AHOY_TYPE_BOOL"
+	case "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "int64_t", "uint64_t", "intptr_t", "uintptr_t", "size_t":
+		return "AHOY_TYPE_I64"
+	case "float", "double", "f32":
 		return "AHOY_TYPE_FLOAT"
-	case "string", "char*":
+	case "string", "error", "char*", "const char*":
 		return "AHOY_TYPE_STRING"
 	case "char":
 		return "AHOY_TYPE_CHAR"
+	case "array", "dict":
+		if typeName == "array" {
+			return "AHOY_TYPE_ARRAY"
+		}
+		return "AHOY_TYPE_DICT"
 	default:
+		if strings.HasPrefix(typeName, "array[") || typeName == "AhoyArray*" {
+			return "AHOY_TYPE_ARRAY"
+		}
+		if strings.HasPrefix(typeName, "dict[") || strings.HasPrefix(typeName, "dict<") || typeName == "HashMap*" {
+			return "AHOY_TYPE_DICT"
+		}
 		// Check if it's a known struct type
 		if _, isStruct := gen.structs[typeName]; isStruct {
 			return "AHOY_TYPE_STRUCT"
@@ -23027,6 +23711,118 @@ func isArrayLikeType(t string) bool {
 	return t == "array" || strings.HasPrefix(t, "array[") || t == "AhoyArray*"
 }
 
+// arrayElementTypeOf returns the element type of an array expression, or ""
+// when it is untyped. It is used by copy/sort helpers that need to know
+// whether slots own heap storage.
+func (gen *CodeGenerator) arrayElementTypeOf(expr *ahoy.ASTNode) string {
+	t := gen.inferType(expr)
+	if !strings.HasPrefix(t, "array[") || !strings.HasSuffix(t, "]") {
+		return ""
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(t, "array["), "]")
+}
+
+// deepCopyElemSupported reports whether a slice/dupe result can own an
+// independent element copy. Structs and nested containers need recursive
+// deep-copy semantics; reject them rather than silently double-free.
+func (gen *CodeGenerator) deepCopyElemSupported(elem string) bool {
+	if elem == "" || elem == "array" || strings.HasPrefix(elem, "array[") {
+		return false
+	}
+	base := strings.TrimSuffix(strings.TrimSpace(elem), "*")
+	if gen.structs[base] != nil {
+		return false
+	}
+	if gen.cTypeDefinitions[gen.mapType(base)] && !strings.HasSuffix(gen.mapType(base), "*") {
+		switch gen.mapType(base) {
+		case "int", "double", "float", "char*", "char", "bool", "void",
+			"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t",
+			"int64_t", "uint64_t", "intptr_t", "uintptr_t":
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+// emitArraySlotExpr writes a C expression for an intptr_t slot that already
+// holds an element value (not an AhoyArray pointer).
+func (gen *CodeGenerator) emitArraySlotExpr(elemType, slot string) {
+	cType := gen.mapType(elemType)
+	switch {
+	case cType == "double" || cType == "float":
+		gen.output.WriteString("(*(double*)(intptr_t)(")
+		gen.output.WriteString(slot)
+		gen.output.WriteString("))")
+	case cType == "char*" || cType == "const char*":
+		gen.output.WriteString("((char*)(intptr_t)(")
+		gen.output.WriteString(slot)
+		gen.output.WriteString("))")
+	case gen.isStructType(elemType, cType):
+		gen.output.WriteString("(*(")
+		gen.output.WriteString(cType)
+		gen.output.WriteString("*)(")
+		gen.output.WriteString(slot)
+		gen.output.WriteString("))")
+	default:
+		gen.output.WriteString("((")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(")(intptr_t)(")
+		gen.output.WriteString(slot)
+		gen.output.WriteString("))")
+	}
+}
+
+// emitArrayElementExpr writes a C expression that reads one element of an
+// Ahoy array using its declared element type.
+func (gen *CodeGenerator) emitArrayElementExpr(elemType, arrExpr, idxExpr string) {
+	cType := gen.mapType(elemType)
+	switch {
+	case cType == "double" || cType == "float":
+		gen.output.WriteString("(*(double*)(intptr_t)(")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->data[")
+		gen.output.WriteString(idxExpr)
+		gen.output.WriteString("])")
+	case cType == "char*" || cType == "const char*":
+		gen.output.WriteString("((char*)(intptr_t)(")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->data[")
+		gen.output.WriteString(idxExpr)
+		gen.output.WriteString("])")
+	case gen.isStructType(elemType, cType):
+		gen.output.WriteString("(*(")
+		gen.output.WriteString(cType)
+		gen.output.WriteString("*)(")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->data[")
+		gen.output.WriteString(idxExpr)
+		gen.output.WriteString("])")
+	default:
+		gen.output.WriteString("((")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(")(intptr_t)(")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->data[")
+		gen.output.WriteString(idxExpr)
+		gen.output.WriteString("])")
+	}
+}
+
+// emitDeepCopyArraySlot copies one array slot into a fresh array. Strings and
+// boxed floats are duplicated so both arrays own independent storage; scalar
+// slots are copied by value. `sfx` uniquifies the C temporaries inside one
+// generated expression.
+func emitDeepCopyArraySlot(dst, src string, srcIdx, dstIdx, sfx string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "AhoyValueType __t%s = (%s->types ? %s->types[%s] : AHOY_TYPE_INT); ", sfx, src, src, srcIdx)
+	fmt.Fprintf(&b, "%s->types[%s] = __t%s; ", dst, dstIdx, sfx)
+	fmt.Fprintf(&b, "if (__t%s == AHOY_TYPE_STRING && %s->data[%s]) %s->data[%s] = (intptr_t)strdup((char*)(intptr_t)%s->data[%s]); ", sfx, src, srcIdx, dst, dstIdx, src, srcIdx)
+	fmt.Fprintf(&b, "else if (__t%s == AHOY_TYPE_FLOAT && %s->data[%s]) { double* __b%s = (double*)ahoy_checked_malloc(sizeof(double)); *__b%s = *(double*)(intptr_t)%s->data[%s]; %s->data[%s] = (intptr_t)__b%s; } ", sfx, src, srcIdx, sfx, sfx, src, srcIdx, dst, dstIdx, sfx)
+	fmt.Fprintf(&b, "else %s->data[%s] = %s->data[%s]; ", dst, dstIdx, src, srcIdx)
+	return b.String()
+}
+
 // generateArrayExtendedInline emits the array builtins that used to fall
 // through to undefined ahoy_array_<name> calls: slice, index_of, reduce,
 // insert, join, clear and dup. Like map/filter everything is a C statement
@@ -23035,7 +23831,7 @@ func isArrayLikeType(t string) bool {
 // dicts, structs), letting the normal routing below run.
 func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object *ahoy.ASTNode, args *ahoy.ASTNode, methodName string) bool {
 	switch methodName {
-	case "slice", "index_of", "reduce", "insert", "join", "clear", "dup", "dupe":
+	case "slice", "index_of", "find", "sort_by", "reduce", "insert", "join", "clear", "remove", "dup", "dupe":
 	default:
 		return false
 	}
@@ -23047,6 +23843,12 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 	switch methodName {
 	case "slice":
 		// xs.slice|lo, hi|: fresh array with elements [lo, hi), clamped.
+		elem := gen.arrayElementTypeOf(object)
+		if !gen.deepCopyElemSupported(elem) {
+			fmt.Fprintf(os.Stderr, "error: slice on array[%s] is not supported (elements own nested storage)\n", elem)
+			gen.hasError = true
+			return true
+		}
 		lo := argOrZero(args, 0)
 		hi := argOrZero(args, 1)
 		gen.output.WriteString("({ AhoyArray* __src = ")
@@ -23061,18 +23863,149 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 		gen.output.WriteString("__r->data = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(intptr_t))) : 0; ")
 		gen.output.WriteString("__r->types = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(AhoyValueType))) : 0; ")
 		gen.output.WriteString("__r->is_typed = __src->is_typed; __r->element_type = __src->element_type; ")
-		gen.output.WriteString("for (size_t __i = 0; __i < __r->length; __i++) { __r->data[__i] = __src->data[__lo + __i]; __r->types[__i] = __src->types[__lo + __i]; } ")
+		gen.output.WriteString("for (size_t __i = 0; __i < __r->length; __i++) { ")
+		gen.output.WriteString(emitDeepCopyArraySlot("__r", "__src", "__lo + __i", "__i", "_s"))
+		gen.output.WriteString("} ")
 		gen.output.WriteString("__r; })")
 	case "index_of":
-		// xs.index_of|v|: first index whose slot equals v, else -1.
-		// Same equality as has (slot identity). For strings compare by
-		// value with find_index|it: it is "x"| instead.
+		// xs.index_of|v|: first index whose value equals v, else -1.
+		// Strings compare by content and floats by numeric value; the old
+		// slot-identity check reported false for every boxed float and
+		// every equal string that was not the same allocation.
+		elem := gen.arrayElementTypeOf(object)
 		v := argOrZero(args, 0)
 		gen.output.WriteString("({ AhoyArray* __src = ")
 		gen.generateNodeInternal(object, false)
-		gen.output.WriteString("; intptr_t __v = (intptr_t)(")
-		gen.generateNodeInternal(v, false)
-		gen.output.WriteString("); int __r = -1; for (size_t __i = 0; __i < __src->length; __i++) { if (__src->data[__i] == __v) { __r = __i; break; } } __r; })")
+		gen.output.WriteString("; ")
+		switch {
+		case isStringLikeType(elem):
+			gen.output.WriteString("char* __v = (char*)(intptr_t)(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); int __r = -1; for (size_t __i = 0; __i < __src->length; __i++) { if (__v && __src->data[__i] && strcmp(__v, (char*)(intptr_t)__src->data[__i]) == 0) { __r = (int)__i; break; } } __r; })")
+		case elem == "float" || elem == "f32" || elem == "double":
+			gen.output.WriteString("double __v = (double)(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); int __r = -1; for (size_t __i = 0; __i < __src->length; __i++) { if (__src->data[__i] && *(double*)(intptr_t)__src->data[__i] == __v) { __r = (int)__i; break; } } __r; })")
+		case elem != "" && gen.structs[strings.TrimSuffix(elem, "*")] != nil:
+			gen.output.WriteString("intptr_t __v = (intptr_t)(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); int __r = -1; for (size_t __i = 0; __i < __src->length; __i++) { if (__src->data[__i] == __v) { __r = (int)__i; break; } } __r; })")
+		default:
+			gen.output.WriteString("intptr_t __v = (intptr_t)(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); int __r = -1; for (size_t __i = 0; __i < __src->length; __i++) { if (__src->data[__i] == __v) { __r = (int)__i; break; } } __r; })")
+		}
+	case "find":
+		// Predicate find belongs to generatePredicateInline; this case is
+		// only the value-search form.
+		if args != nil && len(args.Children) > 0 && args.Children[0].Type == ahoy.NODE_LAMBDA {
+			return false
+		}
+		elem := gen.arrayElementTypeOf(object)
+		if !gen.deepCopyElemSupported(elem) {
+			fmt.Fprintf(os.Stderr, "error: find on array[%s] is not supported (elements own nested storage)\n", elem)
+			gen.hasError = true
+			return true
+		}
+		cType := gen.mapType(elem)
+		v := argOrZero(args, 0)
+		gen.output.WriteString("({ AhoyArray* __src = ")
+		gen.generateNodeInternal(object, false)
+		gen.output.WriteString("; ")
+		switch {
+		case isStringLikeType(elem):
+			gen.output.WriteString("char* __v = (char*)(intptr_t)(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); char* __r = NULL; for (size_t __i = 0; __i < __src->length; __i++) { if (__v && __src->data[__i] && strcmp(__v, (char*)(intptr_t)__src->data[__i]) == 0) { __r = (char*)(intptr_t)__src->data[__i]; break; } } __r; })")
+		case elem == "float" || elem == "f32" || elem == "double":
+			gen.output.WriteString("double __v = (double)(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); double __r = 0.0; for (size_t __i = 0; __i < __src->length; __i++) { if (__src->data[__i] && *(double*)(intptr_t)__src->data[__i] == __v) { __r = *(double*)(intptr_t)__src->data[__i]; break; } } __r; })")
+		default:
+			gen.output.WriteString(cType)
+			gen.output.WriteString(" __v = (")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(")(")
+			gen.generateNodeInternal(v, false)
+			gen.output.WriteString("); ")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(" __r = (")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(")0; for (size_t __i = 0; __i < __src->length; __i++) { if (__src->data[__i] == (intptr_t)__v) { __r = (")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(")(intptr_t)__src->data[__i]; break; } } __r; })")
+		}
+	case "sort_by":
+		if args == nil || len(args.Children) == 0 || args.Children[0].Type != ahoy.NODE_LAMBDA {
+			fmt.Fprintln(os.Stderr, "error: sort_by needs a key lambda, e.g. xs.sort_by(x do x.hp)")
+			gen.hasError = true
+			return true
+		}
+		elem := gen.arrayElementTypeOf(object)
+		params, keyBody := lambdaParts(args.Children[0])
+		if len(params) != 1 {
+			fmt.Fprintln(os.Stderr, "error: sort_by key lambdas take one element parameter")
+			gen.hasError = true
+			return true
+		}
+		keyParam := params[0]
+		if gen.functionVars == nil {
+			gen.functionVars = make(map[string]string)
+		}
+		oldType, hadOld := gen.functionVars[keyParam]
+		gen.functionVars[keyParam] = elem
+		keyType := gen.inferType(keyBody)
+		if hadOld {
+			gen.functionVars[keyParam] = oldType
+		} else {
+			delete(gen.functionVars, keyParam)
+		}
+		if keyType == "" || keyType == "unknown" || strings.HasPrefix(keyType, "array[") ||
+			(keyType != "int" && keyType != "float" && keyType != "double" && keyType != "string" &&
+				keyType != "char" && keyType != "bool" && !strings.HasPrefix(keyType, "i") && !strings.HasPrefix(keyType, "u")) {
+			fmt.Fprintf(os.Stderr, "error: sort_by key must be a numeric or string value, got %s\n", keyType)
+			gen.hasError = true
+			return true
+		}
+		elemC := gen.mapType(elem)
+		keyC := gen.mapType(keyType)
+		gen.output.WriteString("({ AhoyArray* __a = ")
+		gen.generateNodeInternal(object, false)
+		gen.output.WriteString("; if (__a && __a->length > 1) { for (size_t __i = 1; __i < __a->length; __i++) { intptr_t __v = __a->data[__i]; AhoyValueType __vt = (__a->types ? __a->types[__i] : AHOY_TYPE_INT); size_t __j = __i; while (__j > 0) { int __cmp = 0; { ")
+		gen.output.WriteString(elemC)
+		gen.output.WriteString(" ")
+		gen.output.WriteString(keyParam)
+		gen.output.WriteString(" = ")
+		gen.emitArrayElementExpr(elem, "__a", "__j - 1")
+		gen.output.WriteString("; ")
+		gen.output.WriteString(keyC)
+		gen.output.WriteString(" __kp = (")
+		gen.output.WriteString(keyC)
+		gen.output.WriteString(")(")
+		gen.functionVars[keyParam] = elem
+		gen.generateNodeInternal(keyBody, false)
+		gen.output.WriteString("); ")
+		gen.output.WriteString(keyParam)
+		gen.output.WriteString(" = ")
+		gen.emitArraySlotExpr(elem, "__v")
+		gen.output.WriteString("; ")
+		gen.output.WriteString(keyC)
+		gen.output.WriteString(" __kv = (")
+		gen.output.WriteString(keyC)
+		gen.output.WriteString(")(")
+		gen.generateNodeInternal(keyBody, false)
+		gen.output.WriteString("); ")
+		if hadOld {
+			gen.functionVars[keyParam] = oldType
+		} else {
+			delete(gen.functionVars, keyParam)
+		}
+		if isStringLikeType(keyType) {
+			gen.output.WriteString("__cmp = (__kp && __kv) ? strcmp(__kp, __kv) : (__kp ? 1 : (__kv ? -1 : 0)); ")
+		} else {
+			gen.output.WriteString("__cmp = (__kp > __kv) - (__kp < __kv); ")
+		}
+		gen.output.WriteString("} if (__cmp <= 0) break; __a->data[__j] = __a->data[__j - 1]; __a->types[__j] = __a->types[__j - 1]; __j--; } __a->data[__j] = __v; __a->types[__j] = __vt; } } __a; })")
 	case "reduce":
 		// xs.reduce|init, (acc, el): body|: left fold over int slots.
 		init := argOrZero(args, 0)
@@ -23118,6 +24051,10 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 			gen.output.WriteString("__a->data[__idx] = (intptr_t)strdup((char*)(intptr_t)(")
 			gen.generateNodeInternal(val, false)
 			gen.output.WriteString(")); ")
+		} else if vt := gen.getValueType(val); vt == "float" || vt == "double" {
+			gen.output.WriteString("__a->data[__idx] = ahoy_float_box(0, ")
+			gen.generateNodeInternal(val, false)
+			gen.output.WriteString("); ")
 		} else {
 			gen.output.WriteString("__a->data[__idx] = (intptr_t)(")
 			gen.generateNodeInternal(val, false)
@@ -23140,16 +24077,43 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 		gen.output.WriteString("for (size_t __i = 0; __i < __a->length; __i++) { if (__a->types[__i] == AHOY_TYPE_STRING && __a->data[__i]) { if (__c) strcat(__r, __sep); strcat(__r, (char*)(intptr_t)__a->data[__i]); __c++; } } ")
 		gen.output.WriteString("__r; })")
 	case "clear":
-		// xs.clear||: drop every element. Length goes to zero; the slots
-		// are left for scope exit to reclaim (leak direction, never dangle).
-		// clear is a void operation; discard the statement-expression value
-		// explicitly so bare `xs.clear()` calls compile without -Wunused-value.
+		// drop every element. Owned strings and float boxes are released
+		// here; the old comment claimed scope exit reclaimed them, but
+		// cleanup loops over length and therefore saw zero elements.
+		ownsStrings := object != nil && object.Type == ahoy.NODE_IDENTIFIER && gen.heapArrayOwnsStrings[object.Value]
 		gen.output.WriteString("(void)({ AhoyArray* __a = ")
 		gen.generateNodeInternal(object, false)
-		gen.output.WriteString("; __a->length = 0; __a; })")
+		gen.output.WriteString("; if (__a) { for (size_t __i = 0; __i < __a->length; __i++) { if (__a->types) { if (__a->types[__i] == AHOY_TYPE_FLOAT && __a->data[__i]) free((void*)__a->data[__i]); ")
+		if ownsStrings {
+			gen.output.WriteString("else if (__a->types[__i] == AHOY_TYPE_STRING && __a->data[__i]) free((void*)__a->data[__i]); ")
+		}
+		gen.output.WriteString("} } __a->length = 0; } __a; })")
+	case "remove":
+		// Remove one slot and release its owned payload. The stdlib helper
+		// cannot know whether string slots are owned, so codegen makes the
+		// decision from its provenance map.
+		idx := argOrZero(args, 0)
+		ownsStrings := object != nil && object.Type == ahoy.NODE_IDENTIFIER && gen.heapArrayOwnsStrings[object.Value]
+		gen.output.WriteString("({ AhoyArray* __a = ")
+		gen.generateNodeInternal(object, false)
+		gen.output.WriteString("; int __idx = (int)(")
+		gen.generateNodeInternal(idx, false)
+		gen.output.WriteString("); if (__a && __idx >= 0 && (size_t)__idx < __a->length) { ")
+		gen.output.WriteString("if (__a->types) { if (__a->types[__idx] == AHOY_TYPE_FLOAT && __a->data[__idx]) free((void*)__a->data[__idx]); ")
+		if ownsStrings {
+			gen.output.WriteString("else if (__a->types[__idx] == AHOY_TYPE_STRING && __a->data[__idx]) free((void*)__a->data[__idx]); ")
+		}
+		gen.output.WriteString("} memmove(&__a->data[__idx], &__a->data[__idx+1], (__a->length - (size_t)__idx - 1) * sizeof(intptr_t)); memmove(&__a->types[__idx], &__a->types[__idx+1], (__a->length - (size_t)__idx - 1) * sizeof(AhoyValueType)); __a->length--; } __a; })")
 	case "dup", "dupe":
-		// xs.dupe||: shallow copy (new buffers, shared slots) — the same
-		// aliasing push already has. dup is the deprecated spelling.
+		// A copy owns independent string/float storage. The old shallow copy
+		// let scope cleanup free the same boxes/pieces twice, and a returned
+		// slice outlived its source's strings.
+		elem := gen.arrayElementTypeOf(object)
+		if !gen.deepCopyElemSupported(elem) {
+			fmt.Fprintf(os.Stderr, "error: dupe on array[%s] is not supported (elements own nested storage)\n", elem)
+			gen.hasError = true
+			return true
+		}
 		gen.output.WriteString("({ AhoyArray* __src = ")
 		gen.generateNodeInternal(object, false)
 		gen.output.WriteString("; AhoyArray* __r = malloc(sizeof(AhoyArray)); ")
@@ -23157,7 +24121,9 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 		gen.output.WriteString("__r->data = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(intptr_t))) : 0; ")
 		gen.output.WriteString("__r->types = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(AhoyValueType))) : 0; ")
 		gen.output.WriteString("__r->is_typed = __src->is_typed; __r->element_type = __src->element_type; ")
-		gen.output.WriteString("for (size_t __i = 0; __i < __r->length; __i++) { __r->data[__i] = __src->data[__i]; __r->types[__i] = __src->types[__i]; } ")
+		gen.output.WriteString("for (size_t __i = 0; __i < __r->length; __i++) { ")
+		gen.output.WriteString(emitDeepCopyArraySlot("__r", "__src", "__i", "__i", "_d"))
+		gen.output.WriteString("} ")
 		gen.output.WriteString("__r; })")
 	}
 	return true
@@ -23199,7 +24165,6 @@ func lambdaParamNames(lambda *ahoy.ASTNode) ([]string, *ahoy.ASTNode) {
 }
 
 func (gen *CodeGenerator) generateMapInline(arrayNode *ahoy.ASTNode, lambda *ahoy.ASTNode) {
-	// Parse lambda structure: Value contains param count, first N children are params, last child is body
 	paramCount := 1
 	if lambda.Value != "" {
 		if count, err := strconv.Atoi(lambda.Value); err == nil {
@@ -23207,41 +24172,34 @@ func (gen *CodeGenerator) generateMapInline(arrayNode *ahoy.ASTNode, lambda *aho
 		}
 	}
 
-	// Extract parameters and body
 	params := []string{}
 	var bodyExpr *ahoy.ASTNode
-
 	if paramCount == 1 && len(lambda.Children) == 1 {
-		// Old format: single param in Value, body is first child
 		params = []string{lambda.Value}
 		bodyExpr = lambda.Children[0]
 	} else if len(lambda.Children) > paramCount {
-		// New format: first paramCount children are params, last is body
 		for i := 0; i < paramCount; i++ {
 			params = append(params, lambda.Children[i].Value)
 		}
 		bodyExpr = lambda.Children[paramCount]
 	} else {
-		// Fallback
 		params = []string{"x"}
 		bodyExpr = lambda.Children[0]
 	}
 
-	// Generate inline statement expression
-	gen.output.WriteString("({ ")
-	gen.output.WriteString("AhoyArray* __src = ")
-	gen.generateNodeInternal(arrayNode, false)
-	gen.output.WriteString("; ")
-	gen.output.WriteString("AhoyArray* __result = malloc(sizeof(AhoyArray)); ")
-	gen.output.WriteString("__result->length = __src->length; ")
-	gen.output.WriteString("__result->capacity = __src->length; ")
-	gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
-	gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
-	gen.output.WriteString("__result->is_typed = 0; ")
-	gen.output.WriteString("for (size_t __i = 0; __i < __src->length; __i++) { ")
+	elemType := gen.predicateElementType(arrayNode)
 
-	// For multi-param lambdas, extract from nested array
 	if len(params) > 1 {
+		// Tuple rows: preserve the existing slot-wise behaviour. These
+		// lambdas read the nested row's int slots.
+		gen.output.WriteString("({ AhoyArray* __src = ")
+		gen.generateNodeInternal(arrayNode, false)
+		gen.output.WriteString("; AhoyArray* __result = malloc(sizeof(AhoyArray)); ")
+		gen.output.WriteString("__result->length = __src->length; __result->capacity = __src->length; ")
+		gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
+		gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
+		gen.output.WriteString("__result->is_typed = 0; ")
+		gen.output.WriteString("for (size_t __i = 0; __i < __src->length; __i++) { ")
 		gen.output.WriteString("AhoyArray* __elem = (AhoyArray*)__src->data[__i]; ")
 		for i, paramName := range params {
 			gen.output.WriteString("int ")
@@ -23250,25 +24208,84 @@ func (gen *CodeGenerator) generateMapInline(arrayNode *ahoy.ASTNode, lambda *aho
 			gen.output.WriteString(strconv.Itoa(i))
 			gen.output.WriteString("]; ")
 		}
-	} else {
-		gen.output.WriteString("int ")
-		gen.output.WriteString(params[0])
-		gen.output.WriteString(" = __src->data[__i]; ")
+		gen.output.WriteString("__result->types[__i] = AHOY_TYPE_INT; ")
+		gen.output.WriteString("__result->data[__i] = (intptr_t)(")
+		gen.generateNodeInternal(bodyExpr, false)
+		gen.output.WriteString("); } __result; })")
+		return
 	}
 
-	gen.output.WriteString("__result->types[__i] = AHOY_TYPE_INT; ")
-	gen.output.WriteString("__result->data[__i] = (intptr_t)(")
+	if !gen.deepCopyElemSupported(elemType) {
+		fmt.Fprintf(os.Stderr, "error: map on array[%s] is not supported (elements own nested storage)\n", elemType)
+		gen.hasError = true
+		return
+	}
 
-	// Generate lambda body expression
-	gen.generateNodeInternal(bodyExpr, false)
-
-	gen.output.WriteString("); } ")
-	gen.output.WriteString("__result; })")
+	// Bind the lambda parameter to the real element type while inferring and
+	// emitting the body, then restore any same-named enclosing variable.
+	param := params[0]
+	if gen.functionVars == nil {
+		gen.functionVars = make(map[string]string)
+	}
+	oldType, hadOld := gen.functionVars[param]
+	gen.functionVars[param] = elemType
+	bodyType := gen.inferType(bodyExpr)
+	if bodyType == "" || bodyType == "unknown" {
+		bodyType = "int"
+	}
+	if !gen.deepCopyElemSupported(bodyType) {
+		if hadOld {
+			gen.functionVars[param] = oldType
+		} else {
+			delete(gen.functionVars, param)
+		}
+		fmt.Fprintf(os.Stderr, "error: map cannot return array[%s] (nested storage is not deep-copied)\n", bodyType)
+		gen.hasError = true
+		return
+	}
+	gen.output.WriteString("({ AhoyArray* __src = ")
+	gen.generateNodeInternal(arrayNode, false)
+	gen.output.WriteString("; AhoyArray* __result = malloc(sizeof(AhoyArray)); ")
+	gen.output.WriteString("__result->length = __src->length; __result->capacity = __src->length; ")
+	gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
+	gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
+	gen.output.WriteString("__result->is_typed = 1; __result->element_type = ")
+	gen.output.WriteString(gen.getAhoyTypeEnum(bodyType))
+	gen.output.WriteString("; ")
+	gen.output.WriteString("for (size_t __i = 0; __i < __src->length; __i++) { ")
+	gen.emitPredicateBinding([]string{param}, elemType)
+	switch {
+	case isStringLikeType(bodyType):
+		if gen.exprIsEphemeralOwnedString(bodyExpr) {
+			gen.output.WriteString("__result->data[__i] = (intptr_t)(")
+		} else {
+			gen.output.WriteString("__result->data[__i] = (intptr_t)strdup((char*)(intptr_t)(")
+		}
+		gen.generateNodeInternal(bodyExpr, false)
+		gen.output.WriteString(")); __result->types[__i] = AHOY_TYPE_STRING; ")
+	case bodyType == "float" || bodyType == "f32" || bodyType == "double":
+		gen.output.WriteString("__result->data[__i] = ahoy_float_box(0, (double)(")
+		gen.generateNodeInternal(bodyExpr, false)
+		gen.output.WriteString(")); __result->types[__i] = AHOY_TYPE_FLOAT; ")
+	case bodyType == "char":
+		gen.output.WriteString("__result->data[__i] = (intptr_t)(")
+		gen.generateNodeInternal(bodyExpr, false)
+		gen.output.WriteString("); __result->types[__i] = AHOY_TYPE_CHAR; ")
+	default:
+		gen.output.WriteString("__result->data[__i] = (intptr_t)(")
+		gen.generateNodeInternal(bodyExpr, false)
+		gen.output.WriteString("); __result->types[__i] = AHOY_TYPE_INT; ")
+	}
+	gen.output.WriteString("} __result; })")
+	if hadOld {
+		gen.functionVars[param] = oldType
+	} else {
+		delete(gen.functionVars, param)
+	}
 }
 
 // Generate inline filter code
 func (gen *CodeGenerator) generateFilterInline(arrayNode *ahoy.ASTNode, lambda *ahoy.ASTNode) {
-	// Parse lambda structure: Value contains param count, first N children are params, last child is body
 	paramCount := 1
 	if lambda.Value != "" {
 		if count, err := strconv.Atoi(lambda.Value); err == nil {
@@ -23276,27 +24293,28 @@ func (gen *CodeGenerator) generateFilterInline(arrayNode *ahoy.ASTNode, lambda *
 		}
 	}
 
-	// Extract parameters and condition
 	params := []string{}
 	var condExpr *ahoy.ASTNode
-
 	if paramCount == 1 && len(lambda.Children) == 1 {
-		// Old format: single param in Value, body is first child
 		params = []string{lambda.Value}
 		condExpr = lambda.Children[0]
 	} else if len(lambda.Children) > paramCount {
-		// New format: first paramCount children are params, last is body
 		for i := 0; i < paramCount; i++ {
 			params = append(params, lambda.Children[i].Value)
 		}
 		condExpr = lambda.Children[paramCount]
 	} else {
-		// Fallback
 		params = []string{"x"}
 		condExpr = lambda.Children[0]
 	}
 
-	// Generate inline statement expression
+	elemType := gen.predicateElementType(arrayNode)
+	if len(params) == 1 && !gen.deepCopyElemSupported(elemType) {
+		fmt.Fprintf(os.Stderr, "error: filter on array[%s] is not supported (elements own nested storage)\n", elemType)
+		gen.hasError = true
+		return
+	}
+
 	gen.output.WriteString("({ ")
 	gen.output.WriteString("AhoyArray* __src = ")
 	gen.generateNodeInternal(arrayNode, false)
@@ -23305,40 +24323,20 @@ func (gen *CodeGenerator) generateFilterInline(arrayNode *ahoy.ASTNode, lambda *
 	gen.output.WriteString("__result->capacity = __src->length; ")
 	gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
 	gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
-	gen.output.WriteString("__result->is_typed = 0; ")
+	gen.output.WriteString("__result->is_typed = __src->is_typed; ")
+	gen.output.WriteString("__result->element_type = __src->element_type; ")
 	gen.output.WriteString("__result->length = 0; ")
 	gen.output.WriteString("for (size_t __i = 0; __i < __src->length; __i++) { ")
-
-	// For multi-param lambdas, extract from nested array
-	if len(params) > 1 {
-		gen.output.WriteString("AhoyArray* __elem = (AhoyArray*)__src->data[__i]; ")
-		for i, paramName := range params {
-			gen.output.WriteString("int ")
-			gen.output.WriteString(paramName)
-			gen.output.WriteString(" = __elem->data[")
-			gen.output.WriteString(strconv.Itoa(i))
-			gen.output.WriteString("]; ")
-		}
-	} else {
-		gen.output.WriteString("int ")
-		gen.output.WriteString(params[0])
-		gen.output.WriteString(" = __src->data[__i]; ")
-	}
-
+	gen.emitPredicateBinding(params, elemType)
 	gen.output.WriteString("if (")
-
-	// Generate lambda condition expression
 	gen.generateNodeInternal(condExpr, false)
-
 	gen.output.WriteString(") { ")
 	if len(params) > 1 {
 		gen.output.WriteString("__result->types[__result->length] = AHOY_TYPE_INT; ")
 		gen.output.WriteString("__result->data[__result->length++] = (intptr_t)__elem; ")
 	} else {
-		gen.output.WriteString("__result->types[__result->length] = AHOY_TYPE_INT; ")
-		gen.output.WriteString("__result->data[__result->length++] = (intptr_t)")
-		gen.output.WriteString(params[0])
-		gen.output.WriteString("; ")
+		gen.output.WriteString(emitDeepCopyArraySlot("__result", "__src", "__i", "__result->length", "_f"))
+		gen.output.WriteString("__result->length++; ")
 	}
 	gen.output.WriteString("} } ")
 	gen.output.WriteString("__result; })")
@@ -24920,7 +25918,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 	if gen.stringMethods["replace"] {
 		gen.funcForwardDecls.WriteString("char* ahoy_string_replace(const char* str, const char* old, const char* new_str);\n")
 		gen.funcDecls.WriteString("char* ahoy_string_replace(const char* str, const char* old, const char* new_str) {\n")
-		gen.funcDecls.WriteString("    if (!str || !old || !new_str) return ahoy_string_dup(str);\n")
+		gen.funcDecls.WriteString("    if (!str || !old || !new_str || !old[0]) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int count = 0;\n")
 		gen.funcDecls.WriteString("    const char* tmp = str;\n")
 		gen.funcDecls.WriteString("    while ((tmp = strstr(tmp, old))) {\n")
@@ -24978,7 +25976,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 	if gen.stringMethods["count"] {
 		gen.funcForwardDecls.WriteString("int ahoy_string_count(const char* str, const char* substr);\n")
 		gen.funcDecls.WriteString("int ahoy_string_count(const char* str, const char* substr) {\n")
-		gen.funcDecls.WriteString("    if (!str || !substr) return 0;\n")
+		gen.funcDecls.WriteString("    if (!str || !substr || !substr[0]) return 0;\n")
 		gen.funcDecls.WriteString("    int count = 0;\n")
 		gen.funcDecls.WriteString("    const char* tmp = str;\n")
 		gen.funcDecls.WriteString("    while ((tmp = strstr(tmp, substr))) {\n")
@@ -24993,7 +25991,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 	if gen.stringMethods["lpad"] {
 		gen.funcForwardDecls.WriteString("char* ahoy_string_lpad(const char* str, int length, const char* pad);\n")
 		gen.funcDecls.WriteString("char* ahoy_string_lpad(const char* str, int length, const char* pad) {\n")
-		gen.funcDecls.WriteString("    if (!str || !pad) return ahoy_string_dup(str);\n")
+		gen.funcDecls.WriteString("    if (!str || !pad || !pad[0]) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int str_len = strlen(str);\n")
 		gen.funcDecls.WriteString("    if (str_len >= length) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int pad_len = length - str_len;\n")
@@ -25011,7 +26009,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 	if gen.stringMethods["rpad"] {
 		gen.funcForwardDecls.WriteString("char* ahoy_string_rpad(const char* str, int length, const char* pad);\n")
 		gen.funcDecls.WriteString("char* ahoy_string_rpad(const char* str, int length, const char* pad) {\n")
-		gen.funcDecls.WriteString("    if (!str || !pad) return ahoy_string_dup(str);\n")
+		gen.funcDecls.WriteString("    if (!str || !pad || !pad[0]) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int str_len = strlen(str);\n")
 		gen.funcDecls.WriteString("    if (str_len >= length) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int pad_len = length - str_len;\n")
@@ -25030,7 +26028,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 	if gen.stringMethods["pad"] {
 		gen.funcForwardDecls.WriteString("char* ahoy_string_pad(const char* str, int length, const char* pad);\n")
 		gen.funcDecls.WriteString("char* ahoy_string_pad(const char* str, int length, const char* pad) {\n")
-		gen.funcDecls.WriteString("    if (!str || !pad) return ahoy_string_dup(str);\n")
+		gen.funcDecls.WriteString("    if (!str || !pad || !pad[0]) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int str_len = strlen(str);\n")
 		gen.funcDecls.WriteString("    if (str_len >= length) return ahoy_string_dup(str);\n")
 		gen.funcDecls.WriteString("    int total_pad = length - str_len;\n")
@@ -26890,13 +27888,10 @@ static void* ahoy_job_worker(void* data) {
     struct AhoyPool* pool = (struct AhoyPool*)data;
     /* Per-worker arena (phase 6): each worker owns a private frame arena
        in TLS so routed allocations never touch another thread's arena.
-       Under toolchains without real TLS (tcc: AHOY_TLS is empty) the
-       globals below are process-wide, so save and restore the previous
-       pointer instead of clearing it: clearing would leave the main
-       thread with a NULL arena (silent malloc fallback, never rewound)
-       after the worker exits. NOTE: without TLS the main thread and
-       workers still share the pointer while jobs run — route threaded
-       workloads through gcc/clang builds, where TLS is real. */
+       ELF TLS serves gcc/clang; sea and tcc use pthread-key slots (see
+       ahoy_sea_arena_slot), so the pointer is per-thread on every
+       backend. Save/restore keeps the worker's previous arena binding
+       intact across nested pool use. */
     AhoyArena* __prev_arena = __ahoy_frame_arena;
     __ahoy_frame_arena = ahoy_arena_new(1 << 16);
     for (;;) {
@@ -26934,14 +27929,6 @@ AhoyPool* ahoy_jobs_new(int count) {
        window). */
     pthread_mutex_init(&pool->mutex, NULL);
     pthread_cond_init(&pool->work, NULL);
-#ifdef __TINYC__
-    /* TCC has no TLS: the worker arena pointer is process-wide, so a worker
-       and the main thread would race on __ahoy_frame_arena. Run jobs inline
-       on the submitting thread instead (correct, just serial). */
-    (void)count;
-    pool->thread_count = 0;
-    pool->threads = NULL;
-#else
     pool->thread_count = count;
     pool->threads = (pthread_t*)calloc(count, sizeof(pthread_t));
     {
@@ -26956,13 +27943,12 @@ AhoyPool* ahoy_jobs_new(int count) {
             /* No worker threads (single-threaded platforms: emscripten
                without -pthread returns an error from pthread_create, and
                a restricted OS may refuse the thread). Fall back to the
-               tcc path: submitted jobs run inline on the caller, so the
-               game still boots instead of blocking forever in wait(). */
+               inline path: submitted jobs run on the caller, so the game
+               still boots instead of blocking forever in wait(). */
             free(pool->threads);
             pool->threads = NULL;
         }
     }
-#endif
     return pool;
 }
 

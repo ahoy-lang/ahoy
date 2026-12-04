@@ -38,6 +38,12 @@ var profileProgram bool
 // debug build so gdb/lldb can use the generated #line directives.
 var debugInfo bool
 
+// currentCallTarget is the -call entry override. It is applied to the merged
+// AST after the normal source fingerprint is computed, so the codegen cache
+// key must include it explicitly or a cached main() would be reused for a
+// function-run build.
+var currentCallTarget string
+
 // concurrentProgram is set after codegen when the program contains spawns.
 // Even debug builds then prefer gcc/clang/MSVC over TCC: TCC has no TLS, so
 // per-worker arena pointers would alias the main thread's and corrupt memory.
@@ -1747,6 +1753,7 @@ func main() {
 	profileProgram = *profileFlag
 	debugInfo = *debugInfoFlag
 	currentEdition = *editionFlag
+	currentCallTarget = *callFlag
 	ArenaDebug = *debugFlag
 	if debugInfo && os.Getenv("AHOY_CRASH_BACKTRACE") == "" {
 		os.Setenv("AHOY_CRASH_BACKTRACE", "1")
@@ -2156,6 +2163,9 @@ func main() {
 		Profile:        *profCompFlag,
 		TypedIR:        *typedIRFlag,
 		TypedIRBackend: *typedIRBackendFlag,
+		Call:           *callFlag,
+		DebugInfo:      *debugInfoFlag,
+		CheckedArith:   *checkedArithFlag,
 	}
 	// The LLVM backend writes LLVM IR rather than the C files tracked by the
 	// executable cache, so it must not consume a cached legacy/typed C build.
@@ -2452,19 +2462,25 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Typed IR error: %v\n", err)
 			os.Exit(1)
 		}
-	} else if *incFlag && !*hotReloadFlag && !*coldReloadFlag {
+	} else if *incFlag && *callFlag == "" && !*hotReloadFlag && !*coldReloadFlag {
 		genKey := codegenCacheKey(genPackages, sourceFile, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
 		if cachedHeader, cachedFiles, ok := loadCodegenCache(genProgram, genKey); ok {
 			headerCode, files = cachedHeader, cachedFiles
 			codegenCached = true
 		} else {
 			headerCode, files = generateC(ast, sourceFile)
+			if codegenFatalErrors > 0 {
+				os.Exit(1)
+			}
 			if cCode, ok := files["main.c"]; ok && cCode != "" {
 				saveCodegenCache(genProgram, genKey, headerCode, files)
 			}
 		}
 	} else {
 		headerCode, files = generateC(ast, sourceFile)
+		if codegenFatalErrors > 0 {
+			os.Exit(1)
+		}
 	}
 	if codegenCached && !quietWarnings {
 		fmt.Println("✓ Reused cached C (no changes)")
@@ -2472,7 +2488,7 @@ func main() {
 	// Per-TU reuse: a changed source invalidates only its own generated unit.
 	// Whole-program cache hits already carry every file, so only a fresh
 	// generation needs this per-file lookup.
-	if *incFlag && !codegenCached && !*hotReloadFlag && !*coldReloadFlag {
+	if *incFlag && *callFlag == "" && !codegenCached && !*hotReloadFlag && !*coldReloadFlag {
 		tuReport := reuseTUCachedFiles(genProgram, genBackend, files, genPackages, buildDefines,
 			headerCode, *targetFlag, *releaseFlag, *debugFlag, *fastFlag)
 		if os.Getenv("AHOY_CODEGEN_TRACE") != "" {
@@ -3309,7 +3325,16 @@ func getQuickProgramName(filePath string) string {
 // builds with equal fingerprints validate identically, so the second may
 // reuse the first's diagnostics instead of re-running the pass.
 func validationFingerprint(packages []*Package, defines defineList) string {
-	return inputFingerprint(packages, defines, true)
+	// The compiler itself is an input: a new checker can report errors that
+	// the previous build did not. inputFingerprint covers sources/headers only,
+	// so append the executable identity (and edition) here; otherwise -cache
+	// would keep serving a clean validation result after a compiler upgrade.
+	var b strings.Builder
+	b.WriteString(inputFingerprint(packages, defines, true))
+	b.WriteString("\x00edition:")
+	b.WriteString(currentEdition)
+	appendCompilerIdentity(&b)
+	return computeChecksum(b.String())
 }
 
 // emitterContextFingerprint hashes only the inputs that can change a function's
@@ -4210,6 +4235,9 @@ func compileAndRunCold(sourceFile string, isInitial bool, typedIR bool, defines 
 		}
 	} else {
 		headerCode, files = generateC(ast, sourceFile)
+		if codegenFatalErrors > 0 {
+			os.Exit(1)
+		}
 	}
 	cCode, ok := files["main.c"]
 	if !ok || cCode == "" {

@@ -886,6 +886,15 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 						}
 					}
 					// After parsing typed collection, we're done with type annotation
+				} else if p.peek(1).Type == TOKEN_LBRACKET && len(possibleType) > 0 &&
+					possibleType[0] >= 'A' && possibleType[0] <= 'Z' {
+					// Generic struct annotation: `b: Box[int] = ...`.
+					p.advance() // consume type name
+					explicitType = p.parseGenericTypeSuffix(possibleType)
+					isDeclaration = true
+					if p.current().Type == TOKEN_EQUALS {
+						p.advance()
+					}
 				} else if p.peek(1).Type == TOKEN_EQUALS || p.peek(1).Type == TOKEN_LANGLE {
 					// Non-collection types with = or <
 					explicitType = possibleType

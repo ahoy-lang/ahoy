@@ -447,7 +447,7 @@ func validStringMethods() map[string]bool {
 func validArrayMethods() map[string]bool {
 	return map[string]bool{
 		"length": true, "push": true, "pop": true, "sort": true, "sort_strings": true, "reverse": true, "contains": true,
-		"find": true, "filter": true, "map": true, "join": true, "slice": true, "total": true, "has": true,
+		"find": true, "filter": true, "map": true, "join": true, "slice": true, "sort_by": true, "total": true, "has": true,
 		"fill": true, "shuffle": true, "pick": true, "index_of": true, "reduce": true, "insert": true,
 		"append": true, "erase": true, "dup": true, "dupe": true, "clear": true, "size": true,
 		"any": true, "all": true, "count_if": true, "find_index": true, "remove": true,
@@ -457,8 +457,9 @@ func validArrayMethods() map[string]bool {
 
 func validDictMethods() map[string]bool {
 	return map[string]bool{
-		"size": true, "clear": true, "has": true, "has_all": true, "keys": true, "values": true,
-		"sort": true, "stable_sort": true, "merge": true,
+		"size": true, "clear": true, "has": true, "has_all": true, "get": true, "remove": true, "delete": true,
+		"keys": true, "values": true, "sort": true, "sort_keys": true, "sort_values": true,
+		"sort_keys_by_value": true, "stable_sort": true, "merge": true,
 	}
 }
 

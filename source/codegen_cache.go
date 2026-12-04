@@ -113,9 +113,13 @@ func codegenCacheKeyForBackend(packages []*Package, sourceFile, target string, r
 	b.WriteString("\x00target:")
 	b.WriteString(target)
 	b.WriteString("\x00flags:")
-	fmt.Fprintf(&b, "single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;crash=%t;bounds=%t;arena_debug=%t;release=%t;leaks=%t;fast=%t",
+	fmt.Fprintf(&b, "single_tu=%t;arena=%s;marks=%t;bump=%t;alias=%t;isl=%t;fstring=%t;crash=%t;bounds=%t;arena_debug=%t;release=%t;leaks=%t;fast=%t;checked_arith=%t",
 		singleTU, arenaRoutingLevel, arenaMarksEnabled, frameBumpArena, structAlias, inlineArraySlot, fstringLegacy,
-		CrashLineTracking, !noBoundsChecks, ArenaDebug, release, showLeaks, fast)
+		CrashLineTracking, !noBoundsChecks, ArenaDebug, release, showLeaks, fast, checkedArithmetic)
+	b.WriteString("\x00call:")
+	b.WriteString(currentCallTarget)
+	b.WriteString("\x00edition:")
+	b.WriteString(currentEdition)
 	b.WriteString("\x00go:")
 	b.WriteString(runtime.Version())
 	b.WriteString("\x00codegen:")

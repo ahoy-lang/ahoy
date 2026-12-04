@@ -1,0 +1,36 @@
+program dict_sort_values
+
+? sort_keys()/sort_values() return sorted arrays: a HashMap cannot preserve
+? iteration order, so a "sorted dict" would never actually print sorted.
+
+@ main || do
+  expected: []
+  counts: dict<string,int> = <"b": 2, "a": 1>
+  count_keys: array[string] = counts.sort_keys()
+  loop k in count_keys do
+    print(k)
+  $
+
+  words: dict<string,string> = <"b": "two", "a": "one">
+  word_keys: array[string] = words.sort_keys()
+  loop k in word_keys do
+    print(k)
+  $
+
+  by_value: array = counts.sort_values()
+  loop v in by_value do
+    print(v)
+  $
+  print(by_value[0])
+  print(by_value[1])
+
+  expected.push("a")
+  expected.push("b")
+  expected.push("a")
+  expected.push("b")
+  expected.push("1")
+  expected.push("2")
+  expected.push("1")
+  expected.push("2")
+  print(expected)
+$

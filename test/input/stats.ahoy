@@ -1,0 +1,35 @@
+program stats_test
+
+@ main || do
+  expected: []
+  xs: [3, 1, 2, 1]
+  m: stats.mean(xs)
+  med: stats.median(xs)
+  mo: stats.mode(xs)
+  h: stats.head(xs, 2)
+  print(m)
+  print(med)
+  print(mo)
+  print(h)
+
+  d: <"b": 2, "a": 1, "c": 2>
+  vals: d.sort_values()
+  rev: vals.reverse()
+  top: stats.head(rev, 2)
+  print(top)
+  ? Method chains and nested calls are now expressions.
+  print(d.sort_values().reverse())
+  top_keys: stats.head(d.sort_keys_by_value().reverse(), 2)
+  print(top_keys[0])
+  print(top_keys[1])
+
+  expected.push("1.75")
+  expected.push("1.5")
+  expected.push("[1, 1]")
+  expected.push("[3, 1]")
+  expected.push("[2, 2]")
+  expected.push("[2, 2, 1]")
+  expected.push("c")
+  expected.push("b")
+  print(expected)
+$
