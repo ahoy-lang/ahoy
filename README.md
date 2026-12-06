@@ -8,7 +8,7 @@ A language designed for games.
 
 | Language | Memory | Safety | Debug compile | C interop | Performance | Types | Tooling | Ecosystem | Paradigm | Concurrency | Metaprogramming | Cross-platform | Stability | Misc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, monomorphized generics | 🟡 **3/5**<br>One LSP, Zed + tree-sitter works. No debugger or profiler, young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks, `-race`. No channels yet. GL on main thread like most engines | 🟡 **2/5**<br>`#when` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` / `/? ... ?/` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
+| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, monomorphized generics | 🟡 **3.5/5**<br>LSP, Zed+tree-sitter, DWARF debugger, `-profile`; ecosystem still young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks, `-race`. No channels yet. GL on main thread like most engines | 🟡 **2/5**<br>`#if` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` / `/? ... ?/` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
 | C | 🟡 **3/5**<br>`malloc`/`free` by hand. Full control, your leaks | 🔴 **1/5** 💀<br>No checks. UAF and overflows are on you | 🟢 **5/5** 🚀🚀<br>`tcc` is instant. The baseline | 🟢 **5/5**<br>It is C | 🟢 **5/5** 🚀<br>No overhead. No guardrails either | 🟡 **3/5**<br>Static, weak. Lots of `void*` casts | 🟢 **4/5**<br>`gdb`, `valgrind`, `perf`. Old but complete | 🟢 **5/5**<br>`SDL3`/`raylib` are written in C | ⚪ Procedural<br>Functions + structs | 🟡 **2/5**<br>`pthreads` by hand. Works, all DIY | 🟡 **2.5/5**<br>`#define` / `#ifdef`. Crude, gets the job done | 🟢 **5/5**<br>PS5, Switch, Xbox, WASM. Everywhere | 🟢 **5/5**<br>Stable for decades | ⚪ Headers, `segfault`, no bounds checks |
 | C++ | 🟡 **3/5**<br>Manual + RAII/smart pointers. Better than C | 🔴 **2/5**<br>RAII helps, UB still bites | 🔴 **1.5/5** 🐢💀<br>Headers + templates. Slow iteration | 🟢 **4/5**<br>`extern "C"`. Fine apart from name mangling | 🟢 **5/5** 🚀<br>Zero-cost if it compiles | 🟢 **4/5**<br>Strong. Template errors are rough | 🟢 **4.5/5**<br>CLion, clangd, sanitizers | 🟢 **5/5**<br>Unreal, AAA, all the middleware | ⚪ Multi, OO-heavy<br>Classes, RAII, templates | 🟢 **4/5**<br>`std::thread`, `async`, atomics. Powerful, easy to misuse | 🟢 **4/5**<br>Templates + `constexpr`. Strong, painful errors | 🟢 **5/5**<br>Same reach as C plus console SDKs | 🟢 **5/5**<br>Stable, backwards compatible | ⚪ Header hell, `std::` soup |
 | Rust | 🟢 **4/5**<br>Borrow checker. Safe but you fight it | 🟢 **5/5**<br>No UAF in safe code | 🔴 **1/5** 🐢💀<br>Borrow check + LLVM. Slowest here | 🟡 **2.5/5**<br>`bindgen` + `unsafe`. Works, friction | 🟢 **5/5** 🚀<br>C-like once optimized | 🟢 **5/5 safety, 3.5 productivity**<br>Strict. Slow to write | 🟢 **5/5**<br>`cargo`, `rust-analyzer`, `clippy` | 🟡 **3.5/5**<br>`bevy`, `wgpu`. No AAA yet | ⚪ Multi, ownership<br>Traits, ADTs | 🟢 **5/5**<br>`Send`/`Sync`, `rayon`, `tokio`. Best safety story | 🟢 **4.5/5**<br>Declarative + proc macros, `const fn` | 🟢 **4/5**<br>WASM good. Consoles DIY | 🟢 **5/5**<br>Stable since 1.0, editions | ⚪ Borrow checker fights, `unwrap` spam |
@@ -79,7 +79,10 @@ A language designed for games.
 - **Dictionaries**: Hash maps with `<>` literals, `[]` access
 - **F-Strings**: String interpolation with `f"...{var}..."`
 - **Compile-time reflection**: `field_count(T)`, `member_name(E, i)`, `type_name(x)` fold to literals; `#if` accepts constant expressions
+- **Generics**: omitted parameter types and explicit `[T, U]` parameters are monomorphized per concrete call/field type; generic structs and receiver methods use the same syntax
 - **Sum types**: `sum Name:` declares tagged variants with generated constructors and exhaustive `switch` checking (Rust/Swift-style enums with associated data)
+- **JSON and errors**: `read_json`/`write_json` with an `error` slot, bounded parsing, and the `(T, error)` fallible-function convention
+- **Loop steps**: `loop i:0 to 10 step 2 do ... $`, with negative steps and a runtime error for zero
 - **Contracts**: `contract Name:` declares a method set; ordinary `@ (recv Type)` receiver methods satisfy it, checked at `Name.from(value)`; a 16-byte `{vtable, env}` value and constructor are generated behind the scenes. Pointer receivers and default method bodies are supported.
 - **Non-owning views**: `view[T]` is a borrowed window into an `array[T]`; `xs.view(lo, hi)` is O(1), bounds-checked, and never copies or frees
 - **Struct-of-arrays**: `struct:soa Particle:` turns every scalar field into a flat growable column (`double*`/`float*`/`int32_t*`/`char**`/struct values) and generates `Particle.new()`, `.push(...)`, `.length()`, `.clear()` and `.destroy()`
@@ -122,6 +125,14 @@ x86-64 CPU.
 ./ahoy-bin -h
 ```
 
+### Releases
+
+Tags use `dev-YYYY-MM` with letter suffixes for same-month fixes
+(`dev-2026-11a`, `dev-2026-11b`). `dev-2026-12` is the current release and
+ships `ahoy` binaries for Linux, Windows and macOS (amd64 and arm64). On
+Windows, the embedded tcc is not bundled yet: put `tcc`, `gcc` (MinGW) or
+`clang` on `PATH`. macOS uses the system `cc`/`clang` toolchain.
+
 ## Language Syntax
 
 ### Variables & Type Annotations
@@ -142,7 +153,14 @@ config:dict<string,string>= {"host": "localhost"}
 MAX_SIZE::int= 100
 API_KEY::string= "secret"
 TIMEOUT:: 30  ? Inferred as int
+
+? Group constants that share a type; a shared value applies to bare names
+(HEART_ICON_SIZE = 32, ARROW_ICON_SIZE = 40,
+ HEART_ICON_SIZE_HAND, ARROW_ICON_SIZE_HAND)::int = 16
 ```
+
+Constant names are `SCREAMING_SNAKE_CASE`; a lowercase name after `::` is an
+error. See [docs/CONSTANTS.md](docs/CONSTANTS.md).
 
 Local variables of the same type can share one declaration:
 
@@ -1153,7 +1171,7 @@ TIMEOUT::float= 30.0
         attempt: attempt + 1
         result: try_process(data, timeout)
         
-        when result is true:
+        if result is true then
             success: true
             halt
         $
@@ -1520,8 +1538,9 @@ $
 | Fixed-width int | `i8`..`i64`, `u8`..`u64` | `x: i64 = 3000000000` |
 | Hex/binary/octal | `0x..`, `0b..`, `0o..` | `mask: 0xFF`, `flags: 0b1010`, `perm: 0o755` |
 | Cast | `type(value)` | `i64(3)`, `f32(1.5)` |
-| Constant | `NAME: value` | `MAX:: 100` |
-| Constant (typed) | `name::type= value` | `MAX::int= 100` |
+| Constant | `NAME:: value` | `MAX:: 100` |
+| Constant (typed) | `NAME::type= value` | `MAX::int= 100` |
+| Grouped constants | `(A, B = 2)::type= value` | `(MAX, MIN = 0)::int= 100` |
 | Function | `@ name \|params\| type do` | `@ add \|a:int, b:int\| int do` |
 | Default arg | `param:type=default` | `timeout:float=30.0` |
 | Array | `[item1, item2, ...]` | `[1, 2, 3]` |
@@ -1535,12 +1554,12 @@ $
 | Loop | `loop var:start to end do` | `loop i:0 to 10 do` |
 | Loop (array) | `loop item in array do` | `loop x in nums do` |
 | Loop (dict) | `loop key, val in dict do` | `loop k, v in data do` |
-| Break | `halt` | `when done then halt $` |
-| Continue | `next` | `when skipped then next $` |
+| Break | `halt` | `if done then halt $` |
+| Continue | `next` | `if skipped then next $` |
 | Guard | `guard C else B $` (`B` must diverge) | `guard id >= 0 else return $` |
 | Switch | `switch x:` + `on` per case + `$` | `switch x:` / `on 1:` / `_: ...` / `$` |
 | Switch range | `on lo to hi:` (inclusive) | `on 1 to 5:` |
-| Match list | `x is A, B` / `x is not A, B` | `when k is 1, 2, 3 then` |
+| Match list | `x is A, B` / `x is not A, B` | `if k is 1, 2, 3 then` |
 | Method | `@ (recv T) name \|…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point do` / `p.move(1.0)` |
 | Associated | `@ T.name \|…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point do` / `Point.make(1.0, 2.0)` |
 | Switch value | `out: T = switch x: ...` | `out: string = switch day: on 1: "Mon" _: "?" $` |

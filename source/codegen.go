@@ -4381,6 +4381,13 @@ func (gen *CodeGenerator) generateNodeInternal(node *ahoy.ASTNode, isStatement b
 				gen.generateFunction(child)
 			}
 		}
+	case ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
+		// The parser expanded the group into ordinary constant declarations.
+		// Emit them in source order; each keeps the same getter, folding and
+		// hot-reload behavior as a separately written constant.
+		for _, child := range node.Children {
+			gen.generateNodeInternal(child, true)
+		}
 	case ahoy.NODE_CONSTANT_DECLARATION:
 		gen.generateConstant(node)
 	case ahoy.NODE_TUPLE_ASSIGNMENT:

@@ -188,7 +188,7 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			declarationScanHook()
 		}
 		b.collectInterproceduralAliases(all)
-		for _, child := range all.Children {
+		for _, child := range topLevelDeclarations(all) {
 			if child.Type == ahoy.NODE_CONSTANT_DECLARATION {
 				name := strings.TrimSuffix(strings.TrimSpace(child.Value), "::")
 				typ, err := b.resolveType(child.DataType)
@@ -259,7 +259,8 @@ func BuildWithCache(ast *ahoy.ASTNode, sourceFile string, cache LowerCache, pack
 			child.Type == ahoy.NODE_CONTRACT_DECLARATION ||
 			child.Type == ahoy.NODE_IMPORT_STATEMENT ||
 			child.Type == ahoy.NODE_VARIABLE_DECLARATION ||
-			child.Type == ahoy.NODE_CONSTANT_DECLARATION {
+			child.Type == ahoy.NODE_CONSTANT_DECLARATION ||
+			child.Type == ahoy.NODE_GROUPED_CONSTANT_DECLARATION {
 			continue
 		}
 		fn, ok := b.funcs[child.Value]
@@ -1041,7 +1042,8 @@ func (b *builder) collectFunctions(ast *ahoy.ASTNode) error {
 		case ahoy.NODE_PROGRAM_DECLARATION, ahoy.NODE_STRUCT_DECLARATION,
 			ahoy.NODE_ENUM_DECLARATION, ahoy.NODE_SUM_DECLARATION,
 			ahoy.NODE_CONTRACT_DECLARATION, ahoy.NODE_IMPORT_STATEMENT,
-			ahoy.NODE_CONSTANT_DECLARATION, ahoy.NODE_VARIABLE_DECLARATION:
+			ahoy.NODE_CONSTANT_DECLARATION, ahoy.NODE_VARIABLE_DECLARATION,
+			ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
 			continue
 		case ahoy.NODE_FUNCTION:
 			if _, exists := b.funcs[node.Value]; exists {
@@ -1237,9 +1239,15 @@ func topLevelDeclarations(ast *ahoy.ASTNode) []*ahoy.ASTNode {
 	var walk func(*ahoy.ASTNode)
 	walk = func(n *ahoy.ASTNode) {
 		for _, child := range n.Children {
-			if child.Type == ahoy.NODE_IMPORT_STATEMENT {
+			switch child.Type {
+			case ahoy.NODE_IMPORT_STATEMENT:
 				walk(child)
-			} else {
+			case ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
+				// A grouped constant is one source declaration but several
+				// ordinary constants. Flatten it so globals lower exactly as
+				// if the names had been written one per line.
+				out = append(out, child.Children...)
+			default:
 				out = append(out, child)
 			}
 		}

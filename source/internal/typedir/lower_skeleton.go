@@ -289,7 +289,8 @@ func astDeclFingerprint(all *ahoy.ASTNode) string {
 			return // do not descend into the body
 		case ahoy.NODE_STRUCT_DECLARATION, ahoy.NODE_ENUM_DECLARATION,
 			ahoy.NODE_SUM_DECLARATION, ahoy.NODE_CONTRACT_DECLARATION,
-			ahoy.NODE_CONSTANT_DECLARATION, ahoy.NODE_VARIABLE_DECLARATION,
+			ahoy.NODE_CONSTANT_DECLARATION, ahoy.NODE_GROUPED_CONSTANT_DECLARATION,
+			ahoy.NODE_VARIABLE_DECLARATION,
 			ahoy.NODE_IMPORT_STATEMENT, ahoy.NODE_PROGRAM_DECLARATION:
 			astDeclSubtree(n, &parts)
 			return

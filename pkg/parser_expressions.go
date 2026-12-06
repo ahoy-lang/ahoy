@@ -553,6 +553,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				Value:    name.Value,
 				DataType: "", // No explicit type for = or :=
 				Line:     line,
+				Column:   name.Column,
 				Children: []*ASTNode{value},
 			})
 		}
@@ -744,6 +745,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				Value:    name.Value,
 				DataType: explicitType,
 				Line:     line,
+				Column:   name.Column,
 				Children: []*ASTNode{value},
 			})
 		}

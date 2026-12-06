@@ -762,10 +762,20 @@ func (w *concWalker) walkStmt(node *ahoy.ASTNode) {
 		ahoy.NODE_PROGRAM_DECLARATION, ahoy.NODE_IMPORT_STATEMENT,
 		ahoy.NODE_FUNCTION, ahoy.NODE_STRUCT_DECLARATION,
 		ahoy.NODE_ENUM_DECLARATION, ahoy.NODE_CONSTANT_DECLARATION,
+		ahoy.NODE_GROUPED_CONSTANT_DECLARATION,
 		ahoy.NODE_ALIAS_DECLARATION, ahoy.NODE_DISTINCT_DECLARATION:
 		// Declarations and control-only statements: no shared access.
-		if node.Type == ahoy.NODE_CONSTANT_DECLARATION && len(node.Children) > 0 {
-			w.walkExpr(node.Children[0])
+		switch node.Type {
+		case ahoy.NODE_CONSTANT_DECLARATION:
+			if len(node.Children) > 0 {
+				w.walkExpr(node.Children[0])
+			}
+		case ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
+			for _, child := range node.Children {
+				if len(child.Children) > 0 {
+					w.walkExpr(child.Children[0])
+				}
+			}
 		}
 
 	default:

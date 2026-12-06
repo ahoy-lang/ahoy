@@ -237,31 +237,7 @@ func (p *Parser) parseConstantDeclaration() *ASTNode {
 		}
 	}
 
-	// In lint mode, check if constant is being redeclared
-	if p.LintMode {
-		if existingLine, exists := p.constants[varName]; exists {
-			errMsg := fmt.Sprintf("Can't redeclare a constant declared on line %d",
-				existingLine)
-			p.recordError(errMsg)
-		} else {
-			// Register this constant
-			p.constants[varName] = line
-			// Track if constant is declared in main function
-			if p.currentFunctionName == "main" {
-				p.constantsInMain[varName] = true
-
-				// Check if this constant was used earlier in main
-				if usageLines, wasUsed := p.constantUsages[varName]; wasUsed {
-					for _, usageLine := range usageLines {
-						if usageLine < line {
-							errMsg := fmt.Sprintf("use of const '%s' before its declared on line %d", varName, line)
-							p.recordErrorAtLine(errMsg, usageLine)
-						}
-					}
-				}
-			}
-		}
-	}
+	p.checkConstantName(name)
 
 	// Check for type annotation (type=)
 	var explicitType string
@@ -284,26 +260,14 @@ func (p *Parser) parseConstantDeclaration() *ASTNode {
 
 	// Regular constant
 	value := p.parseExpression()
-
-	// In lint mode, track the constant's type
-	if p.LintMode {
-		if explicitType != "" {
-			// Resolve type aliases
-			resolvedType := p.resolveTypeAlias(explicitType)
-			p.variableTypes[varName] = resolvedType
-		} else {
-			inferredType := p.inferType(value)
-			if inferredType != "unknown" {
-				p.variableTypes[varName] = inferredType
-			}
-		}
-	}
+	p.recordConstantDeclaration(name, explicitType, value, line)
 
 	return p.newNode(ASTNode{
 		Type:     NODE_CONSTANT_DECLARATION,
 		Value:    varName,
 		DataType: explicitType,
 		Line:     line,
+		Column:   name.Column,
 		Children: []*ASTNode{value},
 	})
 }

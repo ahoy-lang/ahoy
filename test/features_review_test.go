@@ -399,3 +399,40 @@ $
 		})
 	}
 }
+
+func TestGroupedConstants(t *testing.T) {
+	mustCompileSource(t, `
+(A = 1, B, C = 3)::int = 2
+(D, E)::float = 1.5
+@ main || do
+  print(A, B, C, D, E)
+$
+`, "1 2 3 1.5 1.5")
+}
+
+func TestGroupedConstantsTypedIR(t *testing.T) {
+	out, err := compileSource(t, `
+(A = 1, B, C = 3)::int = 2
+@ main || do
+  print(A, B, C)
+$
+`, "-r", "-typed-ir")
+	if err != nil {
+		t.Fatalf("typed-IR compile/run failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "1 2 3") {
+		t.Fatalf("typed-IR grouped constants output missing values:\n%s", out)
+	}
+}
+
+func TestGroupedConstantLowercaseDiagnostic(t *testing.T) {
+	out, err := compileSource(t, `
+my_const::int= 102
+@ main || do
+  print(my_const)
+$
+`)
+	if err == nil || !strings.Contains(out, "must be SCREAMING_SNAKE_CASE") {
+		t.Fatalf("expected lowercase-constant diagnostic (err=%v):\n%s", err, out)
+	}
+}

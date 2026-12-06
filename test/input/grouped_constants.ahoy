@@ -1,0 +1,27 @@
+program grouped_constants
+
+? Shared type and scalar base: bare names take the base, explicit values win.
+(HEART_ICON_SIZE = 32, ARROW_ICON_SIZE = 40, HEART_ICON_SIZE_HAND, ARROW_ICON_SIZE_HAND)::int = 16
+(SCALE, MARGIN)::float = 1.5
+(FIRST, SECOND)::int = 2
+
+@ main || do
+  expected: []
+  print(HEART_ICON_SIZE)
+  expected.push("32")
+  print(ARROW_ICON_SIZE)
+  expected.push("40")
+  print(HEART_ICON_SIZE_HAND)
+  expected.push("16")
+  print(ARROW_ICON_SIZE_HAND)
+  expected.push("16")
+  print(SCALE)
+  expected.push("1.5")
+  print(MARGIN)
+  expected.push("1.5")
+  print(FIRST)
+  expected.push("2")
+  print(SECOND)
+  expected.push("2")
+  print(expected)
+$

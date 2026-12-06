@@ -575,9 +575,11 @@ func (pkg *Package) GetAllGlobalVariables() []*ahoy.ASTNode {
 	for _, file := range pkg.Files {
 		if file.AST != nil {
 			for _, child := range file.AST.Children {
-				if child.Type == ahoy.NODE_VARIABLE_DECLARATION ||
-					child.Type == ahoy.NODE_CONSTANT_DECLARATION {
+				switch child.Type {
+				case ahoy.NODE_VARIABLE_DECLARATION, ahoy.NODE_CONSTANT_DECLARATION:
 					variables = append(variables, child)
+				case ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
+					variables = append(variables, child.Children...)
 				}
 			}
 		}

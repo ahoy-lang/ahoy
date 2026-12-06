@@ -177,6 +177,23 @@ ahoy -f game.ahoy -format -format-width 120 -format-loop-width 100 -format-switc
 - Reassignment stays `a, b = x, y` or `a /= n`; grouped declarations are for
   declarations only.
 
+## Constants
+- Name constants in `SCREAMING_SNAKE_CASE`. A lowercase name after `::` is an
+  error, not a second spelling.
+- Group adjacent constants that share a type instead of repeating the type:
+  ```ahoy
+  (HEART_ICON_SIZE = 32, ARROW_ICON_SIZE = 40)::int
+  ```
+- A shared value applies to every bare name; per-name values override it:
+  ```ahoy
+  (HEART_ICON_SIZE = 32, ARROW_ICON_SIZE = 40, HEART_ICON_SIZE_HAND)::int = 16
+  ```
+- Constants are always initialized. A bare name with no per-name and no shared
+  value is a compile error.
+- The formatter groups adjacent same-type constants, preserves manual groups,
+  and wraps a group inside its parentheses at the configured width. Trailing
+  comments on individual constants are hoisted above the group in source order.
+
 ## Warnings vs errors
 - **Errors** (compile fails): syntax, type mismatches, undeclared names,
   non-diverging guard `else`, `guard … then`/`elif`.

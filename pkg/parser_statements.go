@@ -187,8 +187,12 @@ func (p *Parser) parseStatement() *ASTNode {
 	case TOKEN_LPAREN:
 		// A statement starting with '(' is normally a parenthesized
 		// expression or lambda. The declaration forms are the tuple binding
-		// `(a, b): Type, c: Type := f()` and the grouped local
-		// `(a, b): Type = value`.
+		// `(a, b): Type, c: Type := f()`, the grouped local
+		// `(a, b): Type = value`, and the grouped constant
+		// `(A = 1, B)::int = 2`.
+		if p.looksLikeGroupedConstantDeclaration() {
+			return p.parseGroupedConstantDeclaration()
+		}
 		if p.looksLikeTupleBinding() {
 			return p.parseTupleAssignment()
 		}
@@ -1459,9 +1463,11 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					p.advance()
 					stmt = p.newNode(ASTNode{Type: NODE_NEXT, Line: stmtLine})
 				case TOKEN_LPAREN:
-					// Tuple binding or grouped local declaration inside a
-					// switch arm.
-					if p.looksLikeTupleBinding() {
+					// Tuple binding, grouped local declaration, or grouped
+					// constant declaration inside a switch arm.
+					if p.looksLikeGroupedConstantDeclaration() {
+						stmt = p.parseGroupedConstantDeclaration()
+					} else if p.looksLikeTupleBinding() {
 						stmt = p.parseTupleAssignment()
 					} else if p.looksLikeGroupedLocalDeclaration() {
 						stmt = p.parseGroupedLocalDeclaration()

@@ -53,5 +53,15 @@ func stampNodeFiles(ast *ASTNode, sourceFilePath string) {
 		if child.File == "" {
 			child.File = sourceFilePath
 		}
+		// Grouped constants expand into several declarations. They are not
+		// top-level nodes themselves, but the typed-IR package merge dedupes
+		// imported files by child.File, so they need the same stamp.
+		if child.Type == NODE_GROUPED_CONSTANT_DECLARATION {
+			for _, constant := range child.Children {
+				if constant.File == "" {
+					constant.File = sourceFilePath
+				}
+			}
+		}
 	}
 }

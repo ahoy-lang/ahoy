@@ -99,6 +99,7 @@ func FormatSource(source string) string {
 // FormatSourceWithOptions reformats source with the supplied options.
 func FormatSourceWithOptions(source string, options FormatOptions) string {
 	options = options.withDefaults()
+	source = joinRawGroupedConstantLines(source)
 	lines := normaliseLines(source, options.Indent)
 	lines = joinWrappedConditions(lines)
 	lines = joinWrappedExpressions(lines)
@@ -123,6 +124,7 @@ func FormatSourceWithOptions(source string, options FormatOptions) string {
 	lines = collapseBlocks(lines, options)
 	lines = expandWideSignatures(lines, options)
 	lines = expandWideStringAssignments(lines, options)
+	lines = groupConstantLines(lines, options)
 	return renderLines(lines, options.Indent)
 }
 
@@ -1077,6 +1079,12 @@ func splitComment(line string) (code, comment string) {
 		case '"', '`', '\'':
 			inString = ch
 		case '?':
+			// `??` is the ternary operator, not a comment (the tokenizer
+			// checks for it first too).
+			if i+1 < len(runes) && runes[i+1] == '?' {
+				i++
+				continue
+			}
 			return strings.TrimRight(string(runes[:i]), " "), strings.TrimSpace(string(runes[i:]))
 		}
 	}
@@ -3558,15 +3566,6 @@ func formatParamGroupText(group formatParamGroup, tight bool) string {
 	return text
 }
 
-// closeType inserts the space after a grouped `):` that is canonical for
-// declarations but not for function parameters.
-func closeType(tight bool, typ string) string {
-	if tight {
-		return typ
-	}
-	return " " + typ
-}
-
 // formatGroupedNames renders a shared-type group with the canonical default
 // shape:
 //
@@ -3576,6 +3575,19 @@ func closeType(tight bool, typ string) string {
 //	all defaults, a shared  -> (a, b, c = 2): T = 3
 //	all defaults, distinct  -> (a = 1, b = 42, c = 69): T
 func formatGroupedNames(names, defaults []string, typ string, tight bool) string {
+	return formatGroupedNamesWith(names, defaults, typ, ":", !tight)
+}
+
+// formatGroupedNamesWith renders a shared-type group for either a declaration
+// (`(...) : T` for parameters/fields/locals) or a constant (`(...)::T`).
+func formatGroupedNamesWith(names, defaults []string, typ, marker string, spaceAfter bool) string {
+	closeDecl := func() string {
+		if spaceAfter {
+			return marker + " " + typ
+		}
+		return marker + typ
+	}
+
 	anyDefault := false
 	allDefault := true
 	for i := range names {
@@ -3587,7 +3599,7 @@ func formatGroupedNames(names, defaults []string, typ string, tight bool) string
 	}
 
 	if !anyDefault {
-		return "(" + strings.Join(names, ", ") + "):" + closeType(tight, typ)
+		return "(" + strings.Join(names, ", ") + ")" + closeDecl()
 	}
 	if !allDefault {
 		parts := make([]string, len(names))
@@ -3598,7 +3610,7 @@ func formatGroupedNames(names, defaults []string, typ string, tight bool) string
 				parts[i] = name
 			}
 		}
-		return "(" + strings.Join(parts, ", ") + "):" + closeType(tight, typ)
+		return "(" + strings.Join(parts, ", ") + ")" + closeDecl()
 	}
 
 	allSame := true
@@ -3609,7 +3621,7 @@ func formatGroupedNames(names, defaults []string, typ string, tight bool) string
 		}
 	}
 	if allSame {
-		return "(" + strings.Join(names, ", ") + "):" + closeType(tight, typ) + " = " + defaults[0]
+		return "(" + strings.Join(names, ", ") + ")" + closeDecl() + " = " + defaults[0]
 	}
 
 	base, count := mostCommonDefault(defaults[:len(names)])
@@ -3622,14 +3634,14 @@ func formatGroupedNames(names, defaults []string, typ string, tight bool) string
 				parts[i] = name + " = " + defaults[i]
 			}
 		}
-		return "(" + strings.Join(parts, ", ") + "):" + closeType(tight, typ) + " = " + base
+		return "(" + strings.Join(parts, ", ") + ")" + closeDecl() + " = " + base
 	}
 
 	parts := make([]string, len(names))
 	for i, name := range names {
 		parts[i] = name + " = " + defaults[i]
 	}
-	return "(" + strings.Join(parts, ", ") + "):" + closeType(tight, typ)
+	return "(" + strings.Join(parts, ", ") + ")" + closeDecl()
 }
 
 // mostCommonDefault returns the most frequent default value. Ties keep the
@@ -3926,6 +3938,7 @@ type formatStructField struct {
 	typ      string
 	def      string
 	original string
+	comment  string
 	static   bool
 }
 
@@ -4119,6 +4132,364 @@ func canonicalGroupedLocalLine(line *fLine) (*fLine, bool) {
 		text += " " + comment
 	}
 	return &fLine{text: text, indent: line.indent}, true
+}
+
+// parsePlainConstant parses a single explicit constant line such as
+// `NAME::int = 32`. It only accepts the canonical explicit form, so ordinary
+// variables, function headers, and constants without a type stay separate.
+func parsePlainConstant(text string) (formatStructField, bool) {
+	var field formatStructField
+	code, comment := splitComment(text)
+	code = strings.TrimSpace(code)
+	for strings.HasSuffix(code, ";") || strings.HasSuffix(code, ",") {
+		code = strings.TrimSpace(code[:len(code)-1])
+	}
+	idx := strings.Index(code, "::")
+	if idx <= 0 || strings.HasPrefix(code, "(") {
+		return field, false
+	}
+	name := strings.TrimSpace(code[:idx])
+	if !isFormatIdentifier(name) {
+		return field, false
+	}
+	typ, def := splitTypeDefault(strings.TrimSpace(code[idx+2:]))
+	if typ == "" || def == "" || !isPlausibleFormatType(typ) {
+		return field, false
+	}
+	// A top-level comma means the value is an `is` list (or a tuple); putting
+	// it in a group would split the value at that comma.
+	if len(splitTopLevel(def, ',')) > 1 {
+		return field, false
+	}
+	return formatStructField{
+		name: name, typ: typ, def: def, original: strings.TrimSpace(text), comment: comment,
+	}, true
+}
+
+// canonicalGroupedConstantLine parses a hand-written
+// `(A = 1, B)::int = 2` line and renders the canonical spelling. It returns
+// false for anything that is not a complete constant group, leaving malformed
+// input for the parser to diagnose.
+func canonicalGroupedConstantLine(line *fLine) (*fLine, bool) {
+	code, comment := splitComment(line.text)
+	code = strings.TrimSpace(code)
+	for strings.HasSuffix(code, ";") || strings.HasSuffix(code, ",") {
+		code = strings.TrimSpace(code[:len(code)-1])
+	}
+	if !strings.HasPrefix(code, "(") {
+		return nil, false
+	}
+	close := matchingParen(code, 0)
+	if close < 0 {
+		return nil, false
+	}
+	after := strings.TrimSpace(code[close+1:])
+	if !strings.HasPrefix(after, "::") {
+		return nil, false
+	}
+	typ, def := splitTypeDefault(strings.TrimSpace(after[2:]))
+	if typ == "" || !isPlausibleFormatType(typ) {
+		return nil, false
+	}
+
+	inner := code[1:close]
+	parts := splitTopLevel(inner, ',')
+	names := make([]string, 0, len(parts))
+	defaults := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name, value, hasDefault := splitParamNameDefault(part)
+		if !isFormatIdentifier(name) {
+			return nil, false
+		}
+		names = append(names, name)
+		if hasDefault {
+			defaults = append(defaults, value)
+		} else {
+			defaults = append(defaults, "")
+		}
+	}
+	if len(names) == 0 {
+		return nil, false
+	}
+
+	baseDefaults, ok := parseFormatDefaults(def, len(names))
+	if !ok {
+		return nil, false
+	}
+	if baseDefaults != nil {
+		for i := range defaults {
+			if defaults[i] == "" {
+				defaults[i] = baseDefaults[i]
+			}
+		}
+	}
+	for _, value := range defaults {
+		if strings.TrimSpace(value) == "" {
+			return nil, false // constants always need a value
+		}
+	}
+
+	var text string
+	if len(names) == 1 {
+		text = names[0] + "::" + typ + " = " + defaults[0]
+	} else {
+		text = formatGroupedNamesWith(names, defaults, typ, "::", false)
+	}
+	if comment != "" {
+		text += " " + comment
+	}
+	return &fLine{text: text, indent: line.indent}, true
+}
+
+// groupConstantLines canonicalises grouped constants, collapses adjacent
+// same-type constants into one group, and wraps groups at MaxWidth. A trailing
+// comment on a name is hoisted above the group so it is not lost.
+func groupConstantLines(lines []*fLine, options FormatOptions) []*fLine {
+	inStruct := structBlockLineMask(lines)
+	out := make([]*fLine, 0, len(lines))
+
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		if line.blank || line.closer || line.selfClosing || line.keepIndent || inStruct[i] {
+			out = append(out, line)
+			i++
+			continue
+		}
+
+		if strings.HasPrefix(strings.TrimSpace(line.text), "(") {
+			if canonical, ok := canonicalGroupedConstantLine(line); ok {
+				out = append(out, wrapGroupedConstantLine(canonical, options)...)
+			} else {
+				out = append(out, line)
+			}
+			i++
+			continue
+		}
+
+		fields := make([]formatStructField, 0, 4)
+		j := i
+		for j < len(lines) {
+			next := lines[j]
+			if next.blank || next.closer || next.selfClosing || next.keepIndent ||
+				next.indent != line.indent || inStruct[j] {
+				break
+			}
+			field, ok := parsePlainConstant(next.text)
+			if !ok {
+				break
+			}
+			if len(fields) > 0 && field.typ != fields[0].typ {
+				break
+			}
+			fields = append(fields, field)
+			j++
+		}
+
+		if len(fields) >= 2 {
+			// A trailing comment belongs to one name, but a grouped line has
+			// no place to attach it. Hoist comments above the group in source
+			// order; the names keep that same order inside the parentheses.
+			for _, field := range fields {
+				if field.comment != "" {
+					out = append(out, &fLine{text: field.comment, indent: line.indent})
+				}
+			}
+			names := make([]string, len(fields))
+			defaults := make([]string, len(fields))
+			for k, field := range fields {
+				names[k] = field.name
+				defaults[k] = field.def
+			}
+			text := formatGroupedNamesWith(names, defaults, fields[0].typ, "::", false)
+			out = append(out, wrapGroupedConstantLine(&fLine{text: text, indent: line.indent}, options)...)
+			i = j
+			continue
+		}
+
+		out = append(out, line)
+		i++
+	}
+	return out
+}
+
+// wrapGroupedConstantLine keeps a wide constant group under MaxWidth by
+// breaking between entries inside the parentheses. The parser accepts
+// newlines inside a group, so the group and its shared type/default survive.
+func wrapGroupedConstantLine(line *fLine, options FormatOptions) []*fLine {
+	code, comment := splitComment(line.text)
+	code = strings.TrimSpace(code)
+	if renderedWidth(code, line.indent, options) <= options.MaxWidth {
+		return []*fLine{line}
+	}
+	if !strings.HasPrefix(code, "(") {
+		return []*fLine{line}
+	}
+	close := matchingParen(code, 0)
+	if close < 0 {
+		return []*fLine{line}
+	}
+	inner := code[1:close]
+	suffix := code[close+1:]
+	parts := splitTopLevel(inner, ',')
+	if len(parts) < 2 {
+		return []*fLine{line}
+	}
+
+	firstIndent := line.indent
+	contIndent := line.indent + 1
+	// Reserve the closing suffix on the final continuation line so it never
+	// pushes that line past the width limit by itself.
+	suffixWidth := len([]rune(suffix))
+	if comment != "" {
+		suffixWidth += 1 + len([]rune(comment))
+	}
+	firstBudget := options.MaxWidth - firstIndent*len(options.Indent) - 1 - suffixWidth
+	contBudget := options.MaxWidth - contIndent*len(options.Indent) - suffixWidth
+	if firstBudget < 20 {
+		firstBudget = 20
+	}
+	if contBudget < 20 {
+		contBudget = 20
+	}
+
+	type packedLine struct {
+		text   string
+		indent int
+	}
+	packed := make([]packedLine, 0, 2)
+	current := ""
+	budget := firstBudget
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		add := part
+		if current != "" {
+			add = ", " + part
+		}
+		if current != "" && len([]rune(current))+len([]rune(add)) > budget {
+			packed = append(packed, packedLine{text: current + ",", indent: firstIndent})
+			if len(packed) == 1 {
+				firstIndent = contIndent
+			}
+			current = part
+			budget = contBudget
+			continue
+		}
+		current += add
+	}
+	if current != "" {
+		packed = append(packed, packedLine{text: current, indent: firstIndent})
+	}
+	if len(packed) < 2 {
+		return []*fLine{line}
+	}
+
+	out := make([]*fLine, 0, len(packed))
+	for i, p := range packed {
+		text := p.text
+		if i == 0 {
+			text = "(" + text
+		}
+		if i == len(packed)-1 {
+			text += ")" + suffix
+			if comment != "" {
+				text += " " + comment
+			}
+		}
+		wrapped := &fLine{text: text, indent: p.indent}
+		if i > 0 {
+			wrapped.keepIndent = true
+			wrapped.fixedIndent = p.indent
+		}
+		out = append(out, wrapped)
+	}
+	return out
+}
+
+// joinRawGroupedConstantLines rejoins a constant group that was wrapped inside
+// its parentheses before spacing normalisation. Joining afterwards would let
+// the tuple-binding pass see comma-separated `NAME = value` fragments as a
+// tuple assignment and rewrite `=` to `:=`.
+func joinRawGroupedConstantLines(source string) string {
+	lines := strings.Split(source, "\n")
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		code, comment := splitComment(trimmed)
+		code = strings.TrimSpace(code)
+		if comment != "" || !strings.HasPrefix(code, "(") || parenBalanceText(code) <= 0 {
+			out = append(out, line)
+			i++
+			continue
+		}
+
+		balance := parenBalanceText(code)
+		joined := code
+		j := i
+		ok := true
+		for balance > 0 && j+1 < len(lines) {
+			nextCode, nextComment := splitComment(strings.TrimSpace(lines[j+1]))
+			if nextComment != "" {
+				ok = false
+				break
+			}
+			joined += " " + strings.TrimSpace(nextCode)
+			balance += parenBalanceText(nextCode)
+			j++
+		}
+		if !ok || balance != 0 || !isGroupedConstantText(joined) {
+			out = append(out, line)
+			i++
+			continue
+		}
+		leading := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		out = append(out, leading+joined)
+		i = j + 1
+	}
+	return strings.Join(out, "\n")
+}
+
+// isGroupedConstantText reports whether text starts with a parenthesised name
+// group followed by `::`.
+func isGroupedConstantText(text string) bool {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "(") {
+		return false
+	}
+	close := matchingParen(text, 0)
+	if close < 0 {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(text[close+1:]), "::")
+}
+
+// parenBalanceText returns the '(' depth of a line, ignoring parentheses inside
+// string literals.
+func parenBalanceText(text string) int {
+	depth := 0
+	inString := byte(0)
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inString != 0 {
+			if ch == '\\' && i+1 < len(text) {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`', '\'':
+			inString = ch
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	return depth
 }
 
 // isPlausibleFormatType rejects the expression bodies that look like a type
@@ -4365,9 +4736,6 @@ func parsePlainStructField(text string) (formatStructField, bool) {
 	var field formatStructField
 	trimmed := strings.TrimSpace(text)
 	code, comment := splitComment(trimmed)
-	if comment != "" {
-		return field, false
-	}
 	code = strings.TrimSpace(code)
 	isStatic := false
 	if strings.HasPrefix(code, "#") {
@@ -4393,7 +4761,29 @@ func parsePlainStructField(text string) (formatStructField, bool) {
 	if typ == "" {
 		return field, false
 	}
-	return formatStructField{name: name, typ: typ, def: def, original: trimmed, static: isStatic}, true
+	field.comment = formatInlineCommentText(comment)
+	if field.comment == "" && comment != "" {
+		// The comment cannot survive as an inline block comment (it
+		// contains the ?/ closer), so leave the field on its own line
+		// rather than dropping documentation.
+		return formatStructField{}, false
+	}
+	return formatStructField{name: name, typ: typ, def: def, original: trimmed, comment: field.comment, static: isStatic}, true
+}
+
+// formatInlineCommentText converts a trailing `? comment` into the text for
+// an inline `/? comment ?/` block. It returns "" when there is no comment
+// or when the text cannot be wrapped safely.
+func formatInlineCommentText(comment string) string {
+	comment = strings.TrimSpace(comment)
+	if comment == "" {
+		return ""
+	}
+	text := strings.TrimSpace(strings.TrimPrefix(comment, "?"))
+	if text == "" || strings.Contains(text, "?/") {
+		return ""
+	}
+	return text
 }
 
 // parseStructGroup parses a one-line grouped struct field, returning the
@@ -4449,11 +4839,18 @@ func renderStructGroupText(fields []formatStructField) string {
 	names := make([]string, len(fields))
 	defaults := make([]string, len(fields))
 	for i, field := range fields {
+		name := field.name
 		if field.static {
-			names[i] = "#" + field.name
-		} else {
-			names[i] = field.name
+			name = "#" + name
 		}
+		// A trailing `? comment` on a split field becomes an inline block
+		// comment on the joined line, so grouping never drops docs. The
+		// tokenizer strips block comments before parsing, so the joined
+		// line still parses as a plain group.
+		if field.comment != "" {
+			name += " /? " + field.comment + " ?/"
+		}
+		names[i] = name
 		defaults[i] = field.def
 	}
 	return formatGroupedNames(names, defaults, fields[0].typ, false)

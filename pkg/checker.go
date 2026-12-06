@@ -219,7 +219,8 @@ func firstExecutableIn(node *ASTNode) *ASTNode {
 		return nil
 	}
 	switch node.Type {
-	case NODE_FUNCTION, NODE_CONSTANT_DECLARATION, NODE_STRUCT_DECLARATION,
+	case NODE_FUNCTION, NODE_CONSTANT_DECLARATION, NODE_GROUPED_CONSTANT_DECLARATION,
+		NODE_STRUCT_DECLARATION,
 		NODE_ENUM_DECLARATION, NODE_SUM_DECLARATION, NODE_ALIAS_DECLARATION,
 		NODE_DISTINCT_DECLARATION, NODE_CONTRACT_DECLARATION,
 		NODE_PROGRAM_DECLARATION, NODE_IMPORT_STATEMENT,
@@ -253,6 +254,12 @@ func DeclaredNames(ast *ASTNode) []string {
 			NODE_VARIABLE_DECLARATION, NODE_ASSIGNMENT:
 			if child.Value != "" {
 				out = append(out, child.Value)
+			}
+		case NODE_GROUPED_CONSTANT_DECLARATION:
+			for _, constant := range child.Children {
+				if constant.Value != "" {
+					out = append(out, constant.Value)
+				}
 			}
 		case NODE_WHEN_STATEMENT:
 			// A `when NAME then` body declares real names -- the raylib backend
@@ -917,6 +924,10 @@ func (c *checker) checkTopLevel(node *ASTNode) {
 	case NODE_CONSTANT_DECLARATION:
 		c.checkExpr(childAt(node, 0))
 		c.declare(node.Value)
+	case NODE_GROUPED_CONSTANT_DECLARATION:
+		for _, child := range node.Children {
+			c.checkTopLevel(child)
+		}
 	case NODE_SUM_DECLARATION:
 		// Desugared enum + struct + constructors: check each generated decl.
 		for _, child := range node.Children {
@@ -1525,6 +1536,11 @@ func (c *checker) checkStatement(node *ASTNode) {
 	case NODE_CONSTANT_DECLARATION:
 		c.checkExpr(childAt(node, 0))
 		c.declare(node.Value)
+
+	case NODE_GROUPED_CONSTANT_DECLARATION:
+		for _, child := range node.Children {
+			c.checkStatement(child)
+		}
 
 	case NODE_BLOCK:
 		c.checkBlock(node)

@@ -78,6 +78,7 @@ const (
 	NODE_OBJECT_ACCESS
 	NODE_TYPE_PROPERTY // .type property access
 	NODE_IS_LIST       // comma sugar: x is A, B, C (one subject, many values)
+	NODE_GROUPED_CONSTANT_DECLARATION
 )
 
 type ASTNode struct {

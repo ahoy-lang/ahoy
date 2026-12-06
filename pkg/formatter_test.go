@@ -1200,3 +1200,199 @@ func TestFormatPreservesBlockComments(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatGroupsSameTypeConstants(t *testing.T) {
+	expectFormat(t, "constant groups", `program p
+HEART_ICON_SIZE::int= 32
+ARROW_ICON_SIZE::int= 40
+HEART_ICON_SIZE_HAND::int= 16
+ARROW_ICON_SIZE_HAND::int= 16
+@ main || do
+  print(HEART_ICON_SIZE)
+$
+`, `program p
+(HEART_ICON_SIZE = 32, ARROW_ICON_SIZE = 40, HEART_ICON_SIZE_HAND, ARROW_ICON_SIZE_HAND)::int = 16
+@ main || do print(HEART_ICON_SIZE) $
+`)
+}
+
+func TestFormatCanonicalisesGroupedConstant(t *testing.T) {
+	expectFormat(t, "grouped constant canonical", `program p
+(A=1,B=1,C=2)::int
+(D, E)::float = 0.5
+@ main || do
+  print(A)
+$
+`, `program p
+(A, B, C = 2)::int = 1
+(D, E)::float = 0.5
+@ main || do print(A) $
+`)
+}
+
+func TestFormatHoistsCommentsAboveGroupedConstants(t *testing.T) {
+	expectFormat(t, "commented constants group with hoisted comments", `program p
+HAND_Y_OFFSET_RATIO::float= 0.75 ? Cards appear at 75% down screen
+HAND_CARD_SPACING::float= 133.0
+A::int= 1 ? first
+B::int= 1 ? second
+@ main || do
+  print(A)
+$
+`, `program p
+? Cards appear at 75% down screen
+(HAND_Y_OFFSET_RATIO = 0.75, HAND_CARD_SPACING = 133.0)::float
+? first
+? second
+(A, B)::int = 1
+@ main || do print(A) $
+`)
+}
+
+func TestFormatWrapsWideGroupedConstant(t *testing.T) {
+	in := `program p
+(FIRST_CONSTANT_NAME_LONG = 123, SECOND_CONSTANT_NAME_LONG = 456, THIRD_CONSTANT_NAME_LONG = 789, FOURTH_CONSTANT_NAME_LONG = 101, FIFTH_CONSTANT_NAME_LONG = 202, SIXTH_CONSTANT_NAME_LONG = 303)::int
+@ main || do
+  print(FIRST_CONSTANT_NAME_LONG)
+$
+`
+	once := FormatSource(in)
+	assertFormatWidth(t, once)
+	if !strings.Contains(once, ",\n  ") {
+		t.Errorf("wide constant group was not wrapped:\n%s", once)
+	}
+	if strings.Contains(once, ":=") {
+		t.Errorf("wrapped constant values were rewritten as tuple assignments:\n%s", once)
+	}
+	if twice := FormatSource(once); twice != once {
+		t.Fatalf("formatting is not idempotent\n--- once ---\n%s\n--- twice ---\n%s", once, twice)
+	}
+}
+
+func TestFormatDoesNotGroupConstantsWithIsListValues(t *testing.T) {
+	expectFormat(t, "is-list constants stay separate", `program p
+A::bool= 1 is 1, 2
+B::bool= 3 is 3, 4
+@ main || do
+  print(A)
+$
+`, `program p
+A::bool = 1 is 1, 2
+B::bool = 3 is 3, 4
+@ main || do print(A) $
+`)
+}
+
+func TestFormatStructGroupingKeepsLineComments(t *testing.T) {
+	// Trailing `?` comments used to block grouping entirely. They now ride
+	// along as inline `/? ?/` blocks on the joined line.
+	input := `program p
+
+struct ShaderSettings:
+  use_crt_shader:int ? 0=off, 1=on for game layer
+  use_crt_ui_shader:int ? 0=off, 1=on for UI layer
+  use_wobble_shader:int ? 0=off, 1=on for card wobble effect
+$
+`
+	// The three-field join is 162 columns, over the 120 default: the first
+	// two join with their comments preserved and the third stays split
+	// rather than dropping documentation.
+	want := `program p
+
+struct ShaderSettings:
+  (use_crt_shader /? 0=off, 1=on for game layer ?/, use_crt_ui_shader /? 0=off, 1=on for UI layer ?/): int
+  use_wobble_shader:int ? 0=off, 1=on for card wobble effect
+$
+`
+	expectFormat(t, "struct grouping keeps comments", input, want)
+
+	// Idempotent: the joined line with inline comments is left alone.
+	got := FormatSource(want)
+	if got != want {
+		t.Errorf("struct grouping with comments not idempotent:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+func TestFormatStructGroupingFitsAllWithComments(t *testing.T) {
+	input := `program p
+
+struct S:
+  a:int ? first
+  b:int ? second
+$
+`
+	want := `program p
+
+struct S:
+  (a /? first ?/, b /? second ?/): int
+$
+`
+	expectFormat(t, "struct grouping all commented", input, want)
+	if twice := FormatSource(want); twice != want {
+		t.Errorf("grouped comments not idempotent:\n--- got ---\n%s\n--- want ---\n%s", twice, want)
+	}
+	// The joined line must still parse: block comments are stripped before
+	// parsing, so it reads as a plain group.
+	ast := Parse(Tokenize(want))
+	if ast == nil || ast.Type != NODE_PROGRAM {
+		t.Fatalf("joined group with inline comments does not parse")
+	}
+}
+
+func TestFormatStructGroupingCommentWithBlockCloseStaysSplit(t *testing.T) {
+	// A comment containing ?/ cannot be wrapped in an inline block comment,
+	// so the fields stay on their own lines with docs intact.
+	input := `program p
+
+struct S:
+  a:int ? ratio a?/b here
+  b:int ? plain
+$
+`
+	got := FormatSource(input)
+	if got != input {
+		t.Errorf("unsafe comment changed:\n--- got ---\n%s\n--- want ---\n%s", got, input)
+	}
+}
+
+func TestFormatStructGroupingTernaryDefaultWithComment(t *testing.T) {
+	// `??` is the ternary operator, not a comment start: the default must
+	// survive grouping verbatim.
+	input := `program p
+
+struct S:
+  a:int = x ?? y ? fallback pick
+  b:int = x ?? y
+$
+`
+	want := `program p
+
+struct S:
+  (a /? fallback pick ?/, b): int = x ?? y
+$
+`
+	expectFormat(t, "struct grouping ternary default", input, want)
+	if twice := FormatSource(want); twice != want {
+		t.Errorf("ternary group not idempotent:\n--- got ---\n%s\n--- want ---\n%s", twice, want)
+	}
+}
+
+func TestFormatLocalGroupingKeepsLineComments(t *testing.T) {
+	input := `program p
+
+@ main || do
+  w:int = 10 ? width
+  h:int = 10 ? height
+$
+`
+	want := `program p
+
+@ main || do
+  (w /? width ?/, h /? height ?/): int = 10
+$
+`
+	expectFormat(t, "local grouping keeps comments", input, want)
+	if twice := FormatSource(want); twice != want {
+		t.Errorf("local group with comments not idempotent:\n--- got ---\n%s\n--- want ---\n%s", twice, want)
+	}
+}
