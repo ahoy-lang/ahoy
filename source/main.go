@@ -93,6 +93,27 @@ func editionDefine(edition string) (string, error) {
 	return "AHOY_EDITION_" + strings.ReplaceAll(edition, "-", "_"), nil
 }
 
+// releaseArchArgs returns the host release codegen defaults: a conservative
+// x86-64-v2 baseline (SSE4.2/POPCNT, no AVX requirement) and LTO. Both are
+// overridable: AHOY_MARCH=none disables the arch flag, AHOY_MARCH=<gcc -march>
+// overrides it, and AHOY_LTO=0 disables LTO. Non-x86 hosts only get LTO.
+func releaseArchArgs() []string {
+	out := []string{}
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		march := os.Getenv("AHOY_MARCH")
+		if march == "" {
+			march = "x86-64-v2"
+		}
+		if march != "none" && march != "0" {
+			out = append(out, "-march="+march)
+		}
+	}
+	if os.Getenv("AHOY_LTO") != "0" {
+		out = append(out, "-flto=auto")
+	}
+	return out
+}
+
 // findCompiler finds the appropriate C compiler based on mode and OS
 // Returns: compiler path, args, isOptimized, error
 func findCompiler(releaseMode bool, debugMode bool, executablePath string) (string, []string, bool, error) {
@@ -227,6 +248,8 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 			if debugMode {
 				// Release mode with debug: use address sanitizer
 				args = []string{"-g", "-fsanitize=address"}
+			} else {
+				args = append(args, releaseArchArgs()...)
 			}
 			return gccPath, args, true, nil
 		}
@@ -240,6 +263,8 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 			if debugMode {
 				// Release mode with debug: use address sanitizer
 				args = []string{"-g", "-fsanitize=address"}
+			} else {
+				args = append(args, releaseArchArgs()...)
 			}
 			return clangPath, args, true, nil
 		}
@@ -1132,7 +1157,7 @@ func getRaylibFlags(target *CrossCompileTarget, raylibPath string, sourceDir str
 
 	case "windows":
 		// Windows uses different system libraries
-		flags = append(flags, raylibLinkArg, "-lopengl32", "-lgdi32", "-lwinmm", "-lm")
+		flags = append(flags, raylibLinkArg, "-lopengl32", "-lgdi32", "-lwinmm", "-lws2_32", "-lm")
 
 	case "macos":
 		// macOS uses frameworks instead of libraries
@@ -2092,6 +2117,7 @@ func main() {
 						}
 						diagnostics = append(diagnostics, findDuplicateFunctions(p)...)
 					}
+					diagnostics = append(diagnostics, findCrossPackageDuplicateFunctions(packages)...)
 				}
 			}
 		}
@@ -2318,6 +2344,7 @@ func main() {
 			}
 			diagnostics = append(diagnostics, diagnosticsFromPackage(p)...)
 		}
+		diagnostics = append(diagnostics, findCrossPackageDuplicateFunctions(packages)...)
 		if fatal := printDiagnostics(dedupeDiagnostics(diagnostics), sources); fatal > 0 {
 			fmt.Fprintf(os.Stderr, "\n%d error(s) found; compilation aborted.\n", fatal)
 			os.Exit(1)
@@ -2657,6 +2684,15 @@ func main() {
 
 	// Create output directory if it doesn't exist
 	os.MkdirAll(outputDir, 0755)
+	// Serialize generated-source writes and the C link for builds sharing
+	// this directory. Concurrent ahoy processes used to overwrite each
+	// other's main_*.c between codegen and gcc and fail at link time with
+	// symbols from the other program.
+	if err := acquireBuildLock(outputDir); err != nil {
+		fmt.Printf("Error locking output directory %s: %v\n", outputDir, err)
+		os.Exit(1)
+	}
+	cleanStaleBuildTUs(outputDir, files)
 
 	// Portability: quoted #includes are emitted relative to the generated
 	// file so the C artifact compiles wherever the tree lives.
@@ -2685,6 +2721,9 @@ func main() {
 	if err := os.WriteFile(filepath.Join(outputDir, "main.h"), []byte(headerCode), 0644); err != nil {
 		fmt.Printf("Error writing header file: %v\n", err)
 		os.Exit(1)
+	}
+	if !compileAndRun {
+		releaseBuildLock()
 	}
 
 	// Format time as milliseconds with 1 decimal
@@ -2990,7 +3029,11 @@ func main() {
 
 		compileArgs = withDefines(compileArgs)
 		objectsHandled := false
-		if *incFlag {
+		// Release builds reuse unchanged translation units by default; the
+		// object key covers source, flags, defines and compiler identity.
+		// AHOY_NO_OBJECT_CACHE=1 restores the one-shot compile-and-link path.
+		objectCacheOn := *incFlag || (*releaseFlag && !*debugFlag && os.Getenv("AHOY_NO_OBJECT_CACHE") != "1")
+		if objectCacheOn {
 			// baseArgs + "-o", executable + cSources precede the link flags.
 			extraArgs := compileArgs[len(baseArgs)+2+len(cSources):]
 			var objReport objectCacheReport
@@ -3028,6 +3071,9 @@ func main() {
 		}
 		fmt.Printf("✓ Compiled C code to %s (%s %s: %s, total: %s)\n",
 			executable, compilerName, modeStr, formatTime(cCompileTime), formatTime(totalTime))
+		// The link is done; a -r game must not block the next build while
+		// it runs.
+		releaseBuildLock()
 		if runProgram {
 			fmt.Println("Running program:")
 			fmt.Println("==================")
@@ -3516,6 +3562,69 @@ func findDuplicateFunctions(pkg *Package) []ahoy.ParseError {
 	return diagnostics
 }
 
+// findCrossPackageDuplicateFunctions reports a function name declared in more
+// than one package of one program. MergeWithImports keeps the import-first
+// definition and silently drops the later one, so without this check a game
+// helper named like an engine helper disappeared with no diagnostic.
+func findCrossPackageDuplicateFunctions(packages []*Package) []ahoy.ParseError {
+	type def struct {
+		file string
+		line int
+		pkg  string
+	}
+	ordered := append([]*Package(nil), packages...)
+	pkgPath := func(p *Package) string {
+		if p == nil || len(p.Files) == 0 {
+			return ""
+		}
+		return p.Files[0].Path
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Name != ordered[j].Name {
+			return ordered[i].Name < ordered[j].Name
+		}
+		return pkgPath(ordered[i]) < pkgPath(ordered[j])
+	})
+	seen := make(map[string]def)
+	var diagnostics []ahoy.ParseError
+	for _, p := range ordered {
+		for _, file := range p.Files {
+			if file.AST == nil {
+				continue
+			}
+			for _, child := range file.AST.Children {
+				if child.Type != ahoy.NODE_FUNCTION || child.Value == "" {
+					continue
+				}
+				first, exists := seen[child.Value]
+				if !exists {
+					path := child.File
+					if path == "" {
+						path = file.Path
+					}
+					seen[child.Value] = def{file: path, line: child.Line, pkg: p.Name}
+					continue
+				}
+				if first.pkg == p.Name && first.file == file.Path {
+					continue // the per-package duplicate check owns this case
+				}
+				path := child.File
+				if path == "" {
+					path = file.Path
+				}
+				diagnostics = append(diagnostics, ahoy.ParseError{
+					Message: fmt.Sprintf("Function '%s' is declared in more than one package (%s:%d and %s); Ahoy merges imported packages into one global namespace. Rename one, or move the shared helper into a single package",
+						child.Value, first.file, first.line, path),
+					Line:   child.Line,
+					Column: child.Column,
+					File:   path,
+				})
+			}
+		}
+	}
+	return diagnostics
+}
+
 // dedupeDiagnostics removes repeated diagnostics, keeping the first occurrence.
 // A file can be validated more than once: directly, and again as part of the
 // multi-file program it belongs to.
@@ -3624,7 +3733,7 @@ func showHelp() {
 	fmt.Println("  -r            Run the compiled C program")
 	fmt.Println("  -no-run       Compile the executable without running it (debugger build tasks)")
 	fmt.Println("  -call <name>  Run a declared no-argument function instead of main")
-	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3) for release build")
+	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3, LTO, x86-64-v2; AHOY_LTO=0 / AHOY_MARCH=none opt out)")
 	fmt.Println("  -profile      Profile the program with gprof (implies -r; gcc/clang -pg)")
 	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
 	fmt.Println("  -race         Build with ThreadSanitizer (gcc/clang) to report data races")

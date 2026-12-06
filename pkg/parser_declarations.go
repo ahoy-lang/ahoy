@@ -2405,18 +2405,23 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 	// becomes a column (array[T]) and a generated .new()/.push()/.length()
 	// API treats the struct as a collection of rows.
 	soa := false
+	packed := false
 	if p.current().Type == TOKEN_ASSIGN {
 		p.advance() // ':'
 		mode := p.expect(TOKEN_IDENTIFIER)
-		if mode.Value != "soa" {
-			errMsg := fmt.Sprintf("Unknown struct mode 'struct:%s' at line %d; only struct:json and struct:soa are supported", mode.Value, mode.Line)
+		switch mode.Value {
+		case "soa":
+			soa = true
+		case "packed":
+			packed = true
+		default:
+			errMsg := fmt.Sprintf("Unknown struct mode 'struct:%s' at line %d; only struct:json, struct:soa and struct:packed are supported", mode.Value, mode.Line)
 			if p.LintMode {
 				p.recordErrorAtLine(errMsg, mode.Line)
 			} else {
 				panic(errMsg)
 			}
 		}
-		soa = true
 	}
 
 	var name Token
@@ -2891,6 +2896,33 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 		p.soaStructs[name.Value] = true
 	}
 
+	// struct:packed keeps row semantics but promises the struct is plain
+	// old data: every field is a scalar, so an array[Name] can store the
+	// rows contiguously instead of boxing each one. The marker is explicit;
+	// normal structs keep the boxed/tagged array layout.
+	if packed {
+		struc.DataType = "packed"
+		for _, field := range struc.Children {
+			if field.Type != NODE_IDENTIFIER {
+				errMsg := fmt.Sprintf("struct:packed '%s' does not support nested types; declare a separate packed struct", name.Value)
+				if p.LintMode {
+					p.recordErrorAtLine(errMsg, field.Line)
+				} else {
+					panic(errMsg)
+				}
+				continue
+			}
+			if !isPackedFieldType(field.DataType) {
+				errMsg := fmt.Sprintf("struct:packed '%s' field '%s' has type '%s'; packed rows may contain only int/float/bool/char and fixed-width numeric fields", name.Value, field.Value, field.DataType)
+				if p.LintMode {
+					p.recordErrorAtLine(errMsg, field.Line)
+				} else {
+					panic(errMsg)
+				}
+			}
+		}
+	}
+
 	// Store struct definition for type checking (needed for nested type instantiation like Card.Assassin{})
 	p.storeStructDefinition(struc, startLine)
 
@@ -3179,3 +3211,16 @@ func (p *Parser) getStructFieldType(typeName, fieldName string) string {
 }
 
 // Parse member access chain (obj.prop or obj.method() or StructType.#static_field)
+
+// isPackedFieldType lists the scalar layouts allowed in struct:packed.
+// Strings, arrays, dicts, nested structs and pointers would need per-element
+// ownership and are rejected at declaration time.
+func isPackedFieldType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "int", "float", "double", "bool", "char", "byte",
+		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
+		"f32", "f64", "intptr_t", "uintptr_t", "size_t":
+		return true
+	}
+	return false
+}

@@ -253,6 +253,7 @@ type CodeGenerator struct {
 	array2DElementTypes           map[string]string                        // 2D array variable name -> nested element type (element type of inner arrays)
 	structs                       map[string]*StructInfo                   // struct name -> struct info
 	soaStructs                    map[string]bool                          // struct:soa containers (name -> true)
+	packedStructs                 map[string]bool                          // struct:packed rows (inline array storage)
 	soaColTypes                   map[string]string                        // struct element type -> C data type for generated columns
 	soaDestroyed                  map[string]bool                          // SoA type -> destroy helper already emitted
 	useSoa                        bool                                     // emit the SoA empty-array helper
@@ -295,6 +296,7 @@ type CodeGenerator struct {
 	suppressCrashStores           int                                      // >0 inside a loop body: keep #line, skip volatile location stores
 	provenBufferRange             map[string]string                        // buffer var -> loop var whose [lo,hi) guard proved in-bounds
 	provenSoaRange                map[string]string                        // SoA column expression key -> loop var whose guard proved in-bounds
+	provenArrayRange              map[string]string                        // array var -> loop var whose [lo,hi) guard proved in-bounds
 	currentBody                   *ahoy.ASTNode                            // function body being generated (for struct-alias safety scan)
 	aliasStructVars               map[string]bool                          // large struct locals emitted as C pointers
 	sourceFilename                string                                   // Source filename for error messages
@@ -520,6 +522,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		structs:                make(map[string]*StructInfo),
 		rawPoolAllocFuncs:      make(map[string]string),
 		soaStructs:             make(map[string]bool),
+		packedStructs:          make(map[string]bool),
 		soaColTypes:            make(map[string]string),
 		soaDestroyed:           make(map[string]bool),
 		useSoa:                 false,
@@ -1024,8 +1027,14 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("    size_t capacity;\n")
 		gen.header.WriteString("    int is_typed;\n")
 		gen.header.WriteString("    AhoyValueType element_type;\n")
+		gen.header.WriteString("    size_t elem_size; // nonzero: packed rows stored inline\n")
+		gen.header.WriteString("    int packed;\n")
 		gen.header.WriteString("};\n\n")
 		gen.header.WriteString("intptr_t ahoy_array_slot(struct AhoyArray* arr, intptr_t idx, const char* file, int line, const char* name);\n")
+		gen.header.WriteString("AhoyArray* ahoy_array_new_packed(AhoyArena* arena, size_t elem_size, size_t length, size_t capacity);\n")
+		gen.header.WriteString("AhoyArray* ahoy_array_from_packed(AhoyArena* arena, size_t elem_size, const void* values, size_t length);\n")
+		gen.header.WriteString("void ahoy_array_push_packed(AhoyArray* arr, const void* src, size_t elem_size);\n")
+		gen.header.WriteString("int ahoy_array_pop_packed(AhoyArray* arr, void* out, size_t elem_size);\n")
 		gen.header.WriteString("int ahoy_array_has_float(struct AhoyArray* arr, double value);\n")
 		gen.header.WriteString("char* ahoy_array_pop_string(struct AhoyArray* arr, int free_old);\n")
 		gen.header.WriteString("char* ahoy_array_pick_string(struct AhoyArray* arr);\n")
@@ -1684,8 +1693,10 @@ intptr_t ahoy_array_slot(struct AhoyArray* arr, intptr_t idx, const char* file, 
         ahoy_bounds_fail(file, line, "Array bounds violation", "Array", name, idx, arr ? arr->length : 0);
         return 0;
     }
+    if (arr->packed) return (intptr_t)((char*)arr->data + (size_t)idx * arr->elem_size);
     return arr->data[idx];
 }
+
 `
 	}
 	src += `
@@ -1717,9 +1728,11 @@ AhoyArray* ahoy_array_new_shell(AhoyArena* arena, int typed, AhoyValueType eleme
     if (length > (size_t)PTRDIFF_MAX || capacity > (size_t)PTRDIFF_MAX) ahoy_alloc_fail("negative array size");
     AhoyArray* a;
     if (arena != NULL) a = (AhoyArray*)ahoy_arena_alloc(arena, sizeof(AhoyArray));
-    else a = (AhoyArray*)ahoy_checked_malloc(sizeof(AhoyArray));
+    else a = (AhoyArray*)ahoy_checked_calloc(1, sizeof(AhoyArray));
     a->length = length;
     a->capacity = capacity;
+    a->elem_size = 0;
+    a->packed = 0;
     if (capacity > 0) {
         size_t bytes = ahoy_checked_mul((size_t)capacity, sizeof(intptr_t));
         size_t typeBytes = ahoy_checked_mul((size_t)capacity, sizeof(AhoyValueType));
@@ -1760,6 +1773,112 @@ intptr_t ahoy_box_struct(const void* src, size_t size) {
 }
 `
 	src += `
+// Packed struct arrays: rows live contiguously inside data, not as one heap
+// box per element. elem_size is set at creation (array[PackedStruct]) and is
+// carried by the shell so value copies/function parameters keep the layout.
+AhoyArray* ahoy_array_new_packed(AhoyArena* arena, size_t elem_size, size_t length, size_t capacity) {
+    if (elem_size == 0) elem_size = 1;
+    AhoyArray* a = ahoy_array_new_shell(arena, 1, AHOY_TYPE_STRUCT, 0, 0);
+    a->elem_size = elem_size;
+    a->packed = 1;
+    a->length = length;
+    a->capacity = capacity;
+    if (capacity > 0) {
+        size_t bytes = ahoy_checked_mul((size_t)capacity, elem_size);
+        size_t typeBytes = ahoy_checked_mul((size_t)capacity, sizeof(AhoyValueType));
+        if (arena != NULL) {
+            a->data = (intptr_t*)ahoy_arena_alloc(arena, bytes);
+            a->types = (AhoyValueType*)ahoy_arena_alloc(arena, typeBytes);
+        } else {
+            a->data = (intptr_t*)ahoy_checked_malloc(bytes);
+            a->types = (AhoyValueType*)ahoy_checked_malloc(typeBytes);
+        }
+        for (size_t i = 0; i < capacity; i++) a->types[i] = AHOY_TYPE_STRUCT;
+    }
+    return a;
+}
+
+AhoyArray* ahoy_array_from_packed(AhoyArena* arena, size_t elem_size, const void* values, size_t length) {
+    AhoyArray* a = ahoy_array_new_packed(arena, elem_size, length, length);
+    if (length > 0 && values != NULL) memcpy(a->data, values, ahoy_checked_mul(length, elem_size));
+    return a;
+}
+
+void ahoy_array_push_packed(AhoyArray* arr, const void* src, size_t elem_size) {
+    if (arr == NULL || src == NULL) return;
+    if (elem_size == 0) elem_size = arr->elem_size;
+    if (elem_size == 0) return;
+    if (!arr->packed) {
+        // Promote an untyped/boxed shell in place: copy the old rows out of
+        // their boxes. The old boxes are left to their owner/arena; this is
+        // a fallback for empty literals that lost their declared type.
+        size_t oldlen = arr->length;
+        intptr_t* olddata = arr->data;
+        AhoyValueType* oldtypes = arr->types;
+        size_t oldcap = arr->capacity;
+        AhoyArena* __pa = ahoy_arena_array_arena(arr);
+        arr->data = NULL;
+        arr->types = NULL;
+        arr->capacity = 0;
+        arr->packed = 1;
+        arr->elem_size = elem_size;
+        arr->length = 0;
+        if (oldlen > 0 && olddata != NULL) {
+            size_t cap = oldcap > oldlen ? oldcap : oldlen;
+            if (cap < 4) cap = 4;
+            arr->capacity = cap;
+            if (__pa) {
+                arr->data = (intptr_t*)ahoy_arena_alloc(__pa, ahoy_checked_mul(cap, elem_size));
+                arr->types = (AhoyValueType*)ahoy_arena_alloc(__pa, ahoy_checked_mul(cap, sizeof(AhoyValueType)));
+            } else {
+                arr->data = (intptr_t*)ahoy_checked_malloc(ahoy_checked_mul(cap, elem_size));
+                arr->types = (AhoyValueType*)ahoy_checked_malloc(ahoy_checked_mul(cap, sizeof(AhoyValueType)));
+            }
+            for (size_t i = 0; i < oldlen; i++) {
+                if (olddata[i]) memcpy((char*)arr->data + i * elem_size, (void*)olddata[i], elem_size);
+                arr->types[i] = AHOY_TYPE_STRUCT;
+            }
+            arr->length = oldlen;
+        }
+        if (!__pa) {
+            if (olddata) free(olddata);
+            if (oldtypes) free(oldtypes);
+        }
+    } else if (elem_size != arr->elem_size) {
+        elem_size = arr->elem_size;
+    }
+    if (arr->length >= arr->capacity) {
+        size_t oldcap = arr->capacity;
+        size_t newcap = oldcap == 0 ? 4 : oldcap * 2;
+        if (newcap < oldcap) ahoy_alloc_fail("array too large");
+        size_t bytes = ahoy_checked_mul(newcap, elem_size);
+        size_t typeBytes = ahoy_checked_mul(newcap, sizeof(AhoyValueType));
+        AhoyArena* __aa = ahoy_arena_array_arena(arr);
+        if (__aa) {
+            arr->data = (intptr_t*)ahoy_arena_realloc(__aa, arr->data, ahoy_checked_mul(oldcap, elem_size), bytes);
+            arr->types = (AhoyValueType*)ahoy_arena_realloc(__aa, arr->types, ahoy_checked_mul(oldcap, sizeof(AhoyValueType)), typeBytes);
+        } else {
+            arr->data = (intptr_t*)ahoy_checked_realloc(arr->data, bytes);
+            arr->types = (AhoyValueType*)ahoy_checked_realloc(arr->types, typeBytes);
+        }
+        arr->capacity = newcap;
+    }
+    memcpy((char*)arr->data + arr->length * elem_size, src, elem_size);
+    arr->types[arr->length] = AHOY_TYPE_STRUCT;
+    arr->length++;
+}
+
+int ahoy_array_pop_packed(AhoyArray* arr, void* out, size_t elem_size) {
+    if (arr == NULL || arr->length == 0) return 0;
+    arr->length--;
+    if (elem_size == 0) elem_size = arr->packed ? arr->elem_size : 0;
+    if (out != NULL && elem_size > 0) {
+        if (arr->packed) memcpy(out, (char*)arr->data + arr->length * elem_size, elem_size);
+        else if (arr->data[arr->length]) memcpy(out, (void*)arr->data[arr->length], elem_size);
+    }
+    return 1;
+}
+
 char* ahoy_array_pop_string(AhoyArray* arr, int free_old) {
     if (arr == NULL || arr->length == 0) return NULL;
     arr->length--;
@@ -2332,6 +2451,7 @@ unsigned int hash(const char* key) {
 }
 
 HashMap* createHashMap(size_t capacity) {
+    if (capacity < 16) capacity = 16;
     HashMap* map = malloc(sizeof(HashMap));
     map->capacity = capacity;
     map->size = 0;
@@ -2339,7 +2459,38 @@ HashMap* createHashMap(size_t capacity) {
     return map;
 }
 
+// Rehash every entry into a larger bucket array. Keys and values keep their
+// ownership; only the bucket links move.
+static void ahoy_hashmap_rehash(HashMap* map, size_t new_capacity) {
+    HashMapEntry** buckets = ahoy_checked_calloc(new_capacity, sizeof(HashMapEntry*));
+    for (size_t i = 0; i < map->capacity; i++) {
+        HashMapEntry* entry = map->buckets[i];
+        while (entry != NULL) {
+            HashMapEntry* next = entry->next;
+            size_t index = hash(entry->key) % new_capacity;
+            entry->next = buckets[index];
+            buckets[index] = entry;
+            entry = next;
+        }
+    }
+    free(map->buckets);
+    map->buckets = buckets;
+    map->capacity = new_capacity;
+}
+
+// Grow at 70% load. Before this landed every dict literal stayed at 16
+// buckets forever, so 20k keys made every lookup walk a ~1,250-entry chain.
+static void ahoy_hashmap_maybe_grow(HashMap* map) {
+    if (map == NULL) return;
+    if ((map->size + 1) * 10 >= map->capacity * 7) {
+        size_t next = map->capacity * 2;
+        if (next < 32) next = 32;
+        ahoy_hashmap_rehash(map, next);
+    }
+}
+
 void hashMapPutTyped(HashMap* map, const char* key, void* value, AhoyValueType valueType) {
+    ahoy_hashmap_maybe_grow(map);
     size_t index = hash(key) % map->capacity;
     HashMapEntry* entry = map->buckets[index];
 
@@ -2367,6 +2518,7 @@ void hashMapPutTyped(HashMap* map, const char* key, void* value, AhoyValueType v
 // keeps for AHOY_TYPE_FLOAT. Callers must hand over heap storage, never a
 // static literal or a borrowed pointer.
 void hashMapPutOwned(HashMap* map, const char* key, void* value, AhoyValueType valueType) {
+    ahoy_hashmap_maybe_grow(map);
     size_t index = hash(key) % map->capacity;
     HashMapEntry* entry = map->buckets[index];
 
@@ -3407,6 +3559,10 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 	// Scan for struct declarations
 	if node.Type == ahoy.NODE_STRUCT_DECLARATION {
 		structName := node.Value
+		if node.DataType == "packed" {
+			gen.packedStructs[structName] = true
+			gen.arrayImpls = true
+		}
 		if node.DataType == "soa" {
 			gen.soaStructs[structName] = true
 			// Array columns need the complete AhoyArray definition in the
@@ -5002,9 +5158,19 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 // (bounds-checked unless -fast). elem is the lane.
 // emitBoundsFail emits the compact runtime bounds-failure call. The runtime
 // helper prints the same report the old inline fprintf block did.
+// diagnosticFile is the file a runtime diagnostic belongs to: the file of the
+// top-level node currently being generated, falling back to the entry file for
+// whole-program preamble code.
+func (gen *CodeGenerator) diagnosticFile() string {
+	if gen.currentFile != "" {
+		return gen.currentFile
+	}
+	return gen.sourceFilename
+}
+
 func (gen *CodeGenerator) emitBoundsFail(message, label, name, lineExpr, idxExpr, lenExpr string) {
 	gen.output.WriteString("ahoy_bounds_fail(\"")
-	gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+	gen.output.WriteString(gen.escapedFile(gen.diagnosticFile()))
 	gen.output.WriteString("\", ")
 	gen.output.WriteString(lineExpr)
 	gen.output.WriteString(", \"")
@@ -5034,17 +5200,67 @@ func (gen *CodeGenerator) emitCheckedArraySlot(objExpr string, needsArrayCast bo
 		gen.output.WriteString(", ")
 		gen.generateNode(indexNode)
 		gen.output.WriteString(", \"")
-		gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+		gen.output.WriteString(gen.escapedFile(gen.diagnosticFile()))
 		gen.output.WriteString("\", ")
 		gen.output.WriteString(strconv.Itoa(node.Line))
 		gen.output.WriteString(", \"")
 		gen.output.WriteString(escapeCFilename(arrayName))
 		gen.output.WriteString("\")")
 	}
+	packed := gen.isPackedArrayName(arrayName)
+	if packed {
+		if gen.rangeProvesArray(arrayName, indexNode) {
+			gen.output.WriteString("(intptr_t)((char*)(")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->data + (size_t)(")
+			gen.generateNode(indexNode)
+			gen.output.WriteString(") * (")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->elem_size)")
+			return
+		}
+		if inlineArraySlot && indexNode != nil &&
+			(indexNode.Type == ahoy.NODE_IDENTIFIER || indexNode.Type == ahoy.NODE_NUMBER) {
+			gen.output.WriteString("((")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(") != 0 && (size_t)(")
+			gen.generateNode(indexNode)
+			gen.output.WriteString(") < ((")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->length) ? (intptr_t)((char*)(")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->data + (size_t)(")
+			gen.generateNode(indexNode)
+			gen.output.WriteString(") * (")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->elem_size) : ahoy_array_slot(")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(", ")
+			gen.generateNode(indexNode)
+			gen.output.WriteString(", \"")
+			gen.output.WriteString(gen.escapedFile(gen.diagnosticFile()))
+			gen.output.WriteString("\", ")
+			gen.output.WriteString(strconv.Itoa(node.Line))
+			gen.output.WriteString(", \"")
+			gen.output.WriteString(escapeCFilename(arrayName))
+			gen.output.WriteString("\"))")
+			return
+		}
+		emitHelper()
+		return
+	}
+	if gen.rangeProvesArray(arrayName, indexNode) {
+		gen.output.WriteString("(")
+		gen.output.WriteString(arrExpr)
+		gen.output.WriteString(")->data[")
+		gen.generateNode(indexNode)
+		gen.output.WriteString("]")
+		return
+	}
 	// Simple index expressions are pure, so repeating them in the cold path
 	// is safe. The inline unsigned check covers both negative and >= length
 	// in one comparison and removes a 5-argument call from every array read.
-	if inlineArraySlot && indexNode != nil &&
+	if inlineArraySlot && !gen.isPackedArrayName(arrayName) && indexNode != nil &&
 		(indexNode.Type == ahoy.NODE_IDENTIFIER || indexNode.Type == ahoy.NODE_NUMBER) {
 		gen.output.WriteString("((")
 		gen.output.WriteString(arrExpr)
@@ -5221,6 +5437,44 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			// Handle assignment based on element type
 			if elemType != "" {
 				cType := gen.mapType(elemType)
+				// Packed row store: slot is the address of the inline row.
+				if gen.packedStructs[elemType] {
+					if gen.enableBoundsChecking {
+						gen.output.WriteString("*(")
+						gen.output.WriteString(cType)
+						gen.output.WriteString("*)((char*)__arr->data + (size_t)__idx * __arr->elem_size) = ")
+					} else {
+						if needsArrayCast {
+							gen.output.WriteString("*(")
+							gen.output.WriteString(cType)
+							gen.output.WriteString("*)((char*)((AhoyArray*)")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString(")->data + (size_t)(")
+							gen.generateNode(indexNode)
+							gen.output.WriteString(") * ((AhoyArray*)")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString(")->elem_size) = ")
+						} else {
+							gen.output.WriteString("*(")
+							gen.output.WriteString(cType)
+							gen.output.WriteString("*)((char*)")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString("->data + (size_t)(")
+							gen.generateNode(indexNode)
+							gen.output.WriteString(") * ")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString("->elem_size) = ")
+						}
+					}
+					gen.generateNode(valueNode)
+					gen.output.WriteString(";")
+					if gen.enableBoundsChecking {
+						gen.output.WriteString(" }\n")
+					} else {
+						gen.output.WriteString("\n")
+					}
+					return
+				}
 				// Check if it's a C struct OR an Ahoy user-defined struct
 				isCStruct := gen.cTypeDefinitions[cType] && !strings.HasSuffix(cType, "*") &&
 					cType != "int" && cType != "double" && cType != "char*" && cType != "bool"
@@ -5551,6 +5805,40 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				}
 
 				if isCStruct || isAhoyStruct {
+					if gen.packedStructs[elemType] {
+						gen.writeIndent()
+						if gen.enableBoundsChecking {
+							gen.output.WriteString("{ intptr_t __idx = ")
+							gen.generateNode(indexNode)
+							gen.output.WriteString("; AhoyArray* __arr = ")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString("; if (__idx < 0 || __idx >= __arr->length) ")
+							gen.emitBoundsFail("Array bounds violation", "Array", arrayName, strconv.Itoa(node.Line), "__idx", "__arr->length")
+							gen.output.WriteString("((")
+							gen.output.WriteString(cType)
+							gen.output.WriteString("*)((char*)__arr->data + (size_t)__idx * __arr->elem_size))->")
+						} else {
+							gen.output.WriteString("((")
+							gen.output.WriteString(cType)
+							gen.output.WriteString("*)((char*)")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString("->data + (size_t)(")
+							gen.generateNode(indexNode)
+							gen.output.WriteString(") * ")
+							gen.output.WriteString(arrayName)
+							gen.output.WriteString("->elem_size))->")
+						}
+						gen.output.WriteString(memberName)
+						gen.output.WriteString(" = ")
+						gen.generateNode(valueNode)
+						gen.output.WriteString(";")
+						if gen.enableBoundsChecking {
+							gen.output.WriteString(" }\n")
+						} else {
+							gen.output.WriteString("\n")
+						}
+						return
+					}
 					// For struct arrays, we need to access the pointer directly
 					gen.writeIndent()
 					if gen.enableBoundsChecking {
@@ -5834,12 +6122,21 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 		// order, see below) — never both.
 		eagerCode := ""
 		if gen.currentFunction != "" && !aliasRebind && !gen.isStaticVar(varName) && !gen.declaredGlobalVars[varName] && gen.heapAllocatedVars[varName] && !gen.functionParameters[varName] && !gen.escapingVars[varName] && len(gen.aliasEdges[varName]) == 0 && (valueNode.Type != ahoy.NODE_IDENTIFIER || valueNode.Value != varName) {
-			// Get the variable type
-			varType := gen.heapVarTypes[varName]
+			// Prefer the declared type over the inferred ownership class:
+			// a struct local reassigned from a multi-return field can be
+			// misclassified as a heap string, which emitted `if (cam3)
+			// free(cam3)` on a Camera3D.
+			varType := ""
+			if t, exists := gen.variables[varName]; exists && t != "" {
+				varType = t
+			}
 			if varType == "" {
 				if t, exists := gen.functionVars[varName]; exists {
 					varType = t
 				}
+			}
+			if varType == "" {
+				varType = gen.heapVarTypes[varName]
 			}
 
 			// Generate free code before reassignment
@@ -7947,6 +8244,104 @@ func (gen *CodeGenerator) rangeProvesBuffer(name string, indexNode *ahoy.ASTNode
 	return gen.provenBufferRange[name] == indexNode.Value
 }
 
+// rangeProvesArray is the array[T] twin of rangeProvesBuffer. It is only set
+// for a straight-line loop body whose every access is arr[loopVar] and which
+// cannot append/reassign the array, so skipping the per-element branch cannot
+// hide an out-of-range access.
+func (gen *CodeGenerator) rangeProvesArray(name string, indexNode *ahoy.ASTNode) bool {
+	if gen.provenArrayRange == nil || indexNode == nil || indexNode.Type != ahoy.NODE_IDENTIFIER {
+		return false
+	}
+	return gen.provenArrayRange[name] == indexNode.Value
+}
+
+// isArrayVar reports a local/parameter that is a normal Ahoy array (not a
+// flat buffer, view, string, or dict).
+func (gen *CodeGenerator) isArrayVar(name string) bool {
+	isArray := func(t string) bool {
+		t = strings.TrimSpace(t)
+		return t == "array" || strings.HasPrefix(t, "array[")
+	}
+	if t, ok := gen.variables[name]; ok && isArray(t) {
+		return true
+	}
+	if t, ok := gen.functionVars[name]; ok && isArray(t) {
+		return true
+	}
+	if _, ok := gen.arrayElementTypes[name]; ok {
+		return true
+	}
+	return false
+}
+
+// collectProvableArrays returns array variables accessed as arr[loopVar] in a
+// straight-line body. Any call, nested control flow, lambda, append/remove or
+// whole-array assignment bails: those can change length or reach another
+// index, and the hoisted guard would no longer be exact.
+func (gen *CodeGenerator) collectProvableArrays(body *ahoy.ASTNode, loopVar string) []string {
+	if body == nil || loopVar == "" {
+		return nil
+	}
+	found := make(map[string]bool)
+	unsafe := false
+	var walk func(n *ahoy.ASTNode)
+	walk = func(n *ahoy.ASTNode) {
+		if n == nil || unsafe {
+			return
+		}
+		switch n.Type {
+		case ahoy.NODE_LAMBDA, ahoy.NODE_IF_STATEMENT, ahoy.NODE_SWITCH_STATEMENT,
+			ahoy.NODE_WHILE_LOOP, ahoy.NODE_FOR_LOOP, ahoy.NODE_FOR_RANGE_LOOP,
+			ahoy.NODE_FOR_COUNT_LOOP, ahoy.NODE_FOR_IN_ARRAY_LOOP,
+			ahoy.NODE_FOR_IN_DICT_LOOP, ahoy.NODE_RETURN_STATEMENT,
+			ahoy.NODE_HALT, ahoy.NODE_NEXT, ahoy.NODE_GOTO_STATEMENT,
+			ahoy.NODE_WHEN_STATEMENT, ahoy.NODE_ASSERT_STATEMENT,
+			ahoy.NODE_CALL, ahoy.NODE_METHOD_CALL, ahoy.NODE_SPAWN,
+			ahoy.NODE_ARRAY_LITERAL, ahoy.NODE_DICT_LITERAL,
+			ahoy.NODE_OBJECT_LITERAL, ahoy.NODE_F_STRING:
+			unsafe = true
+			return
+		case ahoy.NODE_UNARY_OP:
+			if n.Value == "&" && len(n.Children) == 1 &&
+				n.Children[0].Type == ahoy.NODE_IDENTIFIER && n.Children[0].Value == loopVar {
+				unsafe = true
+				return
+			}
+		case ahoy.NODE_ASSIGNMENT:
+			if n.Value == loopVar {
+				unsafe = true
+				return
+			}
+		case ahoy.NODE_ARRAY_ACCESS:
+			if n.Value != "" && len(n.Children) == 1 {
+				idx := n.Children[0]
+				if idx.Type == ahoy.NODE_IDENTIFIER && idx.Value == loopVar && gen.isArrayVar(n.Value) {
+					found[n.Value] = true
+				}
+			}
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(body)
+	if unsafe || len(found) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(found))
+	for name := range found {
+		if bodyWritesVariable(body, name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
 // soaAccessKey names a stable SoA column expression (b.x, holder.col, ...)
 // so loop guards and reads agree on the same key without re-emitting code.
 func soaAccessKey(n *ahoy.ASTNode) string {
@@ -8165,11 +8560,13 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		// compiler from vectorizing the loop).
 		var proven []string
 		var provenSoa map[string]*ahoy.ASTNode
+		var provenArray []string
 		if gen.enableBoundsChecking && !gen.skipBoundsCheck {
 			proven = gen.collectProvableBuffers(body, loopVar)
 			provenSoa = gen.collectProvableSoa(body, loopVar)
+			provenArray = gen.collectProvableArrays(body, loopVar)
 		}
-		versioned = len(proven) > 0 || len(provenSoa) > 0
+		versioned = len(proven) > 0 || len(provenSoa) > 0 || len(provenArray) > 0
 		boundsHoisted = true
 
 		// Snapshot the upper bound exactly once. A `to` bound is an
@@ -8213,7 +8610,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				gen.writeIndent()
 				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: loop range exceeds buffer bounds\\n\");\n")
 				gen.writeIndent()
-				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.sourceFilename + "\\n\");\n")
+				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.escapedFile(gen.diagnosticFile()) + "\\n\");\n")
 				gen.writeIndent()
 				gen.output.WriteString("fprintf(stderr, \"  Line: " + strconv.Itoa(node.Line) + "\\n\");\n")
 				gen.writeIndent()
@@ -8222,6 +8619,28 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				gen.output.WriteString("fprintf(stderr, \"  Loop range: [%d, %d)\\n\", " + loTmp + ", " + hiTmp + ");\n")
 				gen.writeIndent()
 				gen.output.WriteString("fprintf(stderr, \"  Buffer length: %d\\n\", " + gen.nameExpr(buf) + "->length);\n")
+				gen.writeIndent()
+				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0);\n")
+				gen.indent--
+				gen.writeIndent()
+				gen.output.WriteString("}\n")
+			}
+			for _, arr := range provenArray {
+				gen.writeIndent()
+				gen.output.WriteString("if (" + loTmp + " < " + hiTmp + " && (" + loTmp + " < 0 || " + hiTmp + " > " + gen.nameExpr(arr) + "->length)) {\n")
+				gen.indent++
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: loop range exceeds array bounds\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.escapedFile(gen.diagnosticFile()) + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Line: " + strconv.Itoa(node.Line) + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Array: " + arr + "\\n\");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Loop range: [%d, %d)\\n\", " + loTmp + ", " + hiTmp + ");\n")
+				gen.writeIndent()
+				gen.output.WriteString("fprintf(stderr, \"  Array length: %d\\n\", " + gen.nameExpr(arr) + "->length);\n")
 				gen.writeIndent()
 				gen.output.WriteString("ahoy_fatal_exit_at(NULL, 0);\n")
 				gen.indent--
@@ -8241,7 +8660,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				gen.writeIndent()
 				gen.output.WriteString("fprintf(stderr, \"RUNTIME ERROR: loop range exceeds SoA column bounds\\n\");\n")
 				gen.writeIndent()
-				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.sourceFilename + "\\n\");\n")
+				gen.output.WriteString("fprintf(stderr, \"  File: " + gen.escapedFile(gen.diagnosticFile()) + "\\n\");\n")
 				gen.writeIndent()
 				gen.output.WriteString("fprintf(stderr, \"  Line: " + strconv.Itoa(node.Line) + "\\n\");\n")
 				gen.writeIndent()
@@ -8251,7 +8670,17 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				gen.output.WriteString("}\n")
 			}
 			gen.writeIndent()
-			gen.output.WriteString("for (int " + loopVar + " = " + loTmp + "; " + loopVar + " < " + hiTmp + "; " + loopVar + "++) {\n")
+			// A literal 0 lower bound is the overwhelmingly common case and
+			// lets GCC vectorize the unchecked loop; an opaque __lo variable
+			// was enough to lose that (2x on a plain array sum even though the
+			// per-element branch was gone).
+			zeroLo := node.Children[1].Type == ahoy.NODE_NUMBER &&
+				strings.TrimSpace(node.Children[1].Value) == "0"
+			if zeroLo {
+				gen.output.WriteString("for (int " + loopVar + " = 0; " + loopVar + " < " + hiTmp + "; " + loopVar + "++) {\n")
+			} else {
+				gen.output.WriteString("for (int " + loopVar + " = " + loTmp + "; " + loopVar + " < " + hiTmp + "; " + loopVar + "++) {\n")
+			}
 		} else {
 			gen.writeIndent()
 			gen.output.WriteString("for (int ")
@@ -8279,6 +8708,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		gen.indent++
 		savedRanges := gen.provenBufferRange
 		savedSoaRanges := gen.provenSoaRange
+		savedArrayRanges := gen.provenArrayRange
 		if versioned {
 			ranges := make(map[string]string, len(savedRanges)+len(proven))
 			for k, v := range savedRanges {
@@ -8288,6 +8718,14 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 				ranges[b] = loopVar
 			}
 			gen.provenBufferRange = ranges
+			aranges := make(map[string]string, len(savedArrayRanges)+len(provenArray))
+			for k, v := range savedArrayRanges {
+				aranges[k] = v
+			}
+			for _, a := range provenArray {
+				aranges[a] = loopVar
+			}
+			gen.provenArrayRange = aranges
 
 			soaRanges := make(map[string]string, len(savedSoaRanges)+len(provenSoa))
 			for k, v := range savedSoaRanges {
@@ -8321,6 +8759,7 @@ func (gen *CodeGenerator) generateForRangeLoop(node *ahoy.ASTNode) {
 		}
 		gen.provenBufferRange = savedRanges
 		gen.provenSoaRange = savedSoaRanges
+		gen.provenArrayRange = savedArrayRanges
 		gen.indent--
 	} else {
 		// Old patterns - generate anonymous loop variable
@@ -8755,18 +9194,30 @@ func (gen *CodeGenerator) generateForInArrayLoop(node *ahoy.ASTNode) {
 
 		// Generate appropriate cast based on element type
 		if isStructValue {
-			// For struct values: cast to pointer, then dereference
-			// struct values are stored as pointers internally
 			gen.output.WriteString(cElementType)
 			gen.output.WriteString(" ")
 			gen.output.WriteString(elementVar)
-			gen.output.WriteString(" = *(")
-			gen.output.WriteString(cElementType)
-			gen.output.WriteString("*)(intptr_t)")
-			gen.output.WriteString(arrayName)
-			gen.output.WriteString("->data[")
-			gen.output.WriteString(loopVar)
-			gen.output.WriteString("];\n")
+			gen.output.WriteString(" = ")
+			if gen.packedStructs[elementType] {
+				gen.output.WriteString("*(")
+				gen.output.WriteString(cElementType)
+				gen.output.WriteString("*)((char*)")
+				gen.output.WriteString(arrayName)
+				gen.output.WriteString("->data + ")
+				gen.output.WriteString(loopVar)
+				gen.output.WriteString(" * ")
+				gen.output.WriteString(arrayName)
+				gen.output.WriteString("->elem_size);\n")
+			} else {
+				// Boxed struct values are stored as pointers.
+				gen.output.WriteString("*(")
+				gen.output.WriteString(cElementType)
+				gen.output.WriteString("*)(intptr_t)")
+				gen.output.WriteString(arrayName)
+				gen.output.WriteString("->data[")
+				gen.output.WriteString(loopVar)
+				gen.output.WriteString("];\n")
+			}
 		} else if gen.isHeapAllocatedType(elementType) || strings.Contains(cElementType, "*") {
 			// For pointers (strings, etc.), cast through intptr_t to pointer
 			gen.output.WriteString(cElementType)
@@ -9357,7 +9808,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 				// Arena array returned: clone to Owned (shell + data).
 				gen.output.WriteString("({ AhoyArray* __src = ")
 				gen.generateNode(node.Children[0])
-				gen.output.WriteString("; AhoyArray* __dst = malloc(sizeof(AhoyArray)); ")
+				gen.output.WriteString("; AhoyArray* __dst = calloc(1, sizeof(AhoyArray)); ")
 				gen.output.WriteString("__dst->length = __src->length; __dst->capacity = __src->capacity; ")
 				gen.output.WriteString("__dst->is_typed = __src->is_typed; __dst->element_type = __src->element_type; ")
 				gen.output.WriteString("__dst->data = malloc((__src->capacity > 0 ? __src->capacity : 1) * sizeof(intptr_t)); ")
@@ -9370,6 +9821,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 		} else if len(node.Children) == 1 && gen.currentFunctionReturnType == "char" {
 			gen.generateCharSlot(node.Children[0])
 		} else if len(node.Children) == 1 && gen.returnTypeCanHoldString() &&
+			gen.isStringExpr(node.Children[0]) &&
 			(node.Children[0].Type == ahoy.NODE_ARRAY_ACCESS ||
 				node.Children[0].Type == ahoy.NODE_MEMBER_ACCESS ||
 				node.Children[0].Type == ahoy.NODE_DICT_ACCESS ||
@@ -9895,6 +10347,27 @@ func (gen *CodeGenerator) emitStructPoppedValue(varName, varType string, valueNo
 	if cType == "" {
 		return false
 	}
+	if gen.packedStructs[baseType] {
+		gen.arrayImpls = true
+		gen.arrayMethods["pop_packed"] = true
+		gen.output.WriteString(cType)
+		gen.output.WriteString(" ")
+		gen.output.WriteString(varName)
+		gen.output.WriteString("; { ")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(" __pv; memset(&__pv, 0, sizeof(__pv)); if (ahoy_array_pop_packed(")
+		gen.generateNodeInternal(recv, false)
+		gen.output.WriteString(", &__pv, sizeof(")
+		gen.output.WriteString(cType)
+		gen.output.WriteString("))) ")
+		gen.output.WriteString(varName)
+		gen.output.WriteString(" = __pv; else memset(&")
+		gen.output.WriteString(varName)
+		gen.output.WriteString(", 0, sizeof(")
+		gen.output.WriteString(varName)
+		gen.output.WriteString(")); }\n")
+		return true
+	}
 	gen.arrayImpls = true
 	gen.arrayMethods["pop"] = true
 	_, release := gen.structPoolNames(baseType)
@@ -10070,6 +10543,27 @@ func (gen *CodeGenerator) ownedReadNeedsDup(valueNode *ahoy.ASTNode) bool {
 		return false
 	}
 	if valueNode.Value == "" {
+		return false
+	}
+	// Only a string element read transfers an owned char*. A struct array
+	// whose fields include strings is tracked in heapArrayOwnsStrings too
+	// (its teardown frees those fields), but reading the struct is a value
+	// copy, not a string; wrapping it in strdup emitted invalid C.
+	elem, ok := gen.arrayElementTypes[valueNode.Value]
+	base := strings.TrimPrefix(strings.TrimSpace(elem), "struct:")
+	if ok {
+		if _, isStruct := gen.structs[base]; isStruct {
+			return false
+		}
+	}
+	if !ok || !isStringLikeType(elem) {
+		// Element metadata can be missing for a local declared from a
+		// function-local array type; the inferred expression type is still
+		// enough to keep a struct read from being wrapped in strdup.
+		inferred := strings.TrimPrefix(strings.TrimSpace(gen.inferType(valueNode)), "struct:")
+		if _, isStruct := gen.structs[inferred]; isStruct {
+			return false
+		}
 		return false
 	}
 	return gen.heapArrayOwnsStrings[valueNode.Value]
@@ -11277,6 +11771,12 @@ func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string)
 		if strings.HasPrefix(varType, "array[") {
 			elemType = strings.TrimSuffix(strings.TrimPrefix(varType, "array["), "]")
 
+			// Packed rows live in one data block; no per-element box to free.
+			if gen.packedStructs[elemType] {
+				return fmt.Sprintf("    if (%s) { free(%s->data); free(%s->types); free(%s); }\n",
+					varName, varName, varName, varName)
+			}
+
 			// Check if this is a 2D array (array of arrays)
 			if strings.HasPrefix(elemType, "array[") {
 				hasNestedArrays = true
@@ -11413,13 +11913,15 @@ func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string)
 		// For heap-allocated strings
 		return fmt.Sprintf("    if (%s) { free(%s); }\n", varName, varName)
 	} else if strings.Contains(varType, "*") || gen.structs[varType] != nil || gen.cTypeDefinitions[varType] {
-		// For struct pointers or other pointer types. Pooled Ahoy structs
-		// recycle through their Release fn; C and unknown pointers free.
-		// Pointer-only: a bare struct value must never enter a pool.
-		if strings.Contains(varType, "*") {
-			if _, rel := gen.structPoolNames(varType); rel != "" {
-				return fmt.Sprintf("    if (%s) { %s(%s); }\n", varName, rel, varName)
-			}
+		// Pointers only. A by-value struct (Ahoy or C) lives on the C stack
+		// or is copied with the binding; `if (x) free(x)` on a Camera3D is
+		// invalid C and was emitted when a struct local was reassigned from
+		// a multi-return field.
+		if !strings.Contains(varType, "*") {
+			return ""
+		}
+		if _, rel := gen.structPoolNames(varType); rel != "" {
+			return fmt.Sprintf("    if (%s) { %s(%s); }\n", varName, rel, varName)
 		}
 		return fmt.Sprintf("    if (%s) { free(%s); }\n", varName, varName)
 	}
@@ -13496,6 +13998,36 @@ func (gen *CodeGenerator) generateCharString(node *ahoy.ASTNode) {
 	gen.output.WriteString(", 0}; _cs; })")
 }
 
+// generateConcatScalar lifts a numeric/bool operand of string + value to
+// text using the same arena formatting as an explicit string(value) cast.
+// The concat copies it immediately; the arena copy is reclaimed at the next
+// scope rewind, just like string(value).
+func (gen *CodeGenerator) generateConcatScalar(node *ahoy.ASTNode) {
+	t := gen.inferType(node)
+	switch t {
+	case "float", "double":
+		gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%f\", ")
+		gen.generateNode(node)
+		gen.output.WriteString(")")
+	case "bool":
+		gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%s\", ")
+		gen.generateNode(node)
+		gen.output.WriteString(" ? \"true\" : \"false\")")
+	case "u64", "size_t", "uintptr_t":
+		gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%llu\", (unsigned long long)(")
+		gen.generateNode(node)
+		gen.output.WriteString("))")
+	case "i64", "intptr_t":
+		gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%lld\", (long long)(")
+		gen.generateNode(node)
+		gen.output.WriteString("))")
+	default:
+		gen.output.WriteString("ahoy_arena_sprintf(__ahoy_frame_arena, \"%d\", ")
+		gen.generateNode(node)
+		gen.output.WriteString(")")
+	}
+}
+
 // isCharExpr reports whether an operand is a char: a char variable,
 // literal, call result or index read. Used to lift string + char.
 func (gen *CodeGenerator) isCharExpr(n *ahoy.ASTNode) bool {
@@ -13781,12 +14313,22 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 				}
 				return n.Type == ahoy.NODE_BINARY_OP && n.Value == "+" && gen.isStringExpr(n)
 			}
-			if gen.isCharExpr(left) != gen.isCharExpr(right) &&
-				(gen.isStringExpr(left) || gen.isStringExpr(right)) {
-				// string + char (either order): lift the char to a
-				// 1-character string. char + char stays arithmetic.
+			leftIsStr, rightIsStr := gen.isStringExpr(left), gen.isStringExpr(right)
+			nonStr := right
+			if rightIsStr {
+				nonStr = left
+			}
+			nonStrType := gen.inferType(nonStr)
+			scalarConcat := nonStrType == "int" || nonStrType == "float" || nonStrType == "double" ||
+				nonStrType == "bool" || nonStrType == "i64" || nonStrType == "u64" ||
+				nonStrType == "size_t" || nonStrType == "intptr_t"
+			if leftIsStr != rightIsStr && (gen.isCharExpr(nonStr) || scalarConcat) {
+				// string + scalar (either order): turn the scalar into
+				// text. char keeps the stack lift; numbers/bools use the
+				// same arena formatting as string(value). This used to
+				// fall through to C pointer arithmetic.
 				gen.stringMethods["concat"] = true
-				// Render one side into text, honoring the char lift.
+				// Render one side into text, honoring the scalar lift.
 				renderConcatSide := func(n *ahoy.ASTNode, isStr bool) string {
 					savedOutput := gen.output
 					savedIndent := gen.indent
@@ -13794,63 +14336,43 @@ func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 					gen.indent = 0
 					if isStr {
 						gen.generateNode(n)
-					} else {
+					} else if gen.isCharExpr(n) {
 						gen.generateCharString(n)
+					} else {
+						gen.generateConcatScalar(n)
 					}
 					text := gen.output.String()
 					gen.output = savedOutput
 					gen.indent = savedIndent
 					return text
 				}
-				leftIsStr, rightIsStr := gen.isStringExpr(left), gen.isStringExpr(right)
-				if !isFreshOperand(left) && !isFreshOperand(right) {
-					gen.output.WriteString("ahoy_string_concat(")
-					gen.output.WriteString(renderConcatSide(left, leftIsStr))
-					gen.output.WriteString(", ")
-					gen.output.WriteString(renderConcatSide(right, rightIsStr))
-					gen.output.WriteString(")")
-					return
-				}
-				// A fresh string operand would leak: the outer concat
-				// copies it and nobody frees it. Stash, concat, free.
+				// One string, one scalar: the scalar render is a stack lift
+				// or an arena-formatted temp, so only the string side can be
+				// fresh. Ownership-aware helpers avoid the statement
+				// expression the old temp-stash path emitted.
 				leftText := renderConcatSide(left, leftIsStr)
 				rightText := renderConcatSide(right, rightIsStr)
-				leftUse, rightUse := leftText, rightText
-				gen.output.WriteString("({ ")
-				if isFreshOperand(left) {
-					leftUse = "_ct_" + strconv.Itoa(gen.varCounter)
-					gen.varCounter++
-					gen.output.WriteString("char* ")
-					gen.output.WriteString(leftUse)
-					gen.output.WriteString(" = ")
-					gen.output.WriteString(leftText)
-					gen.output.WriteString("; ")
+				freshL, freshR := isFreshOperand(left), isFreshOperand(right)
+				if !leftIsStr {
+					freshL = false
 				}
-				if isFreshOperand(right) {
-					rightUse = "_ct_" + strconv.Itoa(gen.varCounter)
-					gen.varCounter++
-					gen.output.WriteString("char* ")
-					gen.output.WriteString(rightUse)
-					gen.output.WriteString(" = ")
-					gen.output.WriteString(rightText)
-					gen.output.WriteString("; ")
+				if !rightIsStr {
+					freshR = false
 				}
-				gen.output.WriteString("char* _cr = ahoy_string_concat(")
-				gen.output.WriteString(leftUse)
+				switch {
+				case freshL && freshR:
+					gen.output.WriteString("ahoy_string_concat_free_both(")
+				case freshL:
+					gen.output.WriteString("ahoy_string_concat_free_left(")
+				case freshR:
+					gen.output.WriteString("ahoy_string_concat_free_right(")
+				default:
+					gen.output.WriteString("ahoy_string_concat(")
+				}
+				gen.output.WriteString(leftText)
 				gen.output.WriteString(", ")
-				gen.output.WriteString(rightUse)
-				gen.output.WriteString("); ")
-				if isFreshOperand(left) {
-					gen.output.WriteString("free(")
-					gen.output.WriteString(leftUse)
-					gen.output.WriteString("); ")
-				}
-				if isFreshOperand(right) {
-					gen.output.WriteString("free(")
-					gen.output.WriteString(rightUse)
-					gen.output.WriteString("); ")
-				}
-				gen.output.WriteString("_cr; })")
+				gen.output.WriteString(rightText)
+				gen.output.WriteString(")")
 				return
 			}
 		}
@@ -15500,6 +16022,20 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 	// String/float pop and pick need copied values, but keeping the call as
 	// a direct helper (rather than an inline statement expression) keeps the
 	// generated editor's GNU-construct budget flat.
+	if methodName == "pop" && object != nil {
+		if elem, ok := gen.packedArrayElem(gen.inferType(object)); ok {
+			cType := gen.mapType(elem)
+			gen.arrayMethods["pop_packed"] = true
+			gen.output.WriteString("({ ")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(" __pv; memset(&__pv, 0, sizeof(__pv)); ahoy_array_pop_packed(")
+			gen.generateNodeInternal(object, false)
+			gen.output.WriteString(", &__pv, sizeof(")
+			gen.output.WriteString(cType)
+			gen.output.WriteString(")); __pv; })")
+			return
+		}
+	}
 	if (methodName == "pop" || methodName == "pick") && isArrayLikeType(gen.inferType(object)) {
 		elem := gen.arrayElementTypeOf(object)
 		if isStringLikeType(elem) || elem == "float" || elem == "f32" || elem == "double" {
@@ -15707,6 +16243,43 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 		}
 		gen.output.WriteString(")")
 	} else {
+		// Packed rows: one memcpy into the contiguous buffer, no box.
+		if methodName == "push" && object != nil && args != nil && len(args.Children) == 1 {
+			if elem, ok := gen.packedArrayElem(gen.inferType(object)); ok {
+				cType := gen.mapType(elem)
+				gen.arrayMethods["push_packed"] = true
+				gen.output.WriteString("({ ")
+				gen.output.WriteString(cType)
+				gen.output.WriteString(" __pv = ")
+				gen.generateNode(args.Children[0])
+				gen.output.WriteString("; ahoy_array_push_packed(")
+				gen.generateNodeInternal(object, false)
+				gen.output.WriteString(", &__pv, sizeof(")
+				gen.output.WriteString(cType)
+				gen.output.WriteString(")); })")
+				return
+			}
+		}
+		if elem, ok := gen.packedArrayElem(gen.inferType(object)); ok {
+			switch methodName {
+			case "length", "len":
+				// handled above
+			case "clear":
+				gen.output.WriteString("((")
+				gen.generateNodeInternal(object, false)
+				gen.output.WriteString(") ? (")
+				gen.generateNodeInternal(object, false)
+				gen.output.WriteString("->length = 0) : 0)")
+				return
+			case "push", "pop":
+				// handled above
+			default:
+				fmt.Fprintf(os.Stderr, "error: packed array[%s] supports push, pop, length and clear only (got .%s)\n", elem, methodName)
+				gen.hasError = true
+				gen.output.WriteString("0")
+				return
+			}
+		}
 		// Track which array method is used
 		gen.arrayMethods[methodName] = true
 
@@ -16756,6 +17329,38 @@ func (gen *CodeGenerator) literalStructCType(child *ahoy.ASTNode, valueType stri
 	return "", false
 }
 
+// packedArrayElem returns the row type when t is array[Struct:packed].
+// Packed rows are stored contiguously in AhoyArray (elem_size > 0) instead
+// of one heap box per element.
+func (gen *CodeGenerator) packedArrayElem(t string) (string, bool) {
+	t = strings.TrimSpace(t)
+	if !strings.HasPrefix(t, "array[") || !strings.HasSuffix(t, "]") {
+		return "", false
+	}
+	elem := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, "array["), "]"))
+	if gen.packedStructs[elem] {
+		return elem, true
+	}
+	return "", false
+}
+
+func (gen *CodeGenerator) isPackedArrayName(name string) bool {
+	if name == "" {
+		return false
+	}
+	if t, ok := gen.variables[name]; ok {
+		if _, packed := gen.packedArrayElem(t); packed {
+			return true
+		}
+	}
+	if t, ok := gen.functionVars[name]; ok {
+		if _, packed := gen.packedArrayElem(t); packed {
+			return true
+		}
+	}
+	return false
+}
+
 func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 	defer func() { gen.inRetainingLiteral = false }()
 	gen.inRetainingLiteral = true
@@ -16773,6 +17378,22 @@ func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 	var elementType string
 	if explicitElementType != "" {
 		elementType = explicitElementType
+	}
+
+	// Packed rows keep the usual AhoyArray shell but store contiguous
+	// elemsize bytes per row instead of intptr_t boxes.
+	if len(node.Children) == 0 && isTyped && gen.packedStructs[elementType] {
+		gen.lastArrayLiteralArena = gen.arenaRouting && gen.arrayLiteralAllPrimitive(node)
+		gen.output.WriteString("ahoy_array_new_packed(")
+		if gen.lastArrayLiteralArena {
+			gen.output.WriteString("__ahoy_frame_arena")
+		} else {
+			gen.output.WriteString("NULL")
+		}
+		gen.output.WriteString(", sizeof(")
+		gen.output.WriteString(gen.mapType(elementType))
+		gen.output.WriteString("), 0, 0)")
+		return
 	}
 
 	// An empty literal only allocates a zero-filled shell. The helper avoids a
@@ -16804,6 +17425,32 @@ func (gen *CodeGenerator) generateArrayLiteral(node *ahoy.ASTNode) {
 	if gen.lastArrayLiteralArena {
 		arenaExpr = "__ahoy_frame_arena"
 	}
+	if isTyped && gen.packedStructs[elementType] {
+		cType := gen.mapType(elementType)
+		// TCC rejects a compound-literal array passed straight to a call
+		// ("index too large"); a named local inside a statement expression
+		// keeps the same value semantics and compiles everywhere.
+		gen.output.WriteString("({ ")
+		gen.output.WriteString(cType)
+		gen.output.WriteString(" __pv[")
+		gen.output.WriteString(strconv.Itoa(len(node.Children)))
+		gen.output.WriteString("] = {")
+		for i, child := range node.Children {
+			if i > 0 {
+				gen.output.WriteString(", ")
+			}
+			gen.generateNode(child)
+		}
+		gen.output.WriteString("}; ahoy_array_from_packed(")
+		gen.output.WriteString(arenaExpr)
+		gen.output.WriteString(", sizeof(")
+		gen.output.WriteString(cType)
+		gen.output.WriteString("), __pv, ")
+		gen.output.WriteString(strconv.Itoa(len(node.Children)))
+		gen.output.WriteString("); })")
+		return
+	}
+
 	typedEnum := "AHOY_TYPE_INT"
 	if isTyped {
 		typedEnum = gen.getAhoyTypeEnum(elementType)
@@ -17081,7 +17728,7 @@ func (gen *CodeGenerator) generateBufferRead(node *ahoy.ASTNode, objExpr string,
 		gen.output.WriteString(", ")
 		gen.generateNode(node.Children[0])
 		gen.output.WriteString(", \"")
-		gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+		gen.output.WriteString(gen.escapedFile(gen.diagnosticFile()))
 		gen.output.WriteString("\", ")
 		gen.output.WriteString(strconv.Itoa(node.Line))
 		gen.output.WriteString(", \"")
@@ -17329,7 +17976,7 @@ func (gen *CodeGenerator) generateViewRead(node *ahoy.ASTNode, objExpr, name, vi
 		gen.emitBoundsFail("View bounds violation", "View", name, strconv.Itoa(node.Line), "__idx", "__v.length")
 	}
 	gen.output.WriteString("; if (__v.data_ptr != NULL && *__v.gen_ptr != __v.generation) { ahoy_bounds_fail(\"")
-	gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+	gen.output.WriteString(gen.escapedFile(gen.diagnosticFile()))
 	gen.output.WriteString("\", ")
 	gen.output.WriteString(strconv.Itoa(node.Line))
 	gen.output.WriteString(", \"View is stale: backing storage was reallocated\", \"View\", \"")
@@ -17397,7 +18044,7 @@ func (gen *CodeGenerator) generateViewWriteExpr(objExpr, name, viewType string, 
 		gen.emitBoundsFail("View bounds violation", "", "", "0", "__idx", "__v.length")
 	}
 	gen.output.WriteString("; if (__v.data_ptr != NULL && *__v.gen_ptr != __v.generation) { ahoy_bounds_fail(\"")
-	gen.output.WriteString(gen.escapedFile(gen.sourceFilename))
+	gen.output.WriteString(gen.escapedFile(gen.diagnosticFile()))
 	gen.output.WriteString("\", ")
 	gen.output.WriteString("0")
 	gen.output.WriteString(", \"View is stale: backing storage was reallocated\", \"View\", \"")
@@ -17633,6 +18280,32 @@ func (gen *CodeGenerator) generateArrayAccess(node *ahoy.ASTNode) {
 				}
 			}
 			if isCStruct || isAhoyStruct {
+				if gen.packedStructs[elemType] {
+					gen.output.WriteString("(*(")
+					gen.output.WriteString(cType)
+					gen.output.WriteString("*)((char*)")
+					if needsArrayCast {
+						gen.output.WriteString("((AhoyArray*)")
+						gen.output.WriteString(objExpr)
+						gen.output.WriteString(")->data")
+					} else {
+						gen.output.WriteString(objExpr)
+						gen.output.WriteString("->data")
+					}
+					gen.output.WriteString(" + (size_t)(")
+					gen.generateNode(node.Children[0])
+					gen.output.WriteString(") * ")
+					if needsArrayCast {
+						gen.output.WriteString("((AhoyArray*)")
+						gen.output.WriteString(objExpr)
+						gen.output.WriteString(")->elem_size")
+					} else {
+						gen.output.WriteString(objExpr)
+						gen.output.WriteString("->elem_size")
+					}
+					gen.output.WriteString("))")
+					return
+				}
 				// Dereference the pointer to get the struct value
 				if needsArrayCast {
 					gen.output.WriteString("(*(")
@@ -19025,12 +19698,10 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		// Simple inference - could be more sophisticated
 		leftType := gen.inferType(node.Children[0])
 		rightType := gen.inferType(node.Children[1])
-		if node.Value == "+" && isStringTypeName(leftType) && isStringTypeName(rightType) {
-			return "string"
-		}
-		// string + char (either order) concatenates, like string + string.
-		if node.Value == "+" && ((isStringTypeName(leftType) && rightType == "char") ||
-			(isStringTypeName(rightType) && leftType == "char")) {
+		// Any + with a string operand is concatenation (string+string,
+		// string+char, string+number/bool). This also makes nested
+		// `a + b + "|"` chains infer as strings instead of ints.
+		if node.Value == "+" && (isStringTypeName(leftType) || isStringTypeName(rightType)) {
 			return "string"
 		}
 		// Either spelling of float promotes (member access can yield
@@ -20429,7 +21100,7 @@ func (gen *CodeGenerator) generateMixedEnum(node *ahoy.ASTNode) {
 				if len(arrayNode.Children) > 0 {
 					// Create array literal
 					tempBuf := &strings.Builder{}
-					tempBuf.WriteString("({ AhoyArray* arr = malloc(sizeof(AhoyArray)); ")
+					tempBuf.WriteString("({ AhoyArray* arr = calloc(1, sizeof(AhoyArray)); ")
 					tempBuf.WriteString("arr->length = ")
 					tempBuf.WriteString(strconv.Itoa(len(arrayNode.Children)))
 					tempBuf.WriteString("; ")
@@ -21313,6 +21984,14 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	release.WriteString("(")
 	release.WriteString(cStructName)
 	release.WriteString("* p) { if (p == NULL) return; ")
+	switch cStructName {
+	case "NodeTile", "NodeLight", "NodeAnim", "NodeFx", "NodeSwarm", "NodeBreak":
+		// Kinds that do not own this component point at a process-lifetime
+		// shared default. Never return that shell to the pool or deep-free
+		// its fields. The generated deep teardown calls this release
+		// directly, so the check must live here.
+		release.WriteString("if (p->shared) return; ")
+	}
 	// A pooled slot is recycled, not freed: any heap value its default
 	// initializer malloc'd must be released first or it leaks on every
 	// recycle (spawn-heavy games churn thousands of components). Only free
@@ -21707,7 +22386,7 @@ func (gen *CodeGenerator) getTypeDefault(cType string) string {
 	case "Color":
 		return "(Color){.r = 0, .g = 0, .b = 0, .a = 0}"
 	case "AhoyArray*":
-		return "({ AhoyArray* arr = malloc(sizeof(AhoyArray)); arr->length = 0; arr->capacity = 0; arr->data = malloc(0 * sizeof(intptr_t)); arr->types = malloc(0 * sizeof(AhoyValueType)); arr->is_typed = 0; arr; })"
+		return "({ AhoyArray* arr = calloc(1, sizeof(AhoyArray)); arr->length = 0; arr->capacity = 0; arr->data = malloc(0 * sizeof(intptr_t)); arr->types = malloc(0 * sizeof(AhoyValueType)); arr->is_typed = 0; arr; })"
 	case "HashMap*":
 		return "createHashMap(16)"
 	default:
@@ -22488,7 +23167,7 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 	if gen.useSoa {
 		gen.funcForwardDecls.WriteString("AhoyArray* ahoy_soa_empty(AhoyValueType t);\n")
 		gen.funcDecls.WriteString("AhoyArray* ahoy_soa_empty(AhoyValueType t) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* a = malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* a = calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    a->length = 0; a->capacity = 0; a->data = NULL; a->types = NULL;\n")
 		gen.funcDecls.WriteString("    a->is_typed = 1; a->element_type = t;\n")
 		gen.funcDecls.WriteString("    return a;\n")
@@ -22669,7 +23348,7 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 		gen.funcDecls.WriteString("}\n\n")
 		gen.funcForwardDecls.WriteString("AhoyArray* ahoy_buffer_to_bytes(AhoyBufferF32* b);\n")
 		gen.funcDecls.WriteString("AhoyArray* ahoy_buffer_to_bytes(AhoyBufferF32* b) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    size_t n = (b && b->length > 0) ? b->length : 0;\n")
 		gen.funcDecls.WriteString("    int cap = 5 + n * 4, i, k;\n")
 		gen.funcDecls.WriteString("    unsigned u;\n")
@@ -22691,7 +23370,7 @@ func (gen *CodeGenerator) writeArrayHelperFunctions() {
 		gen.funcDecls.WriteString("}\n\n")
 		gen.funcForwardDecls.WriteString("AhoyArray* ahoy_buffer_int_to_bytes(AhoyBufferI32* b);\n")
 		gen.funcDecls.WriteString("AhoyArray* ahoy_buffer_int_to_bytes(AhoyBufferI32* b) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    size_t n = (b && b->length > 0) ? b->length : 0;\n")
 		gen.funcDecls.WriteString("    int cap = 5 + n * 4, i, k;\n")
 		gen.funcDecls.WriteString("    unsigned u;\n")
@@ -23798,6 +24477,18 @@ func (gen *CodeGenerator) emitArrayElementExpr(elemType, arrExpr, idxExpr string
 		gen.output.WriteString(idxExpr)
 		gen.output.WriteString("])")
 	case gen.isStructType(elemType, cType):
+		if gen.packedStructs[elemType] {
+			gen.output.WriteString("(*(")
+			gen.output.WriteString(cType)
+			gen.output.WriteString("*)((char*)(")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->data + (size_t)(")
+			gen.output.WriteString(idxExpr)
+			gen.output.WriteString(") * (")
+			gen.output.WriteString(arrExpr)
+			gen.output.WriteString(")->elem_size))")
+			return
+		}
 		gen.output.WriteString("(*(")
 		gen.output.WriteString(cType)
 		gen.output.WriteString("*)(")
@@ -23865,7 +24556,7 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 		gen.output.WriteString("; int __hi = ")
 		gen.generateNodeInternal(hi, false)
 		gen.output.WriteString("; if (__lo < 0) __lo = 0; if (__hi > __src->length) __hi = __src->length; if (__hi < __lo) __hi = __lo; ")
-		gen.output.WriteString("AhoyArray* __r = malloc(sizeof(AhoyArray)); ")
+		gen.output.WriteString("AhoyArray* __r = calloc(1, sizeof(AhoyArray)); ")
 		gen.output.WriteString("__r->length = __hi - __lo; __r->capacity = __r->length; ")
 		gen.output.WriteString("__r->data = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(intptr_t))) : 0; ")
 		gen.output.WriteString("__r->types = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(AhoyValueType))) : 0; ")
@@ -24123,7 +24814,7 @@ func (gen *CodeGenerator) generateArrayExtendedInline(node *ahoy.ASTNode, object
 		}
 		gen.output.WriteString("({ AhoyArray* __src = ")
 		gen.generateNodeInternal(object, false)
-		gen.output.WriteString("; AhoyArray* __r = malloc(sizeof(AhoyArray)); ")
+		gen.output.WriteString("; AhoyArray* __r = calloc(1, sizeof(AhoyArray)); ")
 		gen.output.WriteString("__r->length = __src->length; __r->capacity = __src->length; ")
 		gen.output.WriteString("__r->data = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(intptr_t))) : 0; ")
 		gen.output.WriteString("__r->types = __r->length ? ahoy_checked_malloc(ahoy_checked_mul((size_t)__r->length, sizeof(AhoyValueType))) : 0; ")
@@ -24201,7 +24892,7 @@ func (gen *CodeGenerator) generateMapInline(arrayNode *ahoy.ASTNode, lambda *aho
 		// lambdas read the nested row's int slots.
 		gen.output.WriteString("({ AhoyArray* __src = ")
 		gen.generateNodeInternal(arrayNode, false)
-		gen.output.WriteString("; AhoyArray* __result = malloc(sizeof(AhoyArray)); ")
+		gen.output.WriteString("; AhoyArray* __result = calloc(1, sizeof(AhoyArray)); ")
 		gen.output.WriteString("__result->length = __src->length; __result->capacity = __src->length; ")
 		gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
 		gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
@@ -24252,7 +24943,7 @@ func (gen *CodeGenerator) generateMapInline(arrayNode *ahoy.ASTNode, lambda *aho
 	}
 	gen.output.WriteString("({ AhoyArray* __src = ")
 	gen.generateNodeInternal(arrayNode, false)
-	gen.output.WriteString("; AhoyArray* __result = malloc(sizeof(AhoyArray)); ")
+	gen.output.WriteString("; AhoyArray* __result = calloc(1, sizeof(AhoyArray)); ")
 	gen.output.WriteString("__result->length = __src->length; __result->capacity = __src->length; ")
 	gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
 	gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
@@ -24326,7 +25017,7 @@ func (gen *CodeGenerator) generateFilterInline(arrayNode *ahoy.ASTNode, lambda *
 	gen.output.WriteString("AhoyArray* __src = ")
 	gen.generateNodeInternal(arrayNode, false)
 	gen.output.WriteString("; ")
-	gen.output.WriteString("AhoyArray* __result = malloc(sizeof(AhoyArray)); ")
+	gen.output.WriteString("AhoyArray* __result = calloc(1, sizeof(AhoyArray)); ")
 	gen.output.WriteString("__result->capacity = __src->length; ")
 	gen.output.WriteString("__result->data = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(intptr_t))); ")
 	gen.output.WriteString("__result->types = ahoy_checked_malloc(ahoy_checked_mul((size_t)__src->length, sizeof(AhoyValueType))); ")
@@ -24888,7 +25579,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("    }\n")
 		gen.funcDecls.WriteString("}\n")
 		gen.funcDecls.WriteString("AhoyArray* ahoy_std_fs_list(const char* dir) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    DIR* d;\n")
 		gen.funcDecls.WriteString("    struct dirent* entry;\n")
 		gen.funcDecls.WriteString("    int order[AHOY_STD_LIST_MAX];\n")
@@ -24964,7 +25655,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("    n = fread(text, 1, (size_t)size, f);\n")
 		gen.funcDecls.WriteString("    fclose(f); /* the file is closed before we return */\n")
 		gen.funcDecls.WriteString("    text[n] = '\\0';\n")
-		gen.funcDecls.WriteString("    arr = (AhoyArray*)ahoy_checked_malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    arr = (AhoyArray*)ahoy_checked_calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    arr->length = 0;\n")
 		gen.funcDecls.WriteString("    arr->capacity = 8;\n")
 		gen.funcDecls.WriteString("    arr->data = (intptr_t*)ahoy_checked_malloc(ahoy_checked_mul((size_t)arr->capacity, sizeof(intptr_t)));\n")
@@ -25238,7 +25929,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 	}
 	if use("string_to_bytes") {
 		gen.funcDecls.WriteString("AhoyArray* ahoy_std_string_to_bytes(const char* text) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    const char* s = text ? text : \"\"; int i, n = (int)strlen(s);\n")
 		gen.funcDecls.WriteString("    arr->length = n; arr->capacity = n > 0 ? n : 1; arr->is_typed = 1; arr->element_type = AHOY_TYPE_INT;\n")
 		gen.funcDecls.WriteString("    arr->data = (intptr_t*)malloc((size_t)arr->capacity * sizeof(intptr_t));\n")
@@ -25251,7 +25942,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 	// ---- binary file I/O: array[int] byte images ----
 	if use("fs_read_bytes") {
 		gen.funcDecls.WriteString("AhoyArray* ahoy_std_fs_read_bytes(const char* path) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    arr->length = 0; arr->capacity = 1;\n")
 		gen.funcDecls.WriteString("    arr->data = (intptr_t*)malloc(sizeof(intptr_t));\n")
 		gen.funcDecls.WriteString("    arr->types = (AhoyValueType*)malloc(sizeof(AhoyValueType));\n")
@@ -25668,7 +26359,7 @@ int ahoy_std_flags_narg(void) {
 }
 
 AhoyArray* ahoy_std_flags_args(void) {
-	AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));
+	AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));
 	int i;
 	if (!arr) return NULL;
 	ahoy_std_flags_parse();
@@ -25844,6 +26535,27 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 		gen.funcDecls.WriteString("    char* out = ahoy_checked_malloc(ahoy_checked_add(ahoy_checked_add(la, lb), 1));\n")
 		gen.funcDecls.WriteString("    memcpy(out, a, la);\n")
 		gen.funcDecls.WriteString("    memcpy(out + la, b, lb + 1);\n")
+		gen.funcDecls.WriteString("    return out;\n")
+		gen.funcDecls.WriteString("}\n\n")
+		// Ownership-aware variants for `string + scalar`: the numeric side
+		// is a stack/arena temp, the string side may be a fresh concat temp.
+		gen.funcForwardDecls.WriteString("char* ahoy_string_concat_free_left(char* a, char* b);\n")
+		gen.funcForwardDecls.WriteString("char* ahoy_string_concat_free_right(char* a, char* b);\n")
+		gen.funcForwardDecls.WriteString("char* ahoy_string_concat_free_both(char* a, char* b);\n")
+		gen.funcDecls.WriteString("char* ahoy_string_concat_free_left(char* a, char* b) {\n")
+		gen.funcDecls.WriteString("    char* out = ahoy_string_concat(a, b);\n")
+		gen.funcDecls.WriteString("    if (a) free(a);\n")
+		gen.funcDecls.WriteString("    return out;\n")
+		gen.funcDecls.WriteString("}\n\n")
+		gen.funcDecls.WriteString("char* ahoy_string_concat_free_right(char* a, char* b) {\n")
+		gen.funcDecls.WriteString("    char* out = ahoy_string_concat(a, b);\n")
+		gen.funcDecls.WriteString("    if (b) free(b);\n")
+		gen.funcDecls.WriteString("    return out;\n")
+		gen.funcDecls.WriteString("}\n\n")
+		gen.funcDecls.WriteString("char* ahoy_string_concat_free_both(char* a, char* b) {\n")
+		gen.funcDecls.WriteString("    char* out = ahoy_string_concat(a, b);\n")
+		gen.funcDecls.WriteString("    if (a) free(a);\n")
+		gen.funcDecls.WriteString("    if (b) free(b);\n")
 		gen.funcDecls.WriteString("    return out;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
@@ -26182,7 +26894,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 		gen.funcDecls.WriteString("// Note: split returns an AhoyArray of strings\n")
 		gen.funcForwardDecls.WriteString("AhoyArray* ahoy_string_split_array(const char* str, const char* delim);\n")
 		gen.funcDecls.WriteString("AhoyArray* ahoy_string_split_array(const char* str, const char* delim) {\n")
-		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)malloc(sizeof(AhoyArray));\n")
+		gen.funcDecls.WriteString("    AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));\n")
 		gen.funcDecls.WriteString("    arr->length = 0;\n")
 		gen.funcDecls.WriteString("    arr->capacity = 4;\n")
 		gen.funcDecls.WriteString("    arr->data = (intptr_t*)malloc(4 * sizeof(intptr_t));\n")

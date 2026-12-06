@@ -27,8 +27,18 @@ never free by hand.
 
 2.1 `array` is a boxed, tagged, realloc-growing vector:
 `{ intptr_t* data, AhoyValueType* types, length, capacity,
-is_typed, element_type }`. Pushing a struct heap-allocates the
-element (`source/codegen.go` "pushing a struct value").
+is_typed, element_type, elem_size, packed }`. Pushing a struct
+heap-allocates the element (`source/codegen.go` "pushing a struct
+value").
+2.1a `struct:packed P:` is the explicit inline-POD opt-in. Fields must
+be scalar (`int`/`float`/`bool`/`char` and fixed-width numeric types).
+An `array[P]` then stores every row contiguously inside `data`
+(`packed=1`, `elem_size=sizeof(P)`) instead of boxing each element.
+Row literals, `push`, `pop`, `length`, `clear`, index read/write,
+member assignment, `for r in rows`, parameters/returns and struct
+fields work; boxed-only methods (`sort`, `has`, `insert`, `slice`,
+views, ...) are rejected with a compile error. Normal `struct` arrays
+keep the boxed layout above.
 2.2 Growth may move the block. A pointer or reference into an array
 does **not** survive a push. Ids, not pointers, are stable.
 2.3 `buffer[f32]` is the exception: one contiguous `float32` block,
