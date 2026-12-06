@@ -16,11 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Checkout Sea compiler (sibling module)
-        uses: actions/checkout@v4
-        with:
-          repository: ahoy-lang/ahoy-sea-compiler
-          ref: master
-          path: ../ahoy-sea-compiler
+        run: git clone --depth 1 https://github.com/ahoy-lang/ahoy-sea-compiler.git ../ahoy-sea-compiler
 
       - name: Set up Go
         uses: actions/setup-go@v4
