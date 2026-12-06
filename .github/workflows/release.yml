@@ -75,13 +75,24 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
-            First dev-dated release. Tag scheme: `dev-YYYY-MM` + letter for same-month fixes (`dev-2026-11a`).
+            Dev release `dev-2026-12`. Tag scheme: `dev-YYYY-MM` + a letter for
+            same-month fixes (`dev-2026-12a`, `dev-2026-12b`, ...).
 
             Binaries are named `ahoy` (not `ahoy-bin`). Rename to `ahoy` on PATH:
-            `chmod +x ahoy-* && sudo mv ahoy-linux-amd64 /usr/local/bin/ahoy`, then `ahoy -f hello.ahoy -r`.
+            `chmod +x ahoy-* && sudo mv ahoy-linux-amd64 /usr/local/bin/ahoy`,
+            then `ahoy -f hello.ahoy -r`.
 
-            - Linux: embedded tcc 0.9.27 ships inside, system tcc preferred when present. No setup needed.
-            - Windows: embedded `tcc.exe` is NOT bundled yet — needs `tcc`, `gcc` (MinGW) or `clang` in PATH. `gcc -O3` used for `-release`.
-            - macOS: no embedded tcc — needs Xcode tools (`cc`/`clang`). Works with system compiler.
-            - arm64 builds included for all three OSes.
-            - `ahoy-sea` is NOT shipped (still not working).
+            - Linux: embedded tcc 0.9.27 ships inside; a system tcc is preferred
+              when present. No extra setup needed.
+            - Windows: embedded `tcc.exe` is not bundled yet — needs `tcc`,
+              `gcc` (MinGW) or `clang` in `PATH`. `gcc -O3` is used for `-release`.
+            - macOS: no embedded tcc — needs Xcode command-line tools
+              (`cc`/`clang`). Works with the system compiler.
+            - arm64 builds are included for all three OSes.
+            - `ahoy-sea` is not shipped here; the experimental Sea compiler has
+              its own releases and is also used by Bell through `bell-sea`.
+
+            This release includes grouped constants, formatter updates,
+            monomorphized generics, dict/array helpers, JSON read/write with
+            the `error` slot, and loop steps. See the README for the current
+            language reference.
