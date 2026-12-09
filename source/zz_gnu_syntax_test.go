@@ -39,11 +39,13 @@ func TestGeneratedEditorGNUConstructBudgets(t *testing.T) {
 	// the legacy generator from unbounded growth. The Bell editor has grown
 	// since this guard was written (the input-map editor added owned-call
 	// argument blocks, the animation FSM added per-layer array stores, the
-	// retained UI added focus/scroll/text registries, and the asset pipeline
-	// added manifest/track/hot-scan rows; the value now sits near 1166);
-	// keep headroom for ordinary feature work without allowing unbounded
-	// regressions.
-	if statementExprs > 1200 {
+	// retained UI added focus/scroll/text registries, the asset pipeline
+	// added manifest/track/hot-scan rows, the depth widgets added tabs/
+	// dropdown/tree/a11y state, and behaviour trees added iterative stack
+	// frames, and state charts added event/enter/exit rows; the value now
+	// sits near 1453); keep headroom for ordinary feature work without
+	// allowing unbounded regressions.
+	if statementExprs > 1550 {
 		t.Fatalf("statement-expression budget exceeded: %d", statementExprs)
 	}
 	if typeofs > 0 {
