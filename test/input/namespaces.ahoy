@@ -1,0 +1,56 @@
+? Multi-file namespaces: `namespace combat` scopes free functions, structs,
+? enums and constants declared in this file; `combat.member` is reachable
+? qualified and bare names shadow inside the namespace.
+namespace combat
+
+struct Fighter:
+  hp: int = 0
+$
+
+enum Stance:
+  0 stance_idle
+  1 stance_guard
+$
+
+MAX_HP:: int = 10
+
+sum Event:
+  HIT|dmg: int|
+  END
+$
+
+alias Health: int
+
+@ (self Fighter) hit |n:int| int do
+  return self.hp + n
+$
+
+@ make |hp:int| Fighter do
+  return Fighter{hp: hp}
+$
+
+@ describe |e:Event| string do
+  switch e.kind:
+    on .HIT:
+      msg: string = f"hit {e.dmg}"
+      return msg
+    on .END: return "end"
+  $
+  return "?"
+$
+
+@ main || do
+  f: Fighter = make(3)
+  dmg: int = f.hit(4)
+  st: Stance = Stance.stance_guard
+  ok: bool = st is Stance.stance_guard
+  ev: Event = Event.HIT(4)
+  hp: Health = 7
+  print(dmg)
+  print(MAX_HP)
+  print(ok)
+  print(describe(ev))
+  print(hp)
+  expected: array[string] = ["7", "10", "1", "hit 4", "7"]
+  print(expected)
+$

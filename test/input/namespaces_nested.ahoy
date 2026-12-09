@@ -1,0 +1,24 @@
+? Nested namespace + dotted type syntax: `namespace outer.inner` scopes
+? declarations under a dotted path and `outer.inner.Type` names them.
+namespace outer.inner
+
+struct Hero:
+  hp: int = 0
+$
+
+MAX_HP:: int = 10
+
+@ describe |h:Hero| string do
+  msg: string = f"hero {h.hp}/{MAX_HP}"
+  return msg
+$
+
+@ main || do
+  h: Hero = Hero{hp: 4}
+  xs: array[Hero] = []
+  xs.push(h)
+  print(describe(h))
+  print(outer.inner.MAX_HP)
+  expected: array[string] = ["hero 4/10", "10"]
+  print(expected)
+$

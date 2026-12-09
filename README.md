@@ -1405,6 +1405,69 @@ $
 - Constants (`::`) ARE allowed in global scope
 - A file without a `program` declaration is a script: its top-level statements are the entry point. A file may have top-level executable statements **or** `@ main`, not both. Top-level declarations (constants and variables) are fine alongside `@ main`; the compiler reports an error if both entry forms are present instead of silently dropping one.
 
+### Namespaces (Multi-file Modules)
+
+A file can put its free functions in a namespace. The declaration is a soft
+keyword at top level; declarations below it belong to the namespace:
+
+```ahoy
+? File: combat.ahoy
+program my_game
+
+namespace combat
+
+@ hit |target:int| do
+    ? ...
+$
+
+@ relay |target:int| do
+    hit(target)          ? unqualified calls stay inside the namespace
+$
+
+struct Hero:
+    hp: int = 0
+$
+
+MAX_HP:: int = 10
+```
+
+```ahoy
+? File: main.ahoy
+program my_game
+
+@ main || do
+    combat.hit(3)        ? qualified reference from any file
+    hit()                ? the global hit, if one exists
+    h: Hero = Hero{}     ? unambiguous type names resolve unqualified
+    print(combat.MAX_HP, combat.Mode.mode_run)
+$
+```
+
+**Rules:**
+- One namespace per file. It applies to the free functions declared in that
+  file; `main` always stays global.
+- Names are mangled to `namespace__member` before codegen, so
+  `combat.hit` and `magic.hit` can coexist. A bare `hit()` inside a namespace
+  file resolves to that namespace's member first (shadowing the global).
+- Two members with the same name in the same namespace are an error.
+- Free functions, structs, enums and constants are namespaced. Methods follow
+  their receiver's namespace. Sums, aliases, distincts and contracts keep their
+  global names for now.
+- Type references accept dotted names (`outer.inner.Hero`, also inside
+  `array[...]`, object literals and method receivers). A bare short name
+  resolves to the referencing file's own namespace first, then to a unique
+  program-wide match; if two namespaces declare the same name and the file is
+  in neither, the reference reports an ambiguity diagnostic (write
+  `ns.Type`).
+- Nested namespaces use a dotted path: `namespace outer.inner` declares
+  members reachable as `outer.inner.member`.
+- Members are public by default. `private` before a declaration
+  (`private @ helper || ... $`, `private struct Secret:`) limits it to its own
+  namespace (nested namespaces under it can still see it); references from
+  elsewhere are rejected with a diagnostic.
+- A namespace name is reserved inside the program - do not also use it as a
+  variable.
+
 ### Importing C Headers
 
 You can import C header files directly to use C functions and types:

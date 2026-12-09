@@ -2,6 +2,7 @@ package ahoy
 
 import (
 	"context"
+	"strings"
 	"sync"
 )
 
@@ -243,6 +244,122 @@ func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames 
 	}
 	parser.checkParseBudgetNow()
 	ast = parser.parseProgram()
+	// File-level namespaces resolve locally before the semantic checks, so a
+	// standalone lint (`-lint -f file.ahoy`, no program declaration) sees the
+	// same mangled names a merged build does. Idempotent: a second pass finds
+	// no namespace declaration and plain mangled calls.
+	nsBefore := make(map[string]*FunctionSignature, len(parser.functions))
+	for k, v := range parser.functions {
+		nsBefore[k] = v
+	}
+	nsEnums := make(map[string]*EnumDefinition, len(parser.enums))
+	for k, v := range parser.enums {
+		nsEnums[k] = v
+	}
+	nsStructs := make(map[string]*StructDefinition, len(parser.structs))
+	for k, v := range parser.structs {
+		nsStructs[k] = v
+	}
+	nsSums := make(map[string]bool, len(parser.sums))
+	for k, v := range parser.sums {
+		nsSums[k] = v
+	}
+	nsAliases := make(map[string]string, len(parser.typeAliases))
+	for k, v := range parser.typeAliases {
+		nsAliases[k] = v
+	}
+	nsDistinct := make(map[string]string, len(parser.distinctTypes))
+	for k, v := range parser.distinctTypes {
+		nsDistinct[k] = v
+	}
+	if nsDiags := NormalizeNamespaces([]*ASTNode{ast}); len(nsDiags) > 0 {
+		parser.Errors = append(parser.Errors, nsDiags...)
+	}
+	// Declarations were renamed after the parser registered them: register
+	// the mangled functions/types/enums too so the checks resolve them here.
+	for _, ch := range ast.Children {
+		if ch == nil {
+			continue
+		}
+		idx := strings.LastIndex(ch.Value, "__")
+		if idx < 0 {
+			continue
+		}
+		short := ch.Value[idx+2:]
+		switch ch.Type {
+		case NODE_FUNCTION:
+			if sig, ok := nsBefore[short]; ok {
+				parser.functions[ch.Value] = sig
+			}
+		case NODE_STRUCT_DECLARATION:
+			if def, ok := nsStructs[short]; ok {
+				parser.structs[ch.Value] = def
+			}
+		case NODE_ENUM_DECLARATION:
+			if def, ok := nsEnums[short]; ok {
+				parser.enums[ch.Value] = def
+			}
+		case NODE_SUM_DECLARATION:
+			if nsSums[short] {
+				parser.sums[ch.Value] = true
+			}
+			// The generated tag enum and payload struct live inside the sum.
+			for _, sub := range ch.Children {
+				if sub == nil {
+					continue
+				}
+				old := sub.Value
+				if len(old) > idx+2 {
+					old = old[idx+2:]
+				}
+				if sub.Type == NODE_STRUCT_DECLARATION {
+					if def, ok := nsStructs[old]; ok {
+						parser.structs[sub.Value] = def
+					}
+				}
+				if sub.Type == NODE_ENUM_DECLARATION {
+					if def, ok := nsEnums[old]; ok {
+						parser.enums[sub.Value] = def
+					}
+				}
+			}
+		case NODE_ALIAS_DECLARATION:
+			if base, ok := nsAliases[short]; ok {
+				parser.typeAliases[ch.Value] = base
+			}
+		case NODE_DISTINCT_DECLARATION:
+			if base, ok := nsDistinct[short]; ok {
+				parser.distinctTypes[ch.Value] = base
+			}
+		}
+	}
+	// Lint keeps the short-name world for diagnostics: the checker resolves
+	// local method calls by the receiver written in the source, so alias the
+	// mangled declarations under their short names and restore method
+	// receivers. Codegen uses the package AST (mangled) instead.
+	for name, def := range nsStructs {
+		if _, ok := parser.structs[name]; !ok {
+			parser.structs[name] = def
+		}
+	}
+	for name, def := range nsEnums {
+		if _, ok := parser.enums[name]; !ok {
+			parser.enums[name] = def
+		}
+	}
+	for _, ch := range ast.Children {
+		if ch == nil || ch.Type != NODE_FUNCTION || ch.Method == nil {
+			continue
+		}
+		recv := ch.Method.Receiver
+		idx := strings.LastIndex(recv, "__")
+		if idx < 0 {
+			continue
+		}
+		shortRecv := recv[idx+2:]
+		ch.Method.Receiver = shortRecv
+		ch.Value = MangleMethodName(shortRecv, ch.Method.Name)
+	}
 	// Seed the sibling files' type tables. Local declarations win so a file's
 	// own diagnostics still point at the right definition.
 	for name, def := range programStructs {

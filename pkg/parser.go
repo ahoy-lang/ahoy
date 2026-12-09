@@ -79,6 +79,7 @@ const (
 	NODE_TYPE_PROPERTY // .type property access
 	NODE_IS_LIST       // comma sugar: x is A, B, C (one subject, many values)
 	NODE_GROUPED_CONSTANT_DECLARATION
+	NODE_NAMESPACE_DECLARATION // file-level `namespace name` (multi-file modules)
 )
 
 type ASTNode struct {
@@ -138,6 +139,26 @@ type ASTNodeExtra struct {
 	WhenArms           []*WhenArm
 	ElseBody           *ASTNode
 	GroupedScalar      bool // Grouped local declaration filled names from one scalar initializer
+	Private            bool // file-level `private` marker (namespace visibility)
+}
+
+// IsPrivateMember reports whether a declaration was marked `private`.
+func (n *ASTNode) IsPrivateMember() bool {
+	return n != nil && n.extra != nil && n.extra.Private
+}
+
+// SetPrivate marks a declaration `private` (visible only inside its namespace).
+func (n *ASTNode) SetPrivate(v bool) {
+	if n == nil {
+		return
+	}
+	if !v {
+		if n.extra != nil {
+			n.extra.Private = false
+		}
+		return
+	}
+	n.ensureExtra().Private = true
 }
 
 // IsGroupedScalar reports whether a grouped local declaration used one scalar

@@ -206,6 +206,13 @@ func (p *Parser) parseMemberAccessChain(object *ASTNode) *ASTNode {
 				isNestedPattern = true
 			}
 		}
+		// Nested namespaces: a.b.Type{...} is still a type instantiation when
+		// the whole chain is identifiers and the final segment is a type name.
+		if memberChainAllIdents(object) && object.Value != "" {
+			if object.Value[0] >= 'A' && object.Value[0] <= 'Z' {
+				isNestedPattern = true
+			}
+		}
 
 		_, fullTypeExists := p.structs[fullTypeName]
 		_, parentExists := p.structs[parentName]
@@ -370,6 +377,21 @@ func (p *Parser) validateStaticMemberAccess(object *ASTNode, fieldName string, l
 
 // buildMemberAccessTypeName builds a full type name from a member access chain
 // e.g., for Card.Assassin it returns "Card.Assassin"
+// memberChainAllIdents reports whether a member chain is only identifiers
+// (outer.inner.Hero) rather than an expression (obj.field.sub).
+func memberChainAllIdents(node *ASTNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Type == NODE_IDENTIFIER {
+		return true
+	}
+	if node.Type == NODE_MEMBER_ACCESS && len(node.Children) > 0 {
+		return memberChainAllIdents(node.Children[0])
+	}
+	return false
+}
+
 func (p *Parser) buildMemberAccessTypeName(node *ASTNode) string {
 	if node.Type == NODE_IDENTIFIER {
 		return node.Value
@@ -1290,6 +1312,24 @@ func (p *Parser) parseFunctionTypeString() string {
 }
 
 // parseComplexReturnType parses a return type that may include complex types like array[int] or dict<string,int>
+// parseDottedTypeName reads an identifier with optional `.member` segments
+// (a namespace-qualified type such as `combat.Hero`) and advances past it.
+func (p *Parser) parseDottedTypeName() string {
+	if p.current().Type != TOKEN_IDENTIFIER {
+		name := p.current().Value
+		p.advance()
+		return name
+	}
+	name := p.current().Value
+	p.advance()
+	for p.current().Type == TOKEN_DOT && p.peek(1).Type == TOKEN_IDENTIFIER {
+		p.advance() // .
+		name = name + "." + p.current().Value
+		p.advance()
+	}
+	return name
+}
+
 func (p *Parser) parseComplexReturnType() string {
 	// Function types: fn|int,string|->void
 	if p.current().Type == TOKEN_FN {
@@ -1297,8 +1337,7 @@ func (p *Parser) parseComplexReturnType() string {
 	}
 
 	typeTok := p.current()
-	baseType := typeTok.Value
-	p.advance()
+	baseType := p.parseDottedTypeName()
 
 	// `any` used to mean "generic value". That is now spelled by an omitted
 	// parameter type or `[T]`. Keep the word as a deprecated alias for the
@@ -1313,8 +1352,7 @@ func (p *Parser) parseComplexReturnType() string {
 	// name), so only `view[` in type position is consumed here.
 	if baseType == "view" && p.current().Type == TOKEN_LBRACKET {
 		p.advance() // consume [
-		elementType := p.current().Value
-		p.advance() // consume element type
+		elementType := p.parseDottedTypeName()
 		p.expect(TOKEN_RBRACKET)
 		return fmt.Sprintf("view[%s]", elementType)
 	}
@@ -1329,8 +1367,7 @@ func (p *Parser) parseComplexReturnType() string {
 			p.expect(TOKEN_RBRACKET)
 			return fmt.Sprintf("array[%s]", elementType)
 		}
-		elementType := p.current().Value
-		p.advance() // consume type
+		elementType := p.parseDottedTypeName()
 		p.expect(TOKEN_RBRACKET)
 		return fmt.Sprintf("array[%s]", elementType)
 	}
@@ -1338,8 +1375,7 @@ func (p *Parser) parseComplexReturnType() string {
 	// Check for buffer[f32] syntax (flat POD buffer; f32 only for now).
 	if baseType == "buffer" && p.current().Type == TOKEN_LBRACKET {
 		p.advance() // consume [
-		elementType := p.current().Value
-		p.advance() // consume type
+		elementType := p.parseDottedTypeName()
 		p.expect(TOKEN_RBRACKET)
 		return fmt.Sprintf("buffer[%s]", elementType)
 	}
@@ -1348,11 +1384,9 @@ func (p *Parser) parseComplexReturnType() string {
 	if baseType == "dict" && (p.current().Type == TOKEN_LANGLE || p.current().Type == TOKEN_LBRACKET) {
 		bracketType := p.current().Type
 		p.advance() // consume < or [
-		keyType := p.current().Value
-		p.advance() // consume key type
+		keyType := p.parseDottedTypeName()
 		p.expect(TOKEN_COMMA)
-		valueType := p.current().Value
-		p.advance() // consume value type
+		valueType := p.parseDottedTypeName()
 		if bracketType == TOKEN_LANGLE {
 			p.expect(TOKEN_RANGLE)
 			return fmt.Sprintf("dict<%s,%s>", keyType, valueType)

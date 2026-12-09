@@ -3612,6 +3612,14 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 			c.checkNamespacedCall(node, object.Value)
 			return
 		}
+		// File-level Ahoy namespace: `combat.hit(..)` resolves to the mangled
+		// `combat__hit` declaration (see pkg/namespace.go). The per-file lint
+		// parse sees the qualified form before the merge rewrites it, so
+		// accept it whenever the mangled function exists in the program.
+		if c.programNames[object.Value+"__"+method] {
+			c.checkExpr(childAt(node, 1))
+			return
+		}
 		// `reflect.name(..)` is a compile-time namespace, not a value and not
 		// an import. Check only the arguments; codegen folds the call.
 		if object.Value == "reflect" && ReflectionReturnType(method) != "" {

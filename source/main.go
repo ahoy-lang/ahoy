@@ -2081,6 +2081,10 @@ func main() {
 						os.Exit(1)
 					}
 					packages := collectPackages(pkg, imports)
+					nsDiags := prepareNamespaces(pkg, imports)
+					if len(nsDiags) > 0 {
+						diagnostics = append(diagnostics, nsDiags...)
+					}
 					allNames := map[string]bool{}
 					for _, p := range packages {
 						for _, file := range p.Files {
@@ -2256,6 +2260,20 @@ func main() {
 
 	importsTime := time.Since(importsStart)
 
+	nsDiags := prepareNamespaces(pkg, imports)
+	if len(nsDiags) > 0 {
+		sources0 := map[string]string{}
+		for _, p := range collectPackages(pkg, imports) {
+			for _, file := range p.Files {
+				sources0[file.Path] = file.Content
+			}
+		}
+		if fatal := printDiagnostics(dedupeDiagnostics(nsDiags), sources0); fatal > 0 {
+			fmt.Fprintf(os.Stderr, "\n%d error(s) found; compilation aborted.\n", fatal)
+			os.Exit(1)
+		}
+	}
+
 	// Semantic validation. Code generation does not run these checks, so without
 	// them a broken program either fails inside the C compiler with a message
 	// about generated code, or compiles into something that misbehaves at run
@@ -2272,6 +2290,28 @@ func main() {
 			for _, file := range p.Files {
 				for _, name := range ahoy.DeclaredNames(file.AST) {
 					allNames[name] = true
+				}
+				// Namespaced declarations validate as `ns` (the qualifier) and
+				// as their short member name inside the namespace file. The
+				// merged AST carries the mangled `ns__member` form.
+				if file.AST != nil && file.AST.DataType != "" {
+					ns := file.AST.DataType
+					// Nested namespaces validate each prefix (`outer`,
+					// `outer.inner`) as a namespace-like name.
+					prefix := ""
+					for _, seg := range strings.Split(ns, ".") {
+						if prefix != "" {
+							prefix = prefix + "."
+						}
+						prefix = prefix + seg
+						allNames[prefix] = true
+					}
+					cPrefix := strings.ReplaceAll(ns, ".", "__") + "__"
+					for _, ch := range file.AST.Children {
+						if ch != nil && ch.Type == ahoy.NODE_FUNCTION && strings.HasPrefix(ch.Value, cPrefix) {
+							allNames[strings.TrimPrefix(ch.Value, cPrefix)] = true
+						}
+					}
 				}
 			}
 		}
@@ -3215,12 +3255,64 @@ func resolveImportsSeen(pkg *Package, pm *PackageManager, fromFile string, seen 
 	return allImports, nil
 }
 
+// prepareNamespaces normalizes file-level `namespace` declarations in place
+// and hides the declaration from token-based semantic validation.
+func prepareNamespaces(pkg *Package, imports map[string]*Package) []ahoy.ParseError {
+	var nsDiags []ahoy.ParseError
+	// `X.member` references before semantic validation, which would
+	// otherwise see the qualified form as a method call on an unknown
+	// identifier. Idempotent: later passes see mangled plain calls.
+	{
+		var nsFiles []*ahoy.ASTNode
+		for _, p := range collectPackages(pkg, imports) {
+			for i := range p.Files {
+				if p.Files[i].AST != nil {
+					nsFiles = append(nsFiles, p.Files[i].AST)
+				}
+			}
+		}
+		nsDiags = ahoy.NormalizeNamespaces(nsFiles)
+		// Semantic validation re-parses each file from tokens, where
+		// `namespace name` is still two identifier statements. Drop the first
+		// such pair per file; the AST used for merge/codegen is normalized.
+		for _, p := range collectPackages(pkg, imports) {
+			for i := range p.Files {
+				file := &p.Files[i]
+				toks := file.lintTokens()
+				filtered := make([]ahoy.Token, 0, len(toks))
+				dropped := false
+				for j := 0; j < len(toks); j++ {
+					if !dropped && toks[j].Type == ahoy.TOKEN_IDENTIFIER && toks[j].Value == "namespace" &&
+						j+1 < len(toks) && toks[j+1].Type == ahoy.TOKEN_IDENTIFIER {
+						dropped = true
+						j++
+						// nested namespace: consume `.inner` segments too
+						for j+2 < len(toks) && toks[j+1].Type == ahoy.TOKEN_DOT &&
+							toks[j+2].Type == ahoy.TOKEN_IDENTIFIER {
+							j = j + 2
+						}
+						continue
+					}
+					filtered = append(filtered, toks[j])
+				}
+				file.Tokens = filtered
+			}
+		}
+	}
+	return nsDiags
+}
+
 // MergeWithImports merges the package with all imported packages into a single AST
 func MergeWithImports(pkg *Package, imports map[string]*Package) *ahoy.ASTNode {
 	merged := &ahoy.ASTNode{Type: ahoy.NODE_PROGRAM}
 	processedFunctions := make(map[string]bool) // Deduplicate functions
 	processedStructs := make(map[string]bool)   // Deduplicate structs
 	processedEnums := make(map[string]bool)     // Deduplicate enums
+	// Constants are keyed by name + source file: the same file can be reached
+	// twice (directory load + explicit import) and must merge once, while two
+	// different files declaring the same constant still reach the checker and
+	// report a redeclaration.
+	processedConstants := make(map[string]bool)
 
 	// First, add all declarations from imported packages, in package-name
 	// order: imports arrives as a map, and ranging over it would merge files
@@ -3237,7 +3329,7 @@ func MergeWithImports(pkg *Package, imports map[string]*Package) *ahoy.ASTNode {
 			if file.AST != nil {
 				for _, child := range file.AST.Children {
 					// Skip program declarations and imports
-					if child.Type == ahoy.NODE_PROGRAM_DECLARATION {
+					if child.Type == ahoy.NODE_PROGRAM_DECLARATION || child.Type == ahoy.NODE_NAMESPACE_DECLARATION {
 						continue
 					}
 
@@ -3270,6 +3362,18 @@ func MergeWithImports(pkg *Package, imports map[string]*Package) *ahoy.ASTNode {
 							processedEnums[name] = true
 							shouldAdd = true
 						}
+					case ahoy.NODE_CONSTANT_DECLARATION:
+						ckey := name + "\x00" + child.File
+						if !processedConstants[ckey] {
+							processedConstants[ckey] = true
+							shouldAdd = true
+						}
+					case ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
+						gkey := "group\x00" + child.File + "\x00" + fmt.Sprint(child.Line)
+						if !processedConstants[gkey] {
+							processedConstants[gkey] = true
+							shouldAdd = true
+						}
 					default:
 						shouldAdd = true
 					}
@@ -3286,8 +3390,8 @@ func MergeWithImports(pkg *Package, imports map[string]*Package) *ahoy.ASTNode {
 	for _, file := range pkg.Files {
 		if file.AST != nil {
 			for _, child := range file.AST.Children {
-				// Skip program declarations
-				if child.Type == ahoy.NODE_PROGRAM_DECLARATION {
+				// Skip program declarations and namespace markers
+				if child.Type == ahoy.NODE_PROGRAM_DECLARATION || child.Type == ahoy.NODE_NAMESPACE_DECLARATION {
 					continue
 				}
 
@@ -3318,6 +3422,18 @@ func MergeWithImports(pkg *Package, imports map[string]*Package) *ahoy.ASTNode {
 				case ahoy.NODE_ENUM_DECLARATION:
 					if !processedEnums[name] {
 						processedEnums[name] = true
+						shouldAdd = true
+					}
+				case ahoy.NODE_CONSTANT_DECLARATION:
+					ckey := name + "\x00" + child.File
+					if !processedConstants[ckey] {
+						processedConstants[ckey] = true
+						shouldAdd = true
+					}
+				case ahoy.NODE_GROUPED_CONSTANT_DECLARATION:
+					gkey := "group\x00" + child.File + "\x00" + fmt.Sprint(child.Line)
+					if !processedConstants[gkey] {
+						processedConstants[gkey] = true
 						shouldAdd = true
 					}
 				default:

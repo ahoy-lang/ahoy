@@ -815,7 +815,32 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 				// This might be a type annotation
 				possibleType := p.current().Value
 
-				if (p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE ||
+				// Namespace-qualified type: `h: combat.Hero = ...`. Only when
+				// a declaration follows (a bare `x: obj.field` is a value).
+				if p.peek(1).Type == TOKEN_DOT {
+					save := p.pos
+					dotted := p.parseDottedTypeName()
+					if p.current().Type == TOKEN_EQUALS {
+						explicitType = dotted
+						isDeclaration = true
+						p.advance() // consume =
+					} else if p.current().Type == TOKEN_LANGLE && len(dotted) > 0 && dotted[0] >= 'A' && dotted[0] <= 'Z' {
+						explicitType = dotted
+						isDeclaration = true
+					} else if p.current().Type == TOKEN_LBRACKET && len(dotted) > 0 && dotted[0] >= 'A' && dotted[0] <= 'Z' {
+						// generic instantiation: combat.Box[int] (capitalised,
+						// unlike the value `h.box.items[0]`)
+						explicitType = p.parseGenericTypeSuffix(dotted)
+						isDeclaration = true
+						if p.current().Type == TOKEN_EQUALS {
+							p.advance()
+						}
+					} else {
+						// `n: v.length()` is an inferred declaration, not a
+						// type: put the dotted chain back for the value parse.
+						p.pos = save
+					}
+				} else if (p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE ||
 					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "dict") ||
 					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "buffer") ||
 					(p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "view")) &&
@@ -828,12 +853,10 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 
 					if isDict {
 						// dict[key_type, value_type]= or dict<key_type, value_type>=
-						keyType := p.current().Value
-						p.advance()
+						keyType := p.parseDottedTypeName()
 						if p.current().Type == TOKEN_COMMA {
 							p.advance()
-							valueType := p.current().Value
-							p.advance()
+							valueType := p.parseDottedTypeName()
 							endBracket := TOKEN_RBRACKET
 							if bracketType == TOKEN_LANGLE {
 								endBracket = TOKEN_RANGLE
@@ -864,8 +887,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 						}
 					} else {
 						// array[element_type]= - supports nested arrays like array[array[int]]
-						elementType := p.current().Value
-						p.advance()
+						elementType := p.parseDottedTypeName()
 						// Check for nested array type: array[array[inner_type]]
 						if elementType == "array" && p.current().Type == TOKEN_LBRACKET {
 							p.advance() // consume inner [

@@ -1,0 +1,23 @@
+? `private` members stay usable inside their namespace; the public API is
+? the default. A single-file program can only show the legal side (cross-
+? namespace rejection is covered by pkg/namespace_test.go).
+namespace combat
+
+private @ helper |n:int| int do
+  return n * 2
+$
+
+private MAX_BONUS:: int = 3
+
+@ hit |n:int| int do
+  return helper(n) + MAX_BONUS
+$
+
+@ main || do
+  out: array[string] = []
+  v: int = hit(4)
+  msg: string = f"{v}"
+  out.push(msg)
+  print(v)
+  print(out)
+$

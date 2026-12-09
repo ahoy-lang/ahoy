@@ -13,6 +13,26 @@ import (
 func (p *Parser) parseStatement() *ASTNode {
 	// `sum` is a contextual keyword: only `sum Name:` starts a variant type.
 	// A bare `sum(...)` call or a method named `sum` keeps working.
+	// `private` marks the next declaration as namespace-private (soft keyword;
+	// only at top level and only before a declaration).
+	if !p.inFunctionBody && p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "private" {
+		nxt := p.peek(1)
+		isDecl := nxt.Type == TOKEN_AT || nxt.Type == TOKEN_FUNC || nxt.Type == TOKEN_STRUCT || nxt.Type == TOKEN_ENUM ||
+			nxt.Type == TOKEN_ALIAS || nxt.Type == TOKEN_DISTINCT || nxt.Type == TOKEN_CONTRACT
+		if nxt.Type == TOKEN_IDENTIFIER {
+			if nxt.Value == "sum" || p.peek(2).Type == TOKEN_DOUBLE_COLON {
+				isDecl = true
+			}
+		}
+		if isDecl {
+			p.advance() // private
+			inner := p.parseStatement()
+			if inner != nil {
+				inner.SetPrivate(true)
+			}
+			return inner
+		}
+	}
 	if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "sum" &&
 		p.peek(1).Type == TOKEN_IDENTIFIER && p.peek(2).Type == TOKEN_LBRACKET {
 		msg := "generic sums are not supported; declare a concrete sum without type parameters"
@@ -222,6 +242,12 @@ func (p *Parser) parseStatement() *ASTNode {
 			}
 			return nil
 		}
+		// File-level namespace declaration: `namespace combat` scopes the
+		// top-level functions declared below it in this file. Soft keyword:
+		// only at top level and only when followed by a plain identifier.
+		if p.current().Value == "namespace" && p.peek(1).Type == TOKEN_IDENTIFIER && !p.inFunctionBody {
+			return p.parseNamespaceDeclaration()
+		}
 		// Check for constant declaration (name ::)
 		nextType := p.peek(1).Type
 		if nextType == TOKEN_DOUBLE_COLON {
@@ -268,6 +294,25 @@ func (p *Parser) parseStatement() *ASTNode {
 		p.trackStatementArrayMutation(stmt)
 		return stmt
 	}
+}
+
+// `namespace name` at file top level: the declarations below it become
+// members of `name`, reachable from other files as `name.member`.
+func (p *Parser) parseNamespaceDeclaration() *ASTNode {
+	p.advance() // namespace
+	start := p.current()
+	if start.Type != TOKEN_IDENTIFIER {
+		p.expect(TOKEN_IDENTIFIER)
+		return nil
+	}
+	// Nested namespace: `namespace outer.inner`.
+	name := p.parseDottedTypeName()
+	return p.newNode(ASTNode{
+		Type:   NODE_NAMESPACE_DECLARATION,
+		Value:  name,
+		Line:   start.Line,
+		Column: start.Column,
+	})
 }
 
 func (p *Parser) parseFunction() *ASTNode {
@@ -3222,10 +3267,17 @@ func (p *Parser) parseWalrusAssignment() *ASTNode {
 			p.declaredVars[name.Value] = line
 		}
 
-		// Infer and track the variable's type
+		// Infer and track the variable's type. Inside a function the type
+		// belongs to that function's scope: writing it to the program-wide
+		// variableTypes made every later function that reused the name
+		// (a loop variable `j`, say) inherit this local's type.
 		inferredType := p.inferType(value)
 		if inferredType != "unknown" {
-			p.variableTypes[name.Value] = inferredType
+			targetScope := p.variableTypes
+			if p.inFunctionBody && p.functionScope != nil {
+				targetScope = p.functionScope
+			}
+			targetScope[name.Value] = inferredType
 		}
 	}
 
