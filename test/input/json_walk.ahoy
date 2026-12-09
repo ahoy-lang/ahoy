@@ -1,0 +1,32 @@
+? JSON enumeration: ahoy_json_len / ahoy_json_key_at walk objects and arrays.
+program json_walk
+
+@ main || do
+	path: string = "/tmp/ahoy_json_walk.json"
+	wr: int = fs_write(path, "{\"a\":1,\"b\":[10,20],\"c\":{\"x\":true}}")
+	if wr is not 1 then
+		print("FAIL json write")
+		exit(1)
+	$
+	j, err := read_json(path)
+	if err is not null then
+		print("FAIL json read")
+		exit(1)
+	$
+	expected: array[string] = []
+	print(ahoy_json_len(j))
+	expected.push("3")
+	barr: json = ahoy_json_get(j, "b")
+	print(ahoy_json_len(barr))
+	expected.push("2")
+	print(ahoy_json_int(ahoy_json_get_index(barr, 1)))
+	expected.push("20")
+	total: 0
+	loop i:0 to ahoy_json_len(j) do
+		key: string = ahoy_json_key_at(j, i) + ""
+		total = total + key.length
+	$
+	print(total)
+	expected.push("3")
+	print(expected)
+$

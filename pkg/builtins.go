@@ -162,7 +162,7 @@ func init() {
 	// JSON helpers emitted by the code generator.
 	for _, name := range []string{
 		"ahoy_json_string", "ahoy_json_number", "ahoy_json_int",
-		"ahoy_json_bool", "ahoy_json_get", "ahoy_json_get_index",
+		"ahoy_json_bool", "ahoy_json_get", "ahoy_json_get_index", "ahoy_json_len", "ahoy_json_key_at",
 	} {
 		builtinCallNames[name] = true
 		builtinMethodNames[name] = true

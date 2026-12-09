@@ -23571,6 +23571,8 @@ func (gen *CodeGenerator) registerJSONFunctionTypes() {
 	gen.userFunctions["ahoy_json_write"] = true
 	gen.userFunctions["ahoy_json_get"] = true
 	gen.userFunctions["ahoy_json_get_index"] = true
+	gen.userFunctions["ahoy_json_len"] = true
+	gen.userFunctions["ahoy_json_key_at"] = true
 	gen.userFunctions["ahoy_json_string"] = true
 	gen.userFunctions["ahoy_json_number"] = true
 	gen.userFunctions["ahoy_json_int"] = true
@@ -23583,6 +23585,8 @@ func (gen *CodeGenerator) registerJSONFunctionTypes() {
 	gen.functionReturnTypes["ahoy_json_bool"] = []string{"bool"}
 	gen.functionReturnTypes["ahoy_json_get"] = []string{"AhoyJSON*"}
 	gen.functionReturnTypes["ahoy_json_get_index"] = []string{"AhoyJSON*"}
+	gen.functionReturnTypes["ahoy_json_len"] = []string{"int"}
+	gen.functionReturnTypes["ahoy_json_key_at"] = []string{"string"}
 }
 
 // writeJSONHelperFunctions generates the JSON runtime. The parser is
@@ -23609,6 +23613,8 @@ func (gen *CodeGenerator) writeJSONHelperFunctions() {
 	gen.funcReturnStructs.WriteString("char* ahoy_json_write(const char* filename, AhoyJSON* json);\n")
 	gen.funcReturnStructs.WriteString("AhoyJSON* ahoy_json_get(AhoyJSON* json, const char* key);\n")
 	gen.funcReturnStructs.WriteString("AhoyJSON* ahoy_json_get_index(AhoyJSON* json, int index);\n")
+	gen.funcReturnStructs.WriteString("int ahoy_json_len(AhoyJSON* json);\n")
+	gen.funcReturnStructs.WriteString("char* ahoy_json_key_at(AhoyJSON* json, int index);\n")
 	gen.funcReturnStructs.WriteString("char* ahoy_json_string(AhoyJSON* json);\n")
 	gen.funcReturnStructs.WriteString("double ahoy_json_number(AhoyJSON* json);\n")
 	gen.funcReturnStructs.WriteString("int ahoy_json_int(AhoyJSON* json);\n")
@@ -23953,6 +23959,31 @@ char* ahoy_json_stringify(AhoyJSON* json) {
 AhoyJSON* ahoy_json_get(AhoyJSON* json, const char* key) {
     if (!json || json->type != JSON_OBJECT || !key) return NULL;
     return (AhoyJSON*)hashMapGet(json->data, key);
+}
+
+int ahoy_json_len(AhoyJSON* json) {
+    if (!json) return 0;
+    if (json->type == JSON_ARRAY) return (int)json->array_data->size;
+    if (json->type == JSON_OBJECT) return (int)json->data->size;
+    return 0;
+}
+
+/* Key of the index-th object entry (insertion order is not guaranteed:
+ * callers use it to enumerate, not to order). */
+/* Owned copy (the Ahoy runtime frees returned strings at scope end). */
+char* ahoy_json_key_at(AhoyJSON* json, int index) {
+    size_t i;
+    int seen = 0;
+    if (!json || json->type != JSON_OBJECT || index < 0) return strdup("");
+    for (i = 0; i < json->data->capacity; i++) {
+        HashMapEntry* e = json->data->buckets[i];
+        while (e) {
+            if (seen == index) return strdup(e->key);
+            seen++;
+            e = e->next;
+        }
+    }
+    return strdup("");
 }
 
 AhoyJSON* ahoy_json_get_index(AhoyJSON* json, int index) {
