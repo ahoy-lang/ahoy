@@ -9253,6 +9253,17 @@ func (gen *CodeGenerator) generateForInArrayLoop(node *ahoy.ASTNode) {
 			gen.variables[elementVar] = elementType
 		}
 
+		// Heap elements (strings, containers) are borrowed aliases into the
+		// iterable's storage: the loop variable is not an owner. Record the
+		// alias so an escaping use of the element (return x, store x, ...)
+		// protects the iterable from the return-path cleanup that would
+		// otherwise free the backing array before the value is read
+		// (use-after-free). Over-marking is leak-safe, never dangling.
+		if iterableExpr.Type == ahoy.NODE_IDENTIFIER &&
+			(gen.isHeapAllocatedType(elementType) || strings.Contains(cElementType, "*")) {
+			gen.valueBindings[elementVar] = iterableExpr
+		}
+
 		gen.generateNodeInternal(node.Children[2], false)
 
 		// Restore old type
