@@ -325,7 +325,7 @@ func (c *tsConverter) emitTopLevel(b *strings.Builder, n *tsNode) {
 	case "preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif":
 		// Header-guard / conditional wrapper: keep the directive as a
 		// comment, then recurse into the declarations it guards (the
-		// whole of glue.h sits inside #ifndef BELL_GLUE_H).
+		// whole of glue.h sits inside #ifndef ATOY_GLUE_H).
 		text := strings.TrimSpace(c.slice(n))
 		firstLine := text
 		if i := strings.Index(text, "\n"); i >= 0 {

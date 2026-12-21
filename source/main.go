@@ -886,7 +886,7 @@ func box2dStaticArchive(box2dRoot, target string) string {
 // so the linker cannot pick a stray shared build; a native build without a
 // staged archive still falls back to -lbox2d. Cross targets with no archive
 // (windows/web are staged in atoy/repos/box2d/lib, other targets may not
-// be) get -DBELL_NO_PHYSICS so engine/glue_physics2d.h compiles the same
+// be) get -DATOY_NO_PHYSICS (+ legacy -DBELL_NO_PHYSICS) so engine/glue_physics2d.h compiles the same
 // stubbed ABI instead of failing at link.
 func box2dLinkArgs(box2dRoot, target string) []string {
 	if box2dRoot == "" {
@@ -901,7 +901,7 @@ func box2dLinkArgs(box2dRoot, target string) []string {
 	if target == hostTargetName() {
 		return []string{"-I" + box2dIncludeDir(box2dRoot), "-lbox2d"}
 	}
-	return []string{"-DBELL_NO_PHYSICS"}
+	return []string{"-DATOY_NO_PHYSICS", "-DBELL_NO_PHYSICS"}
 }
 
 // box3dRootFromImport returns the box3d vendor root for an import path shaped
@@ -1353,6 +1353,7 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 			if box3dRoot != "" {
 				addCompile("-I" + box3dIncludeDir(box3dRoot))
 			}
+			addCompile("-DATOY_NO_PHYSICS3D")
 			addCompile("-DBELL_NO_PHYSICS3D")
 		} else if box3dRoot != "" {
 			addCompile("-I" + box3dIncludeDir(box3dRoot))
@@ -1636,6 +1637,10 @@ func (d *defineList) Set(value string) error {
 // quietWarnings suppresses warning diagnostics (errors still fail).
 var quietWarnings bool
 
+// diagnosticsJSONOutput makes printDiagnostics emit a machine-readable JSON
+// array instead of human-readable file:line:column lines (-diagnostics-json).
+var diagnosticsJSONOutput bool
+
 // buildDefines is the resolved -D list, appended to every C compile.
 var buildDefines []string
 
@@ -1760,6 +1765,7 @@ func main() {
 	noSemanticsFlag := flag.Bool("no_semantics", false, "Skip semantic validation (type errors, undeclared names, duplicate definitions)")
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
 	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Atoy runs")
+	diagnosticsJSONFlag := flag.Bool("diagnostics-json", false, "Emit compiler diagnostics as JSON (use with -lint for a machine-readable result)")
 	fastFlag := flag.Bool("fast", false, "Disable runtime array bounds checks (opt-in: only for programs proven in-bounds; violations become silent memory bugs)")
 	checkedArithFlag := flag.Bool("checked-arith", false, "Trap int overflow and division by zero at runtime (debug safety option)")
 	noCrashLinesFlag := flag.Bool("no-crash-lines", false, "Disable volatile crash-location stores (keeps bounds checks and #line diagnostics)")
@@ -1818,6 +1824,7 @@ func main() {
 		os.Setenv("AHOY_CRASH_BACKTRACE", "1")
 	}
 	quietWarnings = *quietFlag
+	diagnosticsJSONOutput = *diagnosticsJSONFlag
 
 	if profileProgram {
 		// A profile is only useful after a run.
@@ -2149,7 +2156,11 @@ func main() {
 				if pkg, pkgErr := pm.LoadPackageFromFile(absPath); pkgErr == nil {
 					imports, impErr := resolveImports(pkg, pm, absPath)
 					if impErr != nil {
-						fmt.Printf("Error resolving imports: %v\n", impErr)
+						if diagnosticsJSONOutput {
+							emitDiagnosticJSONError(sourceFile, fmt.Sprintf("Error resolving imports: %v", impErr))
+						} else {
+							fmt.Printf("Error resolving imports: %v\n", impErr)
+						}
 						os.Exit(1)
 					}
 					packages := collectPackages(pkg, imports)
@@ -2201,6 +2212,9 @@ func main() {
 		fatal := printDiagnostics(dedupeDiagnostics(diagnostics), sources)
 		if fatal > 0 {
 			os.Exit(1)
+		}
+		if diagnosticsJSONOutput {
+			return
 		}
 
 		fmt.Printf("✓ No errors found in %s\n", sourceFile)
@@ -3996,8 +4010,27 @@ func dedupeDiagnostics(diagnostics []ahoy.ParseError) []ahoy.ParseError {
 // printDiagnostics writes diagnostics as file:line:column with the offending
 // source line and a caret, and returns how many of them are fatal. Warnings are
 // reported but never fail a build (-quiet suppresses them for clean Atoy runs).
+type jsonDiagnostic struct {
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Column   int    `json:"column"`
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
+	Excerpt  string `json:"excerpt,omitempty"`
+}
+
+// emitDiagnosticJSONError prints one synthetic diagnostic in JSON mode.
+func emitDiagnosticJSONError(file, message string) {
+	out := []jsonDiagnostic{{File: file, Line: 0, Column: 0, Severity: "error", Message: message}}
+	data, _ := json.MarshalIndent(out, "", "  ")
+	fmt.Println(string(data))
+}
+
 func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) (fatal int) {
 	if len(diagnostics) == 0 {
+		if diagnosticsJSONOutput {
+			fmt.Println("[]")
+		}
 		return 0
 	}
 
@@ -4012,6 +4045,32 @@ func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) 
 		}
 		return sorted[i].Column < sorted[j].Column
 	})
+
+	if diagnosticsJSONOutput {
+		out := make([]jsonDiagnostic, 0, len(sorted))
+		for _, d := range sorted {
+			if d.IsWarning() && quietWarnings {
+				continue
+			}
+			severity := "error"
+			if d.IsWarning() {
+				severity = "warning"
+			} else {
+				fatal++
+			}
+			file := d.File
+			if file == "" {
+				file = "<unknown>"
+			}
+			out = append(out, jsonDiagnostic{
+				File: file, Line: d.Line, Column: d.Column, Severity: severity, Message: d.Message,
+				Excerpt: sourceExcerpt(sources[file], d.Line, d.Column),
+			})
+		}
+		data, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(data))
+		return fatal
+	}
 
 	for _, d := range sorted {
 		if d.IsWarning() && quietWarnings {
@@ -4102,6 +4161,7 @@ func showHelp() {
 	fmt.Println("  -no_semantics Skip semantic validation (types, undeclared names, duplicates)")
 	fmt.Println("  -strict=false Disable the strict lint tier (array-type contradictions, division by zero)")
 	fmt.Println("  -quiet        Suppress warnings (errors still fail); for clean Atoy runs")
+	fmt.Println("  -diagnostics-json  Emit compiler diagnostics as JSON (use with -lint)")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
