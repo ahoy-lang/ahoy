@@ -1556,7 +1556,7 @@ Options:
   -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line diagnostics)
   -show_leaks      Enable memory leak detection with AddressSanitizer
   -debug-info      DWARF debug build for gdb/lldb with source #line mappings
-  -quiet           Suppress warnings (errors still fail); Bell runs use this for clean output
+  -quiet           Suppress warnings (errors still fail); Atoy runs use this for clean output
   -target <t>      Cross-compile target: linux, windows, web, macos, or all
   -hotreload       Hot code reloading: keeps window open, reloads on file changes (development only)
   -coldreload      Cold reload: auto-recompile and restart on file changes (development only)
@@ -1652,7 +1652,7 @@ ahoy-lang/
 ├── tree-sitter-ahoy/        # Syntax highlighting
 ├── vscode-ahoy/             # VS Code extension
 ├── zed-ahoy/                # Zed editor support
-└── bell/                    # Example raylib engine, games, and scene editor
+└── atoy/                    # Example raylib engine, games, and scene editor
 ```
 
 ## Features Summary

@@ -220,7 +220,7 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 	lexicalErrors := append([]ParseError(nil), blockErrors...)
 	input = code
 	lineCount := strings.Count(input, "\n") + 1
-	// Pre-allocate the token slice. Bell's engine+demos measure ~7.5 tokens
+	// Pre-allocate the token slice. Atoy's engine+demos measure ~7.5 tokens
 	// per non-empty line; 20/line over-allocated by ~2.7x (34MB vs 12MB for
 	// 34.6k lines) and the resulting GC scanning showed up as a large share
 	// of Tokenize's profile. Eight keeps the common case exact and lets the

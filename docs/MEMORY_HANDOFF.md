@@ -2,12 +2,12 @@
 
 **Date:** 2026-11-06 (follow-up to `MEMORY_WATERMARK_IMPLEMENTATION_REVIEW.md`,
 which covers the earlier watermark phase — read that first for P0/P1/P2 context).
-**Commits:** `ahoy@bc420a6`, `bell@47402a5` (both trees clean at handoff).
+**Commits:** `ahoy@bc420a6`, `atoy@47402a5` (both trees clean at handoff).
 **Binaries:** all three `ahoy-bin` copies identical (`3c5528a9…`):
-`ahoy/ahoy-bin` (used by `bell/run.sh`), `ahoy/test/ahoy-bin`,
+`ahoy/ahoy-bin` (used by `atoy/run.sh`), `ahoy/test/ahoy-bin`,
 `~/.local/bin/ahoy-bin` (command line).
-**Outputs renamed:** editor builds `bell/output/bell`, games build
-`bell/output/<game>` (`arena`, …) instead of `output/main`.
+**Outputs renamed:** editor builds `atoy/output/atoy`, games build
+`atoy/output/<game>` (`arena`, …) instead of `output/main`.
 **Measured state:** editor idle 0.7 → **0.2 MB / 4 s** (System Monitor);
 exit-time valgrind 307K → 236K definite (−23%); ASan zero errors on full
 editor + arena runs; `tools/mem_check.sh` PASS; `go test` clean except 3
@@ -53,15 +53,15 @@ pre-existing formatter failures.
   `ahoy_shader_uniform_*`, `ahoy_model_convert`, `ahoy_text_alloc`.
 - **`-o NAME` flag** (`main.go`): overrides the output executable name
   (default: input basename). Only the exe + primary C rename; TU files stay
-  `main_*`. `run.sh` passes `-o bell` / `-o <game>`; editor play-launches
-  pass `-o <scene-stem>` / `-o <game>`. `bell-sea` wrapper (separate repo
+  `main_*`. `run.sh` passes `-o atoy` / `-o <game>`; editor play-launches
+  pass `-o <scene-stem>` / `-o <game>`. `atoy-sea` wrapper (separate repo
   `ahoy-sea-compiler`, **uncommitted**) forwards `-o`.
 - Regression tests (all passing): `reassign_dominance_test.go`,
   `owned_return_test.go`, `explicit_free_test.go`, `static_reassign_test.go`,
   plus 7 `test/input/leak_*.ahoy` programs exercised by `tools/mem_check.sh`
   (strict + poison).
 
-### Bell (`bell/`)
+### Atoy (`atoy/`)
 - `engine/core.ahoy:2401` **`node_strings_free`** (23 frees: Node 5, Vis 5,
   Ui 2, Tile 8, Slot 1, Swarm 2) + deep `scene_free` (`:2429`, strings then
   components). Kills the ~2 MB open/close string leak.
@@ -118,7 +118,7 @@ pre-existing formatter failures.
 ## 3. Future work (ordered)
 
 ### A. Compiler deep-struct teardown — deletes `node_strings_free` (do first)
-**Problem:** 23 manual frees in Bell that the compiler should own.
+**Problem:** 23 manual frees in Atoy that the compiler should own.
 **Fix:** in `generateFreeCodeForVar` (`codegen.go:8012`), array branch: when
 the element type is an Ahoy struct (`gen.structs[elem]`), emit a per-element
 loop freeing every string-typed field (field list from the struct definition),
@@ -131,7 +131,7 @@ cycle (shots + ASan + mem_check), not a ride-along.
 `shot games/arena` clean; ASan zero errors; `mem_check` PASS; valgrind
 exit-time drops by ~node-string volume with no new invalid accesses.
 **Risks:** arrays whose struct elements hold borrowed/C strings from paths
-outside Bell discipline (audit any new crash with ASan — it will name the
+outside Atoy discipline (audit any new crash with ASan — it will name the
 field); struct *values* (non-array) keep today's local tracking, untouched.
 
 ### B. Load-path parse temps (~100 KB/open, bounded, sound)
@@ -143,7 +143,7 @@ pieces even when the target array dies in the same scope as the source
 (the dup is only needed when the target outlives the source). The comment
 admits the trade.
 **Fix options:** (1) compiler lifetime check — mark the dup unnecessary when
-target scope ⊆ source scope (invasive); (2) Bell-side restructure of the
+target scope ⊆ source scope (invasive); (2) Atoy-side restructure of the
 parse loops to avoid push-of-owned-read (e.g. index-fill a pre-sized array
 — same dup logic applies, so likely no win); (3) accept as bounded per-open
 cost. Recommended: measure open/close delta first; only pursue if material.
@@ -181,11 +181,11 @@ text-field buffers (`ui.ahoy:702` region), tooltip/status churn.
   work, unverifiable headless; reload-paced dup'd empty arenas only.
 - **Side-table rewind staleness:** safe while the frame arena is the only
   allocating arena; revisit when scene routing lands.
-- **`ahoy_json_stringify`** (8 KB shared static): no Bell callers; fix with
+- **`ahoy_json_stringify`** (8 KB shared static): no Atoy callers; fix with
   a sized heap buffer when first used.
 
 ### G. Third-repo leftover
-`ahoy-sea-compiler/bell-sea` `-o` forwarding is implemented but that repo
+`ahoy-sea-compiler/atoy-sea` `-o` forwarding is implemented but that repo
 is **uncommitted** (out of the "both repos" scope).
 
 ---
@@ -205,20 +205,20 @@ cd ahoy/source && go build -o ../ahoy-bin . \
   && cp ../ahoy-bin /home/lee/.local/bin/ahoy-bin
 
 # headless functional runs (must close cleanly, no crash report)
-cd bell && timeout 120 ./run.sh shot editor 2>&1 | tail -n 3
-cd bell && timeout 120 ./run.sh shot games/arena 2>&1 | tail -n 3
+cd atoy && timeout 120 ./run.sh shot editor 2>&1 | tail -n 3
+cd atoy && timeout 120 ./run.sh shot games/arena 2>&1 | tail -n 3
 
-# sanitizer run with stacks (needs ~10 min gcc; binary lands in bell/output/main)
-cd bell && ../ahoy/ahoy-bin -f editor/main.ahoy -r -release -show_leaks \
+# sanitizer run with stacks (needs ~10 min gcc; binary lands in atoy/output/main)
+cd atoy && ../ahoy/ahoy-bin -f editor/main.ahoy -r -release -show_leaks \
   -D BACKEND_RAYLIB -D DEMO_SHOT > /tmp/opencode/asan.log 2>&1
 grep -E "ERROR|SUMMARY|closed after" /tmp/opencode/asan.log
 
 # exit-time accounting (totals only; stripped binary, no stacks)
-cd bell && valgrind --leak-check=full --show-leak-kinds=definite,indirect \
+cd atoy && valgrind --leak-check=full --show-leak-kinds=definite,indirect \
   --errors-for-leak-kinds=none ./output/main 2>&1 | grep -E "lost:|ERROR SUMMARY"
 
 # per-frame slope (rate, immune to exit-time noise)
-cd bell && valgrind --tool=massif --massif-out-file=/tmp/opencode/massif.out ./output/main \
+cd atoy && valgrind --tool=massif --massif-out-file=/tmp/opencode/massif.out ./output/main \
   && ms_print /tmp/opencode/massif.out | tail -n 30
 ```
 
@@ -231,8 +231,8 @@ passed unit tests and died only in shots/ASan).
 ## 5. Continuation (2026-11-07 — post-handoff audit, no new code landed)
 
 Working trees are still at the handoff commits (`ahoy@6b552a2`,
-`bell@47402a5` + one dirty scene file, `ahoy-sea-compiler` still
-`M bell-sea`). Nothing in §1–§4 has been superseded by code; what follows
+`atoy@47402a5` + one dirty scene file, `ahoy-sea-compiler` still
+`M atoy-sea`). Nothing in §1–§4 has been superseded by code; what follows
 is corrections, newly found leaks the handoff missed, and a buildable
 breakdown of item A for the next agent. Verify each claim with the
 command in §4 before acting on it.
@@ -246,7 +246,7 @@ command in §4 before acting on it.
 - **Binary-hash correction to §1:** the "all three identical
   (`3c5528a9…`)" line is wrong. Measured now:
   `ahoy/test/ahoy-bin` and `~/.local/bin/ahoy-bin` are `3c5528a9…`,
-  but `ahoy/ahoy-bin` (the one `bell/run.sh` actually uses) is
+  but `ahoy/ahoy-bin` (the one `atoy/run.sh` actually uses) is
   `55cf5471…` (11037506 B vs 11037698 B, both dated Nov 6). `git status`
   is clean, so both blobs are committed — the handoff recorded the hash
   of the wrong copy. Next agent: rebuild from `ahoy/source`
@@ -256,8 +256,8 @@ command in §4 before acting on it.
 - Stray ignored binary: `ahoy/source/source` (11 MB, gitignored via
   `/source/source`) is a leftover `go build` default output, not a
   release artifact. Harmless; delete or ignore.
-- Bell tree: only dirty file is `bell/games/arena/scenes/main.scene`
-  (`M`); engine/editor sources are clean, so the §1 Bell line numbers
+- Atoy tree: only dirty file is `atoy/games/arena/scenes/main.scene`
+  (`M`); engine/editor sources are clean, so the §1 Atoy line numbers
   still resolve (`core.ahoy:2401/2429/5803`,
   `editor/main.ahoy:11924/18744-18753`, `glue.h: pose_memo_put`).
 - `arrayElemClass` is still **write-only**: 8 writes
@@ -266,13 +266,13 @@ command in §4 before acting on it.
   signal is `heapArrayOwnsStrings` (read at `:7318/:7403/:7439/:7473`
   and in `generateFreeCodeForVar` at `:8111`). Do not consult
   `arrayElemClass` in new code; either wire it or delete it (see §5.4).
-- `bell-sea` `-o` forwarding is implemented (collects `-o`, forwards in
+- `atoy-sea` `-o` forwarding is implemented (collects `-o`, forwards in
   `passthrough`, resolves `output/<name>.c`, emits `output/<name>_sea`)
-  but the file is still **modified-uncommitted** (`M bell-sea`), so §G
+  but the file is still **modified-uncommitted** (`M atoy-sea`), so §G
   stands. Commit it from `ahoy-sea-compiler` when the third repo is in
   scope; until then every `-sea` run uses working-tree code.
 
-### 5.2 Leaks the handoff missed (all in `bell/editor/main.ahoy`)
+### 5.2 Leaks the handoff missed (all in `atoy/editor/main.ahoy`)
 
 These were found by grepping every `scene_serialize` caller against its
 matching `free|` — the handoff audited only the 15-frame live-sync path
@@ -372,7 +372,7 @@ struct rule): all struct string fields are heap-or-null by
 construction, so `if (field) free(field)` is safe on every element.
 Keep the pool-Release vs `free` shell distinction exactly as is.
 
-**Bell deletion:** remove `node_strings_free` (`core.ahoy:2401`, 23
+**Atoy deletion:** remove `node_strings_free` (`core.ahoy:2401`, 23
 frees) and call only `node_components_free` from `scene_free`
 (`:2429-2434`). Do not delete `read_file_owned`, pose-memo own, or
 `live_text` disposal — those are independent fixes.
@@ -412,7 +412,7 @@ red until §3.C lands (expected — do not gate A on C).
 4. Then §3.B (measure open/close delta first) and §3.C (tail-of-main
    `scene_free|nodes|` + registry free to unblock `BELL_MEM_STRICT=1`).
 5. Resolve `arrayElemClass` (§5.3) as ride-along cleanup, not a project.
-6. Commit `bell-sea` `-o` forwarding in its own repo (§G) separately.
+6. Commit `atoy-sea` `-o` forwarding in its own repo (§G) separately.
 
 ---
 
@@ -431,20 +431,20 @@ All three binaries re-synced to `c2796dea…` (`ahoy/ahoy-bin`,
   one level down, every string field of pointer-to-struct components
   before releasing shells (pooled Release preserved). Empty-string guard
   (`field && field[0]`) skips static `""` defaults from the pool alloc
-  fn — non-empty fields are heap by Bell discipline (node_make dups,
+  fn — non-empty fields are heap by Atoy discipline (node_make dups,
   stores dup, splits are heap); empty heap strings leak one byte each
   (bounded, documented). Arrays/buffers nested inside components are
-  left alone (same as before). Verified in fresh Bell codegen:
+  left alone (same as before). Verified in fresh Atoy codegen:
   `Node` teardown emits all 23 frees (5 direct + 5 Vis + 2 Ui + 8 Tile
   + 1 Slot + 2 Swarm) plus Release for all 11 components.
-- **Bell: `node_strings_free` deleted** (`engine/core.ahoy`; kept as a
+- **Atoy: `node_strings_free` deleted** (`engine/core.ahoy`; kept as a
   removal comment). `scene_free` now only calls `node_components_free`;
   interiors die in array scope exit. Invariant (do not break):
   every `scene_free|nodes|` caller must pop-all before any other use —
   both do (`editor_open_scene`, `game_switch_scene`), so the
   scope-exit loop runs zero times after explicit teardown (no
   double-release). Struct *values* untouched.
-- **Bell: `history_panel` per-frame leak fixed**
+- **Atoy: `history_panel` per-frame leak fixed**
   (`editor/main.ahoy`): `free|live_text|` + `free|top_text|` at the end
   of the `if count > 0` block (retaining-target over-mark marks call
   args escaping, so auto-free skipped them), and `free|live_name|`
@@ -457,7 +457,7 @@ All three binaries re-synced to `c2796dea…` (`ahoy/ahoy-bin`,
   element-store tmp, undo/redo currents): push/element-store into owning
   `array[string]` dups the RHS and the original is freed at scope exit
   (verified in generated C for `history.push|entry|` and
-  `play_last[0] = tmp`). No Bell change made there — the §5.2 sketches
+  `play_last[0] = tmp`). No Atoy change made there — the §5.2 sketches
   for those sites were false positives; only `history_panel` was real
   (call-arg over-mark, confirmed in `main_probe_history.c`: only
   `top_entry` freed, `live_text`/`top_text`/`live_name` leaked).
@@ -479,7 +479,7 @@ All three binaries re-synced to `c2796dea…` (`ahoy/ahoy-bin`,
   churn) need interactive ASan/massif — headless shots cannot cover
   hover/drag/typing. Left for an interactive session.
 - **§3.F / §G: unchanged.** Host-owned arena, side-table staleness,
-  `ahoy_json_stringify` static — reasons stand. `bell-sea -o`
+  `ahoy_json_stringify` static — reasons stand. `atoy-sea -o`
   forwarding still lives only in `ahoy-sea-compiler` (separate repo).
 
 ### 6.3 Verify (re-ran)
@@ -489,10 +489,10 @@ All three binaries re-synced to `c2796dea…` (`ahoy/ahoy-bin`,
   component Release) passes.
 - `cd ahoy && bash tools/mem_check.sh` → PASS, including new
   `test/input/leak_struct_array_deep.ahoy` (array-of-struct with heap
-  strings, Bell `.dup||` discipline; 0 definite/indirect; pool chunks
+  strings, Atoy `.dup||` discipline; 0 definite/indirect; pool chunks
   remain still-reachable by design).
-- `ahoy-bin -lint` on `bell/engine/core.ahoy` + `bell/editor/main.ahoy`
-  → clean. Fresh Bell codegen (`editor/main.ahoy` from `bell/`) shows
+- `ahoy-bin -lint` on `atoy/engine/core.ahoy` + `atoy/editor/main.ahoy`
+  → clean. Fresh Atoy codegen (`editor/main.ahoy` from `atoy/`) shows
   deep Node teardown + no `node_strings_free`.
 - `ahoy/test` `TestConsolidatedFiles` failures are pre-existing (nil-map
   panic at `codegen.go:4645` reproduces with this work stashed) and
@@ -510,7 +510,7 @@ All three binaries re-synced to `c2796dea…` (`ahoy/ahoy-bin`,
 User-reported rates after §6: editor idle ~0.14 MB/4 s (~35 KB/s ≈
 580 B/frame at 60 fps), higher with a scene/game running. Ran the
 editor under ASan+LSan headless (40-frame DEMO_SHOT) and attributed
-every per-frame (40/40-object) leak. Two compiler fixes + five Bell
+every per-frame (40/40-object) leak. Two compiler fixes + five Atoy
 restructures below. Binaries re-synced to `c2796dea…` after each
 compiler edit (all three copies).
 
@@ -560,7 +560,7 @@ codegen emits `T __reassign_N = <RHS>; <eager free>; v = __reassign_N;`
 `scene_load_line`-shaped probe (concat accumulator + conditional
 reassign + strip); UAF before, clean after.
 
-### 7.4 Bell restructures (alias/dominance shapes the compiler can't prove)
+### 7.4 Atoy restructures (alias/dominance shapes the compiler can't prove)
 
 - Status cluster (`main.ahoy:17746-17765`): `info = hovered_hint.dup||`
   instead of the alias (dup is fresh → eager-free + register; the old
@@ -597,11 +597,11 @@ attribution re-run pending (the abort pre-empted it); see §7.6.
   failures; `escape_mark_test.go` (3 tests) + `deep_struct_test.go`
   pass.
 - `mem_check.sh`: PASS (incl. `leak_struct_array_deep.ahoy`).
-- Bell lint clean; fresh editor codegen shows scope-exit frees for
+- Atoy lint clean; fresh editor codegen shows scope-exit frees for
   `line`/`info`/`hovered_hint`/`hint_suffix`/`shader_dir` and the
   `__reassign_N` temp pattern in accumulator loops.
 - Editor + arena ASan re-runs launched with all fixes (fix A+B, all
-  Bell edits); results pending — DO NOT call this closed until the
+  Atoy edits); results pending — DO NOT call this closed until the
   40-frame per-frame entries above read zero. Residual knowns after
   that: 1 B ×3 `ui_text_field` borrows (non-owned call operands still
   marked; ~3 B/frame, negligible, needs borrow-kind callee analysis to
@@ -639,7 +639,7 @@ does not hit every frame:
   language forbids nothing here, but inline owned-call temps in
   conditions have no hoist: bind it — `cand: parts[i].strip||` then
   compare. Same class will leak anywhere else it appears; compiler
-  condition-hoisting is the general fix, Bell bind-first is the
+  condition-hoisting is the general fix, Atoy bind-first is the
   discipline).
 - `draw_label_node` (`draw2d.ahoy`): `lbl_txt` aliased borrowed
   `loc_tr|...|` while the ellipsis below is a conditional fresh
@@ -723,7 +723,7 @@ with no owner is a leak by construction, never "handled elsewhere".
   field stores, pickups/drops/drags, and llvmpipe VRAM settlement —
   left for interactive ASan + massif, which headless shots cannot do.
 - Binaries re-synced to `c2796dea…` (all three copies) after the final
-  compiler edit; Bell sources lint-clean; `go test` gate holds (3
+  compiler edit; Atoy sources lint-clean; `go test` gate holds (3
   pre-existing formatter failures only).
 
 ---
@@ -735,7 +735,7 @@ with no owner is a leak by construction, never "handled elsewhere".
 90-frame ASan: 0 per-frame (90-object) entries. `go test` + 
 `tools/mem_check.sh` green except the 3 pre-existing formatter
 failures. Work is UNCOMMITTED in both repos — commit `ahoy` then
-`bell` per §8.6 after the rebuild/verify in §8.1.
+`atoy` per §8.6 after the rebuild/verify in §8.1.
 
 ### 8.1 First: rebuild + re-verify (binaries are stale)
 
@@ -776,7 +776,7 @@ them here (see §8.4).
 
 ### 8.2 Open ownership questions (investigate in this order)
 
-1. **`text_ellipsis` return ownership** (`bell/engine/core.ahoy:5714`).
+1. **`text_ellipsis` return ownership** (`atoy/engine/core.ahoy:5714`).
    Generated C (`main.c:24067-24182`) shows `strdup("")` on EVERY
    early return + `ahoy_text_prefix` concat on the fall-through —
    looks owned on all paths. Check
@@ -791,7 +791,7 @@ them here (see §8.4).
    OR add call-site `free|…|` — not both. Verify with the arena
    90f run: those 4 entries must go to zero.
 2. **`draw2d lbl_txt / btn_txt` call-arg marking**
-   (`bell/engine/draw2d.ahoy:324-330` + button twin ~`:900-908`).
+   (`atoy/engine/draw2d.ahoy:324-330` + button twin ~`:900-908`).
    `lbl_txt` is now `raw_txt.dup||`-init (owned) but is passed as a
    call arg to `text_ellipsis|r, lbl_txt, …|`. Non-owned call args
    stay escape-marked (borrowed-arg convention), so the dup may
@@ -823,7 +823,7 @@ them here (see §8.4).
    bind-first into a tracked local. Compiler-side, condition
    hoisting is the general fix (not started).
 5. **Tooltip `node_set_text` overwrite leak** (documented, bounded).
-   `bell/engine/core.ahoy:3737`: `cur.text = text` overwrites
+   `atoy/engine/core.ahoy:3737`: `cur.text = text` overwrites
    without freeing the old text. Every tooltip/status change leaks
    the old string (bounded per change, NOT per frame). Fix needs
    a `node_strings`-aware setter (free old `cur.text` when
@@ -850,7 +850,7 @@ to be event-driven. Investigate interactively:
   `history_panel` (fixed — confirm zero under interaction),
   pickup/drop/drag events (`picking.ahoy`, `draw2d.ahoy`).
 - Massif slope for byte-rate (immune to exit-time noise):
-  `valgrind --tool=massif …/output/bell && ms_print … | tail -30`
+  `valgrind --tool=massif …/output/atoy && ms_print … | tail -30`
   while scripting the same interactions; compare idle vs play
   slope.
 - llvmpipe VRAM settlement in the first seconds is NOT an Ahoy
@@ -882,7 +882,7 @@ correctness issue — schedule independently.
   ownership to fully close — only if a future LSan run tops it.
 - `test/input/leak_struct_array_deep.ahoy` + `deep_struct_test.go`
   + `escape_mark_test.go` are new and passing — keep them green.
-- Third repo: `ahoy-sea-compiler/bell-sea -o` forwarding is
+- Third repo: `ahoy-sea-compiler/atoy-sea -o` forwarding is
   implemented but UNCOMMITTED (out of scope) — commit there
   separately; until then every `-sea` run uses working-tree code.
 - `MEMORY_WATERMARK_IMPLEMENTATION_REVIEW.md` in this same commit
@@ -897,12 +897,12 @@ correctness issue — schedule independently.
    `source/deep_struct_test.go`, `source/escape_mark_test.go`,
    `test/input/leak_struct_array_deep.ahoy`. Record the NEW
    binary hash in §8.1 (replace `c2796dea…`).
-2. `bell`: `editor/main.ahoy`, `engine/core.ahoy`
+2. `atoy`: `editor/main.ahoy`, `engine/core.ahoy`
    (`node_strings_free` deleted), `engine/draw2d.ahoy`,
    `engine/picking.ahoy`. LEAVE
    `games/arena/scenes/main.scene` UNCOMMITTED (pre-existing
    local dirt, not part of this work).
-3. Verify `bell` lint clean on all touched files + both
+3. Verify `atoy` lint clean on all touched files + both
    `shot editor` / `shot games/arena` close cleanly.
 
 ### 8.7 Key files for the next agent
@@ -913,7 +913,7 @@ correctness issue — schedule independently.
   branches; deep struct teardown; `arrayElemClass` deletion),
   `ahoy/source/methods.go:63-180` (ownership predicate),
   `ahoy/source/*_test.go` (new tests), `ahoy/tools/mem_check.sh`.
-- Bell: `editor/main.ahoy` (history_panel frees, status-line
+- Atoy: `editor/main.ahoy` (history_panel frees, status-line
   restructure, label/`name_extra`/`dd_sroot`/`dd_root`/`shader_dir`
   dup-inits), `engine/draw2d.ahoy` (label/button dup-init —
   verify per §8.2.2), `engine/picking.ahoy:940-951` (bind-first),

@@ -77,7 +77,7 @@ That is a language rewrite, not a memory patch.
 - "Never dangles" is the goal, not the current truth; the past UAFs prove it.
 - Strings and the f-string static buffer are the first target.
 - Thread-local arena state is mandatory once workers allocate.
-- Do not sell arena routing as a steady-frame speedup; Bell's frames were never alloc-bound.
+- Do not sell arena routing as a steady-frame speedup; Atoy's frames were never alloc-bound.
 - Do not chase zero process-exit leaks; chase zero per-frame growth and zero ASan errors.
 
 ### 2.2 Scorecard
@@ -859,7 +859,7 @@ If that is too invasive, the alternative is an explicit `borrowed` return contra
 
 ## 7. Phased implementation plan
 
-**Progress (2026-11-04):** All phases substantially implemented. Fixed returnTypeCanHoldString to treat void/empty return types as non-string-capable, so f-strings in void functions (like main) route to arena instead of owned — frame high-water now flat (16 bytes across 100k iterations, measured). Phase 4b: statement-level + print-hoisted owned string call results freed; arbitrary expression-position calls are disallowed by the language (must assign to a variable first), so no further work needed. Phase 5: primitive array literals route to frame arena; arena push via side table; dicts own string values; mixed-class promotion at array element stores (owned strings promoted to arena via ahoy_arena_sprintf, original freed) and at dict/struct stores (non-owned strings promoted to Owned via strdup, since those containers are always Owned). Leak tests leak_dict_strings + leak_mixed_class_array pass. Phase 6: TLS globals, per-worker arenas + per-job rewind, AHOY_ARENA_STRICT, scene double-buffer infra + teardown ordering (game_switch_scene calls ahoy_scene_arena_swap after scene_free/Owned teardown, before scene_load), hot-reload module guard, FFI C-arg promotion, job arg promotion + result transfer. Hot-reload state audit: compiler warns when a global is assigned an arena-class value (generateAssignment); Bell audit complete — grep of bell/engine/*.ahoy shows no module-level globals referencing scene data (state lives in Assets/Renderer structs passed as args; reload at frame boundary). Documented in ahoy/docs/FFI_RETAIN_LIST.md. FFI retain list: C-arg promotion to Owned enforced in generateMaybeCharArg; compiler field ffiRetainFunctions added for future tracked retainers; retain list documented in ahoy/docs/FFI_RETAIN_LIST.md (glue.h callbacks store AhoyFn by value; env malloc'd and owned by node; raylib/SDL handles are C-owned). Verification: `go build` clean; `go test` only 3 pre-existing formatter failures; `tools/mem_check.sh` PASS (all leak programs); `tools/bell_mem_check.sh` PASS (90 frames, no memory errors); frame high-water 16 bytes flat (measured); Bell frame time 1.019 ms (solids/300 baseline) vs 1.012 ms baseline = +0.7% (within 1% acceptance). All compiler-side acceptance criteria satisfied.
+**Progress (2026-11-04):** All phases substantially implemented. Fixed returnTypeCanHoldString to treat void/empty return types as non-string-capable, so f-strings in void functions (like main) route to arena instead of owned — frame high-water now flat (16 bytes across 100k iterations, measured). Phase 4b: statement-level + print-hoisted owned string call results freed; arbitrary expression-position calls are disallowed by the language (must assign to a variable first), so no further work needed. Phase 5: primitive array literals route to frame arena; arena push via side table; dicts own string values; mixed-class promotion at array element stores (owned strings promoted to arena via ahoy_arena_sprintf, original freed) and at dict/struct stores (non-owned strings promoted to Owned via strdup, since those containers are always Owned). Leak tests leak_dict_strings + leak_mixed_class_array pass. Phase 6: TLS globals, per-worker arenas + per-job rewind, AHOY_ARENA_STRICT, scene double-buffer infra + teardown ordering (game_switch_scene calls ahoy_scene_arena_swap after scene_free/Owned teardown, before scene_load), hot-reload module guard, FFI C-arg promotion, job arg promotion + result transfer. Hot-reload state audit: compiler warns when a global is assigned an arena-class value (generateAssignment); Atoy audit complete — grep of atoy/engine/*.ahoy shows no module-level globals referencing scene data (state lives in Assets/Renderer structs passed as args; reload at frame boundary). Documented in ahoy/docs/FFI_RETAIN_LIST.md. FFI retain list: C-arg promotion to Owned enforced in generateMaybeCharArg; compiler field ffiRetainFunctions added for future tracked retainers; retain list documented in ahoy/docs/FFI_RETAIN_LIST.md (glue.h callbacks store AhoyFn by value; env malloc'd and owned by node; raylib/SDL handles are C-owned). Verification: `go build` clean; `go test` only 3 pre-existing formatter failures; `tools/mem_check.sh` PASS (all leak programs); `tools/bell_mem_check.sh` PASS (90 frames, no memory errors); frame high-water 16 bytes flat (measured); Atoy frame time 1.019 ms (solids/300 baseline) vs 1.012 ms baseline = +0.7% (within 1% acceptance). All compiler-side acceptance criteria satisfied.
 
 ### ✅ Phase 0 — Baseline and gates (DONE: flags added)
 
@@ -876,7 +876,7 @@ If that is too invasive, the alternative is an explicit `borrowed` return contra
   - `%` in literal,
   - >255 bytes,
   - returned f-string.
-- Record baseline: Bell 1.012 ms/frame, 90/90 frames, 19,021 B/1,201 allocs exit leaks, zero ASan errors.
+- Record baseline: Atoy 1.012 ms/frame, 90/90 frames, 19,021 B/1,201 allocs exit leaks, zero ASan errors.
 
 **Exit:** baseline reproduced; flags inert; all existing tests pass.
 
@@ -916,9 +916,9 @@ Files: `source/codegen.go` (`generateFunction`, `enterScope`, `exitScope`, `gene
 - Add codegen-text assertions: `__ahoy_marks[` present, `__ahoy_marks[0]`
   rewound at function end and before every `return`, no `free` on
   marks, no `static __fstr_buf`.
-- Count marks: `grep -c "__ahoy_marks\["` on Bell-generated C for the
+- Count marks: `grep -c "__ahoy_marks\["` on Atoy-generated C for the
   overhead story.
-- Run full tests, `tools/mem_check.sh`, Bell ASan 90 frames.
+- Run full tests, `tools/mem_check.sh`, Atoy ASan 90 frames.
 - Measure frame time and malloc count.
 
 **Exit:** generated C compiles; behavior identical; no stale-mark aborts; frame-time overhead < 1% on the default mark set. If not, keep the reduced mark set (function+loop only) — safe, higher high-water.
@@ -944,7 +944,7 @@ Files: `source/codegen.go` (`generateFunction`, `enterScope`, `exitScope`, `gene
   - `fstring_percent.ahoy`,
   - `fstring_long.ahoy`.
 
-**Exit:** zero lost in the new leak tests; f-string semantic tests pass; Bell 90/90 zero ASan; frame time within 1%; no invalid frees.
+**Exit:** zero lost in the new leak tests; f-string semantic tests pass; Atoy 90/90 zero ASan; frame time within 1%; no invalid frees.
 
 ### ✅ Phase 4 — Named locals, returns, switch cases, defer (PARTIAL: generateFreeCodeForVar/addAutomaticDeferFrees class-aware, switch-case inRetainingLiteral, return promotion branch, varAllocClass tracking)
 
@@ -958,7 +958,7 @@ Files: `source/codegen.go` (`generateFunction`, `enterScope`, `exitScope`, `gene
 - Handle reassignment: fixed class per binding, or force `Owned` if any assignment is `Owned`.
 - Tests: nested scopes, early return, `halt`/`next`, switch expression, `defer` using arena temps, reassignment.
 
-**Exit:** all `leak_*.ahoy` zero lost; high-water flat after the first iteration; Bell clean; no double frees.
+**Exit:** all `leak_*.ahoy` zero lost; high-water flat after the first iteration; Atoy clean; no double frees.
 
 ### Phase 4b — Owned inline temporaries (if leak-freedom is the goal)
 
@@ -978,15 +978,15 @@ If `make_label` returns `Owned`, nobody frees it. The compiler needs a hidden te
 
 - Default to a compiler side table (`map[*AhoyArray]elemClass`), NOT an
   `AhoyArray` struct bump. Adding `alloc_class`/`elem_class` fields is a
-  deliberate C ABI break for every C user including Bell; the side table
+  deliberate C ABI break for every C user including Atoy; the side table
   proves the design first. Promote to struct fields only with a versioned
-  ABI note and a Bell migration.
+  ABI note and a Atoy migration.
 - Make `ahoy_array_push`, `freeArray`, `generateFreeCodeForVar`, `fill`, `remove`, `sort` class-aware.
 - Enforce: an Arena array may hold only Arena/Value elements; an `Owned` array may hold only `Owned`/Value elements. Mixed requires promotion.
 - Keep dicts `Owned`; `freeHashMap` recursively frees and needs the same treatment later.
 - Tests: array of strings, nested arrays, struct elements, push/remove/sort; zero lost, no invalid free.
 
-**Exit:** container leak tests zero lost; Bell clean; no ABI break (side table; struct bump only as a documented follow-up).
+**Exit:** container leak tests zero lost; Atoy clean; no ABI break (side table; struct bump only as a documented follow-up).
 
 ### ✅ Phase 6 — Scene, threads, jobs, FFI, hot reload (PARTIAL: scene reset removed from entry; AHOY_TLS macro added; full TLS/scene/jobs/FFI pending)
 
@@ -1014,13 +1014,13 @@ If `make_label` returns `Owned`, nobody frees it. The compiler needs a hidden te
 |---|---|
 | `go test ./...` | codegen, semantics, no regressions |
 | `bash tools/mem_check.sh` | all `leak_*.ahoy` zero lost under valgrind |
-| `tools/bell_mem_check.sh` | Bell 90 frames, ASan/LSan clean |
+| `tools/bell_mem_check.sh` | Atoy 90 frames, ASan/LSan clean |
 | `-show_leaks` high-water parse | loop high-water bounded, not O(iterations) |
 | New `leak_loop_fstring/concat` | per-iteration temps are reclaimed |
 | `fstring_store/percent/long` | semantic bugs fixed |
 | `leak_early_return/switch/defer` | mark unwinding correct |
-| Massif on Bell | heap flat, no growth trend |
-| Bell bench | frame time within 1%; malloc count down |
+| Massif on Atoy | heap flat, no growth trend |
+| Atoy bench | frame time within 1%; malloc count down |
 | Codegen-text tests | marks at entry, rewinds at exits, no `free` on Arena, no static `__fstr_buf` |
 | Mark-count check | `grep -c "__ahoy_marks\["` on generated C tracks overhead |
 | Stale-mark C harness | generation check aborts under strict |
@@ -1028,15 +1028,15 @@ If `make_label` returns `Owned`, nobody frees it. The compiler needs a hidden te
 **Acceptance:**
 
 - Zero definitely/indirectly lost in all leak tests.
-- Zero ASan UAF on Bell 90 frames + editor.
+- Zero ASan UAF on Atoy 90 frames + editor.
 - Frame high-water flat after the first loop iteration.
-- Bell frame time <= baseline x 1.01.
+- Atoy frame time <= baseline x 1.01.
 - Exit leaks no worse than baseline (19,021 B/1,201 allocs).
 - No `free` emitted for `Arena`/`Static` values.
 - No arena pointer stored in an `Owned` container or returned without promotion.
 - `TestLinting` stays clean.
 
-**Non-goal:** zero process-exit leaks. The remaining Bell leaks are boot/load-bounded teardown omissions; fixing them is a separate `scene_free` project.
+**Non-goal:** zero process-exit leaks. The remaining Atoy leaks are boot/load-bounded teardown omissions; fixing them is a separate `scene_free` project.
 
 ---
 

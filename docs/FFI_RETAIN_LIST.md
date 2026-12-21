@@ -2,7 +2,7 @@
 
 ## Policy
 C arguments default to borrowed pointers (see `generateMaybeCharArg`): C
-calls in Bell are non-retaining for text (raylib reads immediately), so
+calls in Atoy are non-retaining for text (raylib reads immediately), so
 promoting every argument to `Owned` leaked per frame with nobody to free
 it. A C function that retains an Ahoy pointer beyond the call must be
 listed here so the compiler and reviewers know the value must be promoted
@@ -19,7 +19,7 @@ default; the plan's direction is retained for f-strings, which are
 - String results returned from C calls: treated as borrowed; caller must
   `strdup` if it needs to retain.
 
-## Bell C functions that retain Ahoy pointers
+## Atoy C functions that retain Ahoy pointers
 - `glue.h` node callbacks (`ready`, `process`, `draw`, `physics`, `vis`, ...):
   store `AhoyFn` (code+env) by value into `Node`; env is malloc'd and owned
   by the node (released in `scene_free`).
@@ -54,7 +54,7 @@ default; the plan's direction is retained for f-strings, which are
   `ahoy_model_convert`, `ahoy_text_alloc` (static only on failure/
   OOM paths). Revisit if callers ever go per-frame.
 - `ahoy_json_stringify` (8 KB shared static buffer): same hazard class
-  as the old f-string static (truncation, aliasing, thread race). No Bell
+  as the old f-string static (truncation, aliasing, thread race). No Atoy
   callers today; fix with a sized heap buffer when first used.
 
 ## Hot-reload state audit
@@ -66,7 +66,7 @@ default; the plan's direction is retained for f-strings, which are
 - `__ahoy_frame_arena` / `__ahoy_scene_arena` / `__ahoy_scene_arena_next` are
   TLS (real under gcc/clang; empty qualifier under tcc — see the jobs note
   in MEMORY_WATERMARK_IMPLEMENTATION_REVIEW.md).
-- Bell globals: no Bell `.ahoy` declares module-level mutable state pointing
+- Atoy globals: no Atoy `.ahoy` declares module-level mutable state pointing
   into the scene arena (scene graph is passed as `nodes:array[Node]` and freed
   via `scene_free` on switch). Engine state lives in `Assets`/`Renderer`
   structs (Owned, malloc'd), not arena memory.

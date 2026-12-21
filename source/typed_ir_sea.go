@@ -130,7 +130,7 @@ func seaIncludePaths(sourceFile string) []string {
 	return out
 }
 
-// seaLibraries returns the static libraries Bell's generated C links against.
+// seaLibraries returns the static libraries Atoy's generated C links against.
 // Missing optional libraries are skipped so self-contained programs still
 // build without the engine checkout.
 func seaLibraries(sourceFile string) []string {

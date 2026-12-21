@@ -96,7 +96,7 @@ jobs:
               (`cc`/`clang`). Works with the system compiler.
             - arm64 builds are included for all three OSes.
             - `ahoy-sea` is not shipped here; the experimental Sea compiler has
-              its own releases and is also used by Bell through `bell-sea`.
+              its own releases and is also used by Atoy through `atoy-sea`.
 
             This release includes grouped constants, formatter updates,
             monomorphized generics, dict/array helpers, JSON read/write with

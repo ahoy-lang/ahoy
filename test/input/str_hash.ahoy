@@ -1,6 +1,6 @@
 program str_hash
 
-? str_hash: FNV-1a over the bytes, masked positive (promoted from bell's
+? str_hash: FNV-1a over the bytes, masked positive (promoted from atoy's
 ? glue.h ahoy_str_hash; values must stay identical). Also pins the
 ? UTF-8-safe string primitives the glue_port wrappers are built from:
 ? prefix (snap-down backspace) and from_code (append a codepoint).

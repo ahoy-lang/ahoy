@@ -35,7 +35,7 @@ const (
 	NODE_EXPRESSION
 	NODE_BINARY_OP
 	NODE_UNARY_OP
-	NODE_UNIQUE_ACCESS // %name: unique-name scene node lookup (bell engine)
+	NODE_UNIQUE_ACCESS // %name: unique-name scene node lookup (atoy engine)
 	NODE_CALL
 	NODE_SPAWN // ahoy f(args): run f on a worker, implicit wait group
 	NODE_IDENTIFIER
@@ -116,7 +116,7 @@ type ASTNode struct {
 	IsDefault bool
 	// extra holds rarely-set fields. ASTNode is copied once per node into the
 	// parser's chunk allocator; keeping these out of the common path shrinks
-	// the struct from 208 to 128 bytes (~21 MB on the Bell editor) and cuts
+	// the struct from 208 to 128 bytes (~21 MB on the Atoy editor) and cuts
 	// both newNode copies and GC scanning.
 	extra *ASTNodeExtra
 }
@@ -691,7 +691,7 @@ type Parser struct {
 	scopeAliased bool
 	// lastFuncClose tracks the most recent function-level `$` so a later
 	// Superfluous `$` can point back at the extra `$` that closed the
-	// function early (the bell/editor/main.ahoy cascade: one surplus `$`
+	// function early (the atoy/editor/main.ahoy cascade: one surplus `$`
 	// closes @main, the rest of the body parses at global scope).
 	lastFuncName      string
 	lastFuncStartLine int
@@ -1620,7 +1620,7 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 		return p.checkTypeCompatibility(normE(expectedType), normE(actualType))
 	}
 	// A C function that returns char* hands back the same thing a string is:
-	// glue headers (bell/engine/glue.h) return char* paths and names, and
+	// glue headers (atoy/engine/glue.h) return char* paths and names, and
 	// assigning one to a string variable is not a type error. Byte
 	// pointers (u8*/i8*) are the same C type family — converted code
 	// routes char* returns through u8* temps to avoid return-escape

@@ -190,7 +190,7 @@ go build -o /tmp/opencode/ahoy-bin .
 ### Run leak probes
 
 ```bash
-cd /home/lee/Documents/ahoy-lang/bell
+cd /home/lee/Documents/ahoy-lang/atoy
 # editor, 40 frames, valgrind
 timeout 2400 xvfb-run -a valgrind --leak-check=full --show-leak-kinds=definite,indirect \
   --error-exitcode=99 --log-file=/tmp/opencode/editor_valgrind.log ./output/main
@@ -327,7 +327,7 @@ This is the `node_anchor_world_canvas` leak in the game: `sfx`/`sfy` arrays leak
 
 #### P0-7. Editor-side leaks
 
-**Files:** `bell/editor/main.ahoy:11912-11928`, `bell/editor/main.ahoy:18766-18780`.
+**Files:** `atoy/editor/main.ahoy:11912-11928`, `atoy/editor/main.ahoy:18766-18780`.
 
 1. `editor_open_scene` pops nodes without calling `scene_free`. Every scene open leaks the previous scene’s component structs, node names/text/groups/scripts, and component internals.
 2. `live_text: scene_serialize|nodes, a|` runs every frame while a play is active, but:
@@ -391,7 +391,7 @@ The FFI_RETAIN_LIST claim that “modules reference host globals via externs” 
 - `AhoyArenaBlock` is 24 bytes of header before `data`, so `data` is not 16-byte aligned even though `AHOY_ARENA_ALIGN` is 16. Pad the header (or use `_Alignas(16)`).
 - `ahoy_arena_realloc` adds the new size to `live` on a move and never subtracts the abandoned old size; `live`/`highWater` overcount.
 - `ahoy_arena_alloc` does not check overflow of `sizeof(AhoyArenaBlock) + cap`.
-- `__ahoy_marks[64]` has no compile-time depth check. The plan says abort codegen above the cap; currently a deeply nested program silently writes out of bounds. Bell’s max is 10, but the guard is missing.
+- `__ahoy_marks[64]` has no compile-time depth check. The plan says abort codegen above the cap; currently a deeply nested program silently writes out of bounds. Atoy’s max is 10, but the guard is missing.
 - `allocated` still exists alongside `live`; the plan says migrate/remove it.
 - `AHOY_ARENA_STRICT` is not enabled by `tools/mem_check.sh` or `tools/bell_mem_check.sh`. Those builds run without strict NULL checks or poison, so the tests do not exercise the failure modes the plan describes.
 - `tools/bell_mem_check.sh` explicitly does not fail on leaks, and its comment “no site scales with frame count” is disproved by the valgrind runs above.
@@ -499,7 +499,7 @@ cd /tmp/opencode
 # expected: frame high-water: 16 bytes
 
 # valgrind (editor, 40 frames)
-cd /home/lee/Documents/ahoy-lang/bell
+cd /home/lee/Documents/ahoy-lang/atoy
 timeout 2400 xvfb-run -a valgrind --leak-check=full --show-leak-kinds=definite,indirect \
   --error-exitcode=99 --log-file=/tmp/opencode/editor_valgrind.log ./output/main
 # expected after fixes: no definite/indirect leaks
@@ -727,12 +727,12 @@ Observed: 11,780 bytes / 2,000 blocks lost.
 - `registerOwnedStructVar`: `ahoy/source/codegen.go:6861-6876`
 - Object literal field store: `ahoy/source/codegen.go:18660-18690`
 - `fstring_children.go` helper: `ahoy/source/fstring_children.go:67-74`
-- Scene free: `bell/engine/core.ahoy:2399-2404`
-- node_components_free: `bell/engine/core.ahoy:2383-2395`
-- game_switch_scene: `bell/engine/scene_file.ahoy:5128-5145`
-- editor_open_scene: `bell/editor/main.ahoy:11912-11937`
-- live sync: `bell/editor/main.ahoy:18766-18780`
-- play_tick: `bell/editor/main.ahoy:13062`
+- Scene free: `atoy/engine/core.ahoy:2399-2404`
+- node_components_free: `atoy/engine/core.ahoy:2383-2395`
+- game_switch_scene: `atoy/engine/scene_file.ahoy:5128-5145`
+- editor_open_scene: `atoy/editor/main.ahoy:11912-11937`
+- live sync: `atoy/editor/main.ahoy:18766-18780`
+- play_tick: `atoy/editor/main.ahoy:13062`
 
 ---
 
@@ -745,7 +745,7 @@ The watermark runtime is working and high-water is flat. The steady RSS growth i
 ## 13. Supplement (2026-11-07): what §12 and `MEMORY_HANDOFF.md` missed
 
 `MEMORY_HANDOFF.md` (2026-11-06) is the newer document: it records what
-actually landed in `ahoy@bc420a6` / `bell@47402a5` and the two-crash
+actually landed in `ahoy@bc420a6` / `atoy@47402a5` and the two-crash
 invariants. This section back-ports what this review never covered (or
 left stale), so a reader of this file alone does not work from obsolete
 guidance. All line numbers below are post-`bc420a6` unless noted.
@@ -781,7 +781,7 @@ guidance. All line numbers below are post-`bc420a6` unless noted.
   string literals into struct fields are now dup'd; all struct string
   fields are heap-or-null. The §5 item-6 sketch ("use emitStringCopy")
   landed in this form.
-- **Bell fixes absent from §5:** `node_strings_free` (23 frees) +
+- **Atoy fixes absent from §5:** `node_strings_free` (23 frees) +
   deep `scene_free` (`core.ahoy:2401/2429`), `free|live_text|` live-sync
   disposal (`editor/main.ahoy:18753`) with the 15-frame `play_tick`
   throttle restored, pose-memo owns-its-path (`glue.h: puts strdup on
@@ -792,10 +792,10 @@ guidance. All line numbers below are post-`bc420a6` unless noted.
   handoff, not here.
 - **`-o NAME` flag** (`main.go:1171/1681-1705`): overrides the output
   executable name (exe + primary C rename; TU files stay `main_*`).
-  `run.sh` passes `-o bell` / `-o <game>`; play-launches pass
-  `-o <scene-stem>` / `-o <game>`; `bell-sea` forwards `-o` (implemented
+  `run.sh` passes `-o atoy` / `-o <game>`; play-launches pass
+  `-o <scene-stem>` / `-o <game>`; `atoy-sea` forwards `-o` (implemented
   but uncommitted — see handoff §G). This review never mentions `-o`;
-  the review's build commands (`output/main`) are stale for Bell runs.
+  the review's build commands (`output/main`) are stale for Atoy runs.
 - **Invariants (§2 of the handoff) have no counterpart here** and
   override several §5 sketches: (1) tracking must match the runtime
   binding on every path — lean to leak; (2) never gate the eager
@@ -819,7 +819,7 @@ second map alongside it.
 
 ### 13.3 Newly found gaps (neither this review nor the handoff covered)
 
-Found by grepping every `scene_serialize` caller in `bell/editor/main.ahoy`
+Found by grepping every `scene_serialize` caller in `atoy/editor/main.ahoy`
 against its matching `free|` (handoff audited only the live-sync and
 open paths). All follow the owned-return shape with no `free|`:
 
@@ -850,7 +850,7 @@ goto-history-row → start/stop play before reading LSan.
   owned. `BELL_MEM_STRICT=1` is still red (exit-time teardown §C of the
   handoff), but the listed reasons are out of date.
 - §8 verification commands: single-TU tcc probes and `output/main`
-  paths predate `-o` renaming (`bell/output/<name>`) and multi-TU gcc
+  paths predate `-o` renaming (`atoy/output/<name>`) and multi-TU gcc
   ASan (`-release -show_leaks` + `ahoy_arena_high_water`, which fixed
   the old `->highWater` multi-TU break at P1-6). Use the handoff §4
   playbook instead.
@@ -873,7 +873,7 @@ goto-history-row → start/stop play before reading LSan.
 
 ## 14. Updated verification (what to run now)
 
-Supersedes §8 for Bell runs; compiler-unit rows are unchanged
+Supersedes §8 for Atoy runs; compiler-unit rows are unchanged
 (`go test` → only the 3 pre-existing formatter failures).
 
 ```bash
@@ -886,11 +886,11 @@ cd ahoy/source && go build -o ../ahoy-bin . \
   && cp ../ahoy-bin /home/lee/.local/bin/ahoy-bin
 
 # headless functional runs (must close cleanly, no crash report)
-cd bell && timeout 120 ./run.sh shot editor 2>&1 | tail -n 3
-cd bell && timeout 120 ./run.sh shot games/arena 2>&1 | tail -n 3
+cd atoy && timeout 120 ./run.sh shot editor 2>&1 | tail -n 3
+cd atoy && timeout 120 ./run.sh shot games/arena 2>&1 | tail -n 3
 
-# sanitizer run with stacks (multi-TU gcc; binary lands in bell/output/bell)
-cd bell && ../ahoy/ahoy-bin -f editor/main.ahoy -r -release -show_leaks \
+# sanitizer run with stacks (multi-TU gcc; binary lands in atoy/output/atoy)
+cd atoy && ../ahoy/ahoy-bin -f editor/main.ahoy -r -release -show_leaks \
   -D BACKEND_RAYLIB -D DEMO_SHOT > /tmp/opencode/asan.log 2>&1
 grep -E "ERROR|SUMMARY|closed after" /tmp/opencode/asan.log
 ```

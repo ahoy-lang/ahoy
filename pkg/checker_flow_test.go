@@ -19,7 +19,7 @@ func freeWarnings(src string) []string {
 // A free in a branch that always returns/halts never reaches the join point.
 // project.ahoy's proj_find_root frees `up` and `dir` on the `up is dir` return
 // path and then rebinds them on the continuing path; leaking the branch's
-// frees produced two false use-after-free warnings on every Bell build.
+// frees produced two false use-after-free warnings on every Atoy build.
 func TestFreeInDivergingBranchDoesNotLeak(t *testing.T) {
 	src := `program p
 @ f |start:string| string do

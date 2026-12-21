@@ -1,7 +1,7 @@
 # SIMD tokenizer experiment
 
 Question: does using Go 1.27's experimental `simd` package make the Ahoy
-compiler faster? Tested against the Bell editor build (28 package files,
+compiler faster? Tested against the Atoy editor build (28 package files,
 ~2.2 MB of Ahoy source) on an AMD Ryzen 9 5900X (AVX2, no AVX-512), Go 1.27.2.
 
 ## What was tried

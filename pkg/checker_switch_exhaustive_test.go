@@ -286,7 +286,7 @@ $
 `)
 }
 
-// Bell's real shape: `enum:int NodeKind`, a struct field typed `int`, and
+// Atoy's real shape: `enum:int NodeKind`, a struct field typed `int`, and
 // labels that name the enum. The enum is recovered from the labels.
 func TestSwitchExhaustiveBellShape(t *testing.T) {
 	wantExhaustiveWarning(t, `program p

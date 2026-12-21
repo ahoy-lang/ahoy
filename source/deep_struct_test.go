@@ -7,7 +7,7 @@ import (
 
 // Deep struct teardown (Item A): an array of structs with direct string
 // fields and pointer-to-struct components must free every string field
-// (direct + nested) before releasing the shells. This lets Bell delete
+// (direct + nested) before releasing the shells. This lets Atoy delete
 // node_strings_free: the compiler owns what was manual.
 func TestDeepStructArrayTeardown(t *testing.T) {
 	gen := &CodeGenerator{

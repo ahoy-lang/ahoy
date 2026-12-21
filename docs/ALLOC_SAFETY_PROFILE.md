@@ -4,16 +4,16 @@ Measured on this machine with the default debug (tcc) backend.
 
 Method:
 
-- compile: `/usr/bin/time -f "%e" ./ahoy-bin -f ../bell/editor/main.ahoy -emit-c` (3 runs), and the same with `-lint`
+- compile: `/usr/bin/time -f "%e" ./ahoy-bin -f ../atoy/editor/main.ahoy -emit-c` (3 runs), and the same with `-lint`
 - debug runtime (allocation-heavy): 200,000 `array.push` + 30,000 string concatenations, timed with `time.now()` inside the program (3 runs)
-- debug runtime (engine): `bell/run.sh shot 2d` wall time (90 headless frames, 3 runs)
+- debug runtime (engine): `atoy/run.sh shot 2d` wall time (90 headless frames, 3 runs)
 
 | Measurement | Baseline | After phases 1–3 | Final (phases 1–4) |
 |---|---|---|---|
-| emit-c (Bell editor, 28 files) | 0.34 / 0.35 / 0.34 s | 0.33 / 0.34 / 0.33 s | 0.33 / 0.34 / 0.33 s |
-| lint (Bell editor) | 0.70 / 0.70 / 0.69 s | 0.70 / 0.70 / 0.70 s | 0.69 / 0.71 / 0.72 s |
+| emit-c (Atoy editor, 28 files) | 0.34 / 0.35 / 0.34 s | 0.33 / 0.34 / 0.33 s | 0.33 / 0.34 / 0.33 s |
+| lint (Atoy editor) | 0.70 / 0.70 / 0.69 s | 0.70 / 0.70 / 0.70 s | 0.69 / 0.71 / 0.72 s |
 | alloc-heavy debug runtime | 0.0111 / 0.0122 / 0.0117 s | 0.0125 / 0.0122 / 0.0117 s | 0.0120 / 0.0121 / 0.0113 s |
-| Bell 2D shot (90 frames) | 2.35 / 2.29 / 2.36 s | 2.32 / 2.31 / 2.33 s | (unchanged build path) |
+| Atoy 2D shot (90 frames) | 2.35 / 2.29 / 2.36 s | 2.32 / 2.31 / 2.33 s | (unchanged build path) |
 
 Opt-in `-checked-arith` on the same allocation-heavy program:
 0.0121 / 0.0119 / 0.0126 s — roughly 3–4% over the default build, which is

@@ -673,7 +673,7 @@ func (p *Parser) parseIfStatement() *ASTNode {
 	}
 
 	// No `elif` on a guard: with no then-arm the elif condition would
-	// land where a body belongs and miscompile. (Zero bell/test sites
+	// land where a body belongs and miscompile. (Zero atoy/test sites
 	// use it; a second test wants its own `if`.)
 	if passThrough && (p.current().Type == TOKEN_ELIF ||
 		(p.current().Type == TOKEN_IDENTIFIER && (p.current().Value == "elseif" || p.current().Value == "anif"))) &&

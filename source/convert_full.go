@@ -583,7 +583,7 @@ func convertFullText(opts cConvertOptions) (string, *cConvertReport, error) {
 		if inc.quoted && !includeResolves(c.srcAbs, inc.path) {
 			// Found only via -I: spell the import relative to the
 			// source directory so it resolves when the output sits
-			// beside the source (the bell/engine convention).
+			// beside the source (the atoy/engine convention).
 			for _, dir := range c.opts.IncDirs {
 				cand := filepath.Join(dir, inc.path)
 				if _, err := os.Stat(cand); err == nil {

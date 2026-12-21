@@ -1387,7 +1387,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 		// Local `b: borrowed` where both die in the same scope needs no dupe:
 		// codegen keeps it sound and the store never outlives the function.
 		// Only struct-field / push / return stores (below) can outlive, so
-		// declarations stay silent to keep Bell clean.
+		// declarations stay silent to keep Atoy clean.
 		// Rebinding heals a freed name: the new value owns fresh storage.
 		delete(c.freedNames, node.Value)
 		c.safetyHealMove(node.Value)
@@ -2215,13 +2215,13 @@ func (c *checker) checkExpr(node *ASTNode) {
 		}
 
 	case NODE_UNIQUE_ACCESS:
-		// `%name` is bell's unique-name scene lookup: it desugars to
+		// `%name` is atoy's unique-name scene lookup: it desugars to
 		// `node_unique(nodes, "name")`, so the enclosing scope must have
 		// the scene array under its conventional name and the engine
 		// import must provide node_unique.
 		c.checkNameUse(node, "nodes")
 		if !c.isCallable("node_unique") {
-			c.errorAt(node, "Unique-name access needs 'node_unique' (import the bell engine)")
+			c.errorAt(node, "Unique-name access needs 'node_unique' (import the atoy engine)")
 		}
 
 	case NODE_METHOD_CALL:
@@ -2312,7 +2312,7 @@ func (c *checker) checkExpr(node *ASTNode) {
 	case NODE_MEMBER_ACCESS, NODE_OBJECT_ACCESS, NODE_TYPE_PROPERTY:
 		// Value is the field name; only the object is a reference.
 		// Member reads through a possibly-null base are deliberately unchecked:
-		// Bell allocates every component in node_make, so a general rule is
+		// Atoy allocates every component in node_make, so a general rule is
 		// all false positives there (SPEC_CORE). Explicit `^p` dereferences
 		// of maybe-null pointers still warn (see the NODE_UNARY_OP case).
 		c.checkExpr(childAt(node, 0))

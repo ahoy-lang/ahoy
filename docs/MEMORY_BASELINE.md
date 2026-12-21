@@ -50,7 +50,7 @@ ownership monotonic so static emission is sound across iterations.
 Functional pin: `../test/input/leak_frame_temps.ahoy` (prints 1200,
 expects `["1200"]`); ownership pin: `../tools/mem_check.sh`.
 
-## Bell game run (balls, 90 frames, ASan+LSan under xvfb) — 2026-10-21
+## Atoy game run (balls, 90 frames, ASan+LSan under xvfb) — 2026-10-21
 
 First run (post-Phase-3, pre-borrow-fix): heap-use-after-free in
 `ahoy_string_concat`, piece allocated by `ahoy_string_split_array`

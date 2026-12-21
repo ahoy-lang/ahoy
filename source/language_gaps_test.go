@@ -44,7 +44,7 @@ $
 }
 
 // Builder, binary I/O and captured-process helpers are language runtime,
-// not bell glue. Check they emit the ahoy_std_* implementations on demand.
+// not atoy glue. Check they emit the ahoy_std_* implementations on demand.
 func TestBuilderBytesAndExecBuiltinsEmit(t *testing.T) {
 	src := `program p
 

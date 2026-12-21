@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/bell_mem_check.sh — Bell game-loop + scene-load memory gate.
+# tools/bell_mem_check.sh — Atoy game-loop + scene-load memory gate.
 #
 # Regenerates the balls game C with the working-tree compiler, builds it
 # with AddressSanitizer, runs 90 frames headless (xvfb + DEMO_SHOT) and
@@ -20,7 +20,7 @@
 
 set -u
 AHOY="$(cd "$(dirname "$0")/.." && pwd)"
-BELL="$(cd "$AHOY/../bell" && pwd)"
+ATOY="$(cd "$AHOY/../atoy" && pwd)"
 WORK="${BELL_MEM_WORK:-/tmp/opencode/bellmem}"
 COMPILER="$WORK/ahoy-bin"
 GAME_C="$WORK/main.c"
@@ -28,27 +28,27 @@ GAME_BIN="$WORK/balls_asan"
 RUNLOG="$WORK/run.log"
 
 RL="$AHOY/repos/raylib/src"
-SDL="$BELL/repos/SDL3"
-B2="$BELL/repos/box2d/include"
-B3="$BELL/repos/box3d/include"
+SDL="$ATOY/repos/SDL3"
+B2="$ATOY/repos/box2d/include"
+B3="$ATOY/repos/box3d/include"
 
 mkdir -p "$WORK"
 echo "== build compiler =="
 (cd "$AHOY/source" && go build -o "$COMPILER" .) || exit 1
 echo "== generate game C =="
-(cd "$WORK" && "$COMPILER" -single-tu -f "$BELL/games/balls/main.ahoy" -D BACKEND_RAYLIB -D DEMO_SHOT) || exit 1
+(cd "$WORK" && "$COMPILER" -single-tu -f "$ATOY/games/balls/main.ahoy" -D BACKEND_RAYLIB -D DEMO_SHOT) || exit 1
 mv "$WORK/output/main.c" "$GAME_C" 2>/dev/null || cp "$WORK/output/main.c" "$GAME_C" || exit 1
 cp "$WORK/output/main.h" "$WORK/main.h" 2>/dev/null || true
 echo "== build ASan game =="
 gcc -g -fsanitize=address -o "$GAME_BIN" "$GAME_C" \
-  -I"$RL" -I"$SDL/include" -I"$B2" -I"$B3" -I"$BELL/engine" \
+  -I"$RL" -I"$SDL/include" -I"$B2" -I"$B3" -I"$ATOY/engine" \
   -DBACKEND_RAYLIB -DDEMO_SHOT \
   "$RL/libraylib.a" "$SDL/build/libSDL3.a" \
-  "$BELL/repos/box2d/lib/linux/libbox2d.a" \
-  "$BELL/repos/box3d/lib/linux/libbox3d.a" \
+  "$ATOY/repos/box2d/lib/linux/libbox2d.a" \
+  "$ATOY/repos/box3d/lib/linux/libbox3d.a" \
   -lGL -lm -lpthread -ldl -lrt -lX11 -lXext -lXrandr -lXcursor -lXi -lXinerama -lXxf86vm -lXfixes || exit 1
 echo "== run 90 frames headless =="
-(cd "$BELL" && timeout 100 xvfb-run -a "$GAME_BIN" > "$RUNLOG" 2>&1)
+(cd "$ATOY" && timeout 100 xvfb-run -a "$GAME_BIN" > "$RUNLOG" 2>&1)
 echo "== verdict =="
 if grep -q "heap-use-after-free\|double-free\|heap-buffer-overflow\|SEGV\|AddressSanitizer: .*error" "$RUNLOG"; then
   grep -E "ERROR|SUMMARY" "$RUNLOG" | head -5

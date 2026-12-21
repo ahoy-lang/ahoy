@@ -11,14 +11,14 @@ import (
 )
 
 // TestConvertStbTrueTypeDifferential converts the real stb_truetype.h
-// (bell's vendored copy) to Ahoy and checks font metrics + glyph
-// bitmap checksums against the C original on a bell TTF asset. This
+// (atoy's vendored copy) to Ahoy and checks font metrics + glyph
+// bitmap checksums against the C original on a atoy TTF asset. This
 // exercises the converter's hard tail beyond stb_image: binary
 // subdivision recursion (curve tessellators rewritten as explicit
 // stacks), self-referential structs, pointer-to-pointer traversal,
 // deep access chains, and general-form for/continue increments.
 //
-// Skipped when the bell checkout (header + font) is not present, and
+// Skipped when the atoy checkout (header + font) is not present, and
 // in -short mode (conversion + two gcc builds of a ~1MB TU).
 func TestConvertStbTrueTypeDifferential(t *testing.T) {
 	if testing.Short() {
@@ -28,8 +28,8 @@ func TestConvertStbTrueTypeDifferential(t *testing.T) {
 	hdrPath := ""
 	fontPath := ""
 	for _, cand := range []string{
-		filepath.Join("..", "..", "bell", "repos", "stb_truetype.h"),
-		filepath.Join("..", "bell", "repos", "stb_truetype.h"),
+		filepath.Join("..", "..", "atoy", "repos", "stb_truetype.h"),
+		filepath.Join("..", "atoy", "repos", "stb_truetype.h"),
 	} {
 		if _, err := os.Stat(cand); err == nil {
 			hdrPath, _ = filepath.Abs(cand)
@@ -37,8 +37,8 @@ func TestConvertStbTrueTypeDifferential(t *testing.T) {
 		}
 	}
 	for _, cand := range []string{
-		filepath.Join("..", "..", "bell", "assets", "fonts", "IBMPlexMono-Regular.ttf"),
-		filepath.Join("..", "bell", "assets", "fonts", "IBMPlexMono-Regular.ttf"),
+		filepath.Join("..", "..", "atoy", "assets", "fonts", "IBMPlexMono-Regular.ttf"),
+		filepath.Join("..", "atoy", "assets", "fonts", "IBMPlexMono-Regular.ttf"),
 	} {
 		if _, err := os.Stat(cand); err == nil {
 			fontPath, _ = filepath.Abs(cand)
@@ -46,7 +46,7 @@ func TestConvertStbTrueTypeDifferential(t *testing.T) {
 		}
 	}
 	if hdrPath == "" || fontPath == "" {
-		t.Skip("stb_truetype.h / bell font not found in this checkout")
+		t.Skip("stb_truetype.h / atoy font not found in this checkout")
 	}
 	incDir := filepath.Dir(hdrPath)
 	dir := t.TempDir()

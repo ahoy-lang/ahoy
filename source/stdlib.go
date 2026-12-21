@@ -704,7 +704,7 @@ AhoyArray* ahoy_stats_mode(AhoyArray* xs) {
 	"path_name":      {Name: "path_name", Category: "builtin", MethodName: "path_name", ReturnType: "string", Params: "path:string", Doc: "Final component: 'a/b/c' -> 'c'"},
 	"path_ends_with": {Name: "path_ends_with", Category: "builtin", MethodName: "path_ends_with", ReturnType: "bool", Params: "path:string, suffix:string", Doc: "Does the path end with the suffix (extension check)"},
 	// Filesystem: stat/dir/file syscalls behind bools and fresh strings.
-	// fs_list returns names only (parallel to bell's cached listing);
+	// fs_list returns names only (parallel to atoy's cached listing);
 	// join with the dir for full paths. Missing/unreadable inputs yield
 	// false, -1/0 or "" — never null.
 	"fs_exists":    {Name: "fs_exists", Category: "builtin", MethodName: "fs_exists", ReturnType: "bool", Params: "path:string", Doc: "Does the path exist (file or directory)"},
@@ -811,7 +811,7 @@ AhoyArray* ahoy_stats_mode(AhoyArray* xs) {
 	"cwd":          {Name: "cwd", Category: "builtin", MethodName: "cwd", ReturnType: "string", Params: "", Doc: "Current working directory; '' when unknown"},
 	"exe_dir":      {Name: "exe_dir", Category: "builtin", MethodName: "exe_dir", ReturnType: "string", Params: "", Doc: "Folder holding the running program; '' when unknown"},
 	// Processes: launch, poll, kill. Unix only — on Windows spawn
-	// returns -1 and the rest report false (a stub, like bell's glue).
+	// returns -1 and the rest report false (a stub, like atoy's glue).
 	"spawn_detached": {Name: "spawn_detached", Category: "builtin", MethodName: "spawn_detached", ReturnType: "int", Params: "cmd:string", Doc: "Runs cmd via sh detached; the child pid, or -1 (Unix only)"},
 	"pid_alive":      {Name: "pid_alive", Category: "builtin", MethodName: "pid_alive", ReturnType: "bool", Params: "pid:int", Doc: "Is the detached child still running (always false on Windows)"},
 	"proc_kill":      {Name: "proc_kill", Category: "builtin", MethodName: "proc_kill", ReturnType: "bool", Params: "pid:int", Doc: "Terminates the detached child and its group (false on Windows)"},

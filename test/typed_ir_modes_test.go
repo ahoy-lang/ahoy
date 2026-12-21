@@ -59,7 +59,7 @@ func TestTypedIRSeaBackendRuns(t *testing.T) {
 }
 
 // TestTypedIRReleaseDefineLowering covers the RELEASE-only `pool.stop()` path
-// that previously made `-typed-ir -release` fail on the Bell editor.
+// that previously made `-typed-ir -release` fail on the Atoy editor.
 func TestTypedIRReleaseDefineLowering(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "release_mode.ahoy")

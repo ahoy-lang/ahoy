@@ -48,7 +48,7 @@ func TestCallbackTypedefIsParsed(t *testing.T) {
 // A call split across two lines must not register its second line as a
 // declaration: the argument list used to become the callee's return type,
 // so every variable declared from that call carried the argument list as
-// its type (real case: a two-line fprintf in bell's perf sidecar poisoned
+// its type (real case: a two-line fprintf in atoy's perf sidecar poisoned
 // ahoy_vram_total_kb).
 func TestMultilineCallIsNotADeclaration(t *testing.T) {
 	dir := t.TempDir()

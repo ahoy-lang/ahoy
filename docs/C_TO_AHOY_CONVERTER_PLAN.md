@@ -2,7 +2,7 @@
 
 **Status:** Phases 0–4 implemented. Fourth session closed the
 stb_image tail end-to-end. Measured with the shipped binary:
-`bell/engine/glue.h` **full mode converted in place: 0 lint errors**,
+`atoy/engine/glue.h` **full mode converted in place: 0 lint errors**,
 5 skipped decls.
 `stb_image.h` (8000 lines, `-D STB_IMAGE_IMPLEMENTATION`): **0 lint
 errors**, 103 skipped/TODO; the generated C compiles clean with gcc
@@ -15,7 +15,7 @@ All suites green (pkg/source/test + mem_check PASS).
 
 Glue helpers adopted into the engine (fifth session): the ported
 bodies were hand-cleaned into idiomatic Ahoy in
-`bell/engine/glue_port.ahoy` — now `program ahoy_engine`, so every
+`atoy/engine/glue_port.ahoy` — now `program ahoy_engine`, so every
 directory import of the engine picks it up with no explicit import,
 and the C declarations/bodies are deleted from glue.h. The
 general-purpose pieces were promoted to the stdlib: `str_hash(s)`
@@ -742,7 +742,7 @@ what's needed to write the report.
    clean under `TestLinting` rules at warn level (it's the repo's
    no-new-warnings discipline, `MEMORY_OWNERSHIP.md` Diagnostics) —
    converter warnings live in the report, not in lifted lints.
-6. **Regression:** `go test ./...` in `pkg/`, `source/`, `test/`; Bell
+6. **Regression:** `go test ./...` in `pkg/`, `source/`, `test/`; Atoy
    mem check untouched (converter is additive; no codegen paths change
    except possibly the `sizeof` builtin under Phase 0's say-so).
 
@@ -1206,7 +1206,7 @@ mostly references to engine-only types).
     (path_ends_with, fs_read_text + prefix cap/trim, from_code
     append, prefix backspace); two semantics improve deliberately
     (codepoint append/backspace vs C byte ops — identical for the
-    ASCII bell actually passes; read_quiet returns a fresh string
+    ASCII atoy actually passes; read_quiet returns a fresh string
     instead of a shared static buffer). Files must carry
     `program ahoy_engine` to join directory-imported packages:
     headerless files are standalone and silently dropped by
@@ -1221,7 +1221,7 @@ mostly references to engine-only types).
     `ahoy_std_str_hash`, stdlib_cache reference list + version bump,
     typedir hint + c11 stub, std namespace). The ahoy_std_ prefix
     matters: the obvious helper name ahoy_str_hash would collide
-    with bell's (now deleted) static.
+    with atoy's (now deleted) static.
 
 43. **Raw C function pointers <-> function values**: assigning a raw
     pointer (dlsym/rlGetProcAddress result in intptr_t or a T* slot)
@@ -1351,7 +1351,7 @@ mostly references to engine-only types).
     `sum` no longer opens a block (sum-decl shape check).
     Verified end-to-end (checksum-exact vs C originals):
     stb_truetype (metrics + glyph bitmaps), qoi (encode+decode).
-    Tests: TestConvertStbTrueTypeDifferential (skips without bell),
+    Tests: TestConvertStbTrueTypeDifferential (skips without atoy),
     TestConvertArrayParamDecayDifferential,
     TestConvertDeepChainAssignDifferential,
     TestConvertForContinueDifferential,
@@ -1412,7 +1412,7 @@ mostly references to engine-only types).
     parameter spelling (qsort comparators); named-user-fn wraps at
     call args gated to Ahoy-defined callees; pointer-valued return
     branch no longer shadows string-access strdup promotion
-    (bell editor crash: borrowed static string freed at caller
+    (atoy editor crash: borrowed static string freed at caller
     scope exit — latent since session 6, exposed when
     heapArrayOwnsStrings registration stopped masking it).
     `printf`/`puts` join the checker passthrough list. Verified
@@ -1459,7 +1459,7 @@ mostly references to engine-only types).
     callees needing packed copy-back (qsort on slot arrays).
     PIC decode is covered in the stb_image differential.
 52. meshoptimizer v0.22 scoped conversion (indexgenerator +
-    vcacheoptimizer): bell vendors declarations only, so the TU is
+    vcacheoptimizer): atoy vendors declarations only, so the TU is
     vendored lowered (source/testdata/meshoptimizer_lowered.cpp via
     meshoptimizer_lower.py): allocator -> malloc/free, hasher
     methods -> free functions, hashLookup<T,Hash> and

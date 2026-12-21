@@ -52,7 +52,7 @@ func init() {
 		"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
 		"fs_read_text", "fs_read_bytes", "fs_write_bytes",
 		"bytes_to_string", "string_to_bytes",
-		// FNV-1a string hash (masked positive); promoted from bell glue.h
+		// FNV-1a string hash (masked positive); promoted from atoy glue.h
 		"str_hash",
 		"exec_capture", "shell_quote", "clipboard_set",
 		"env_get",

@@ -202,7 +202,7 @@ func findCompiler(releaseMode bool, debugMode bool, executablePath string) (stri
 	// Linux systems ships a libtcc1.a that lacks __va_start, while the
 	// generated arena/f-string helpers are variadic: every `-r` build then
 	// fails at link with "undefined symbol '__va_start'" (this is what
-	// broke `bell/run.sh editor`). A system tcc is also usually newer. The
+	// broke `atoy/run.sh editor`). A system tcc is also usually newer. The
 	// embedded copy stays as the fallback for machines without one.
 	var tccPath string
 	var tccArgs []string
@@ -675,8 +675,8 @@ func raylibStaticLinkArg(raylibPath string) (arg string, extraLibPath bool) {
 }
 
 // sdlRootFromImport returns the SDL3 source root for an import path shaped
-// like .../SDL3/include/SDL3/<Module>.h (which is how bell vendors it), or
-// "" when the import isn't an SDL3 header. Bell imports SDL3 per-module
+// like .../SDL3/include/SDL3/<Module>.h (which is how atoy vendors it), or
+// "" when the import isn't an SDL3 header. Atoy imports SDL3 per-module
 // headers because the C parser does not follow the umbrella SDL.h's
 // angle-bracket includes.
 func sdlRootFromImport(importPath string) string {
@@ -729,7 +729,7 @@ func absFromFile(fromFile, importVal string) string {
 // detectSDL reports whether any file in the main package or its resolved
 // imports (directory imports included) pulls an SDL3 module header shaped
 // .../SDL3/include/SDL3/<Module>.h, plus the SDL3 root for sdlLinkArgs.
-// pkg.Files alone misses directory imports (e.g. bell's engine/), whose
+// pkg.Files alone misses directory imports (e.g. atoy's engine/), whose
 // backend files carry the SDL import.
 func detectSDL(pkg *Package, imports map[string]*Package) (bool, string) {
 	for _, file := range pkg.Files {
@@ -782,11 +782,11 @@ func sdlLinkArgs(sdlRoot string) []string {
 
 // box2dRootFromImport returns the Box2D vendor root for an import path shaped
 // like .../box2d/phys2d_abi.h or .../box2d/include/box2d/<Header>.h (which is
-// how bell vendors it: gcc-prebuilt libbox2d.a + headers under
-// bell/repos/box2d, Task 5), or "" when the import isn't a Box2D header.
+// how atoy vendors it: gcc-prebuilt libbox2d.a + headers under
+// atoy/repos/box2d, Task 5), or "" when the import isn't a Box2D header.
 // Ahoy code imports the parser-safe phys2d_abi.h, never the real Box2D
 // headers (their macro/type surface is not parser-safe); the C side of the
-// bridge in bell/engine/glue.h includes the real headers directly.
+// bridge in atoy/engine/glue.h includes the real headers directly.
 func box2dRootFromImport(importPath string) string {
 	if !strings.HasSuffix(importPath, ".h") {
 		return ""
@@ -799,7 +799,7 @@ func box2dRootFromImport(importPath string) string {
 
 // box2dRootFromContent finds a Box2D header import in raw file source. Same
 // line-based fallback as sdlRootFromContent: the AST scan misses imports
-// from directory-pulled engine files (e.g. bell's engine/physics2d.ahoy).
+// from directory-pulled engine files (e.g. atoy's engine/physics2d.ahoy).
 func box2dRootFromContent(content string) string {
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
@@ -885,7 +885,7 @@ func box2dStaticArchive(box2dRoot, target string) string {
 // for a Box2D vendor root and build target. The archive is passed by path
 // so the linker cannot pick a stray shared build; a native build without a
 // staged archive still falls back to -lbox2d. Cross targets with no archive
-// (windows/web are staged in bell/repos/box2d/lib, other targets may not
+// (windows/web are staged in atoy/repos/box2d/lib, other targets may not
 // be) get -DBELL_NO_PHYSICS so engine/glue_physics2d.h compiles the same
 // stubbed ABI instead of failing at link.
 func box2dLinkArgs(box2dRoot, target string) []string {
@@ -906,11 +906,11 @@ func box2dLinkArgs(box2dRoot, target string) []string {
 
 // box3dRootFromImport returns the box3d vendor root for an import path shaped
 // like .../box3d/phys3d_abi.h or .../box3d/include/box3d/<Header>.h (which is
-// how bell vendors it: gcc-prebuilt libbox3d.a + headers under
-// bell/repos/box3d, Task 7), or "" when the import isn't a box3d header.
+// how atoy vendors it: gcc-prebuilt libbox3d.a + headers under
+// atoy/repos/box3d, Task 7), or "" when the import isn't a box3d header.
 // Ahoy code imports the parser-safe phys3d_abi.h, never the real box3d
 // headers (their macro/type surface is not parser-safe); the C side of the
-// bridge in bell/engine/glue.h includes the real headers directly.
+// bridge in atoy/engine/glue.h includes the real headers directly.
 func box3dRootFromImport(importPath string) string {
 	if !strings.HasSuffix(importPath, ".h") {
 		return ""
@@ -923,7 +923,7 @@ func box3dRootFromImport(importPath string) string {
 
 // box3dRootFromContent finds a box3d header import in raw file source. Same
 // line-based fallback as sdlRootFromContent: the AST scan misses imports
-// from directory-pulled engine files (e.g. bell's engine/physics3d.ahoy).
+// from directory-pulled engine files (e.g. atoy's engine/physics3d.ahoy).
 func box3dRootFromContent(content string) string {
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
@@ -1324,7 +1324,7 @@ func buildForTarget(target *CrossCompileTarget, cFiles []string, baseName, sourc
 			if _, err := os.Stat(sdlAndroid); err == nil {
 				addLink(sdlAndroid)
 			} else {
-				return fmt.Errorf("android build requires %s (stage bell/libs/android/arm64-v8a/libSDL3.so)", sdlAndroid)
+				return fmt.Errorf("android build requires %s (stage atoy/libs/android/arm64-v8a/libSDL3.so)", sdlAndroid)
 			}
 		}
 	}
@@ -1389,7 +1389,7 @@ extern int main();
 extern const char *SDL_GetAndroidInternalStoragePath(void);
 
 /* raylib's Android rcore.o defines __wrap_fopen and needs its real
- * counterpart. Bell's own fopen calls are not wrapped on the SDL path. */
+ * counterpart. Atoy's own fopen calls are not wrapped on the SDL path. */
 FILE *__real_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 
 /* bionic has no glibc backtrace; the crash reporter becomes a no-op. */
@@ -1759,7 +1759,7 @@ func main() {
 	fstringLegacyFlag := flag.Bool("fstring-legacy", false, "Use legacy static f-string buffers")
 	noSemanticsFlag := flag.Bool("no_semantics", false, "Skip semantic validation (type errors, undeclared names, duplicate definitions)")
 	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
-	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Bell runs")
+	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Atoy runs")
 	fastFlag := flag.Bool("fast", false, "Disable runtime array bounds checks (opt-in: only for programs proven in-bounds; violations become silent memory bugs)")
 	checkedArithFlag := flag.Bool("checked-arith", false, "Trap int overflow and division by zero at runtime (debug safety option)")
 	noCrashLinesFlag := flag.Bool("no-crash-lines", false, "Disable volatile crash-location stores (keeps bounds checks and #line diagnostics)")
@@ -2720,7 +2720,7 @@ func main() {
 	baseName := filepath.Base(sourceFile)
 	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
 	if *outputNameFlag != "" {
-		// Explicit executable name (bell/run.sh passes -o bell for the
+		// Explicit executable name (atoy/run.sh passes -o atoy for the
 		// editor and -o <game> for games so the process lists under a
 		// recognizable name instead of output/main). TU files keep their
 		// main_* names; only the executable (and primary C file) rename.
@@ -2742,7 +2742,7 @@ func main() {
 	}
 
 	// The intermediate C file is per target: the same program can be built
-	// for several targets (bell's export runs them in parallel) and a
+	// for several targets (atoy's export runs them in parallel) and a
 	// shared output/main.c would be overwritten while another build
 	// compiles it.
 	cSuffix := ""
@@ -3995,7 +3995,7 @@ func dedupeDiagnostics(diagnostics []ahoy.ParseError) []ahoy.ParseError {
 
 // printDiagnostics writes diagnostics as file:line:column with the offending
 // source line and a caret, and returns how many of them are fatal. Warnings are
-// reported but never fail a build (-quiet suppresses them for clean Bell runs).
+// reported but never fail a build (-quiet suppresses them for clean Atoy runs).
 func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) (fatal int) {
 	if len(diagnostics) == 0 {
 		return 0
@@ -4101,7 +4101,7 @@ func showHelp() {
 	fmt.Println("  -lint         Check for errors without compiling")
 	fmt.Println("  -no_semantics Skip semantic validation (types, undeclared names, duplicates)")
 	fmt.Println("  -strict=false Disable the strict lint tier (array-type contradictions, division by zero)")
-	fmt.Println("  -quiet        Suppress warnings (errors still fail); for clean Bell runs")
+	fmt.Println("  -quiet        Suppress warnings (errors still fail); for clean Atoy runs")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
@@ -4382,7 +4382,7 @@ func handleColdReload(sourceFile string, absPath string, typedIR bool, defines [
 }
 
 // collectHotWatchDirs walks sourceFile and every .ahoy import it reaches,
-// recording each directory in dirs. Directory imports (bell's `../../engine`)
+// recording each directory in dirs. Directory imports (atoy's `../../engine`)
 // expand to all .ahoy files in that directory, and relative imports resolve
 // against the importing file. Headers and generated output are skipped.
 func collectHotWatchDirs(path string, dirs map[string]bool, seen map[string]bool) {

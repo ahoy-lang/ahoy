@@ -161,7 +161,7 @@ falls through and needs its tail return.
 ### 7. Unique-Name Scene Access (`%name`)
 
 Inside a program that has a scene array called `nodes` in scope (the
-bell engine convention), `%name` reads the first node with that name
+atoy engine convention), `%name` reads the first node with that name
 — Godot's `%UniqueName` without the `$` path syntax:
 
 ```python
@@ -171,7 +171,7 @@ heal_node|nodes, %player|
 
 It desugars to `node_unique(nodes, "name")` (an integer node id, so it
 composes with every `node_*` helper and with `nodes[%x]` reads), which
-means the bell engine import must provide `node_unique` and a variable
+means the atoy engine import must provide `node_unique` and a variable
 called `nodes` must be visible, or the checker reports exactly that.
 `%` glued to an identifier only parses where a unary expression can
 start, so `a % b`, `x % 2` and `a %- 1` keep parsing as modulo. Keep

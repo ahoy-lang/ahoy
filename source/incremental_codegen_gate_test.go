@@ -13,7 +13,7 @@ import (
 )
 
 // Self-contained stand-in for the multi-file editor program. The editor
-// fixture used by TestEditorCodegenBudget lives in the separate bell checkout,
+// fixture used by TestEditorCodegenBudget lives in the separate atoy checkout,
 // so CI skips that test. This fixture is generated in a temp dir and exercises
 // the same lower-cache / optimize / per-function-C-cache path on every build,
 // which lets CI catch a regression in incremental codegen.

@@ -54,7 +54,7 @@ typedef struct {
   `from` call, with one plain function pointer per method.
 - `env` is the receiver pointer. The table borrows the receiver; it does not
   copy or own it.
-- The value is two words regardless of the method count. Bell's 123-method
+- The value is two words regardless of the method count. Atoy's 123-method
   `Renderer` table is 16 bytes, not 123 callback pairs.
 - Calls go through `vt->method(env, ...)`. Every call is dynamic; contracts
   are not a generic/static-dispatch mechanism.

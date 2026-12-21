@@ -1468,7 +1468,7 @@ func TestTypedIRStringArrayParityWithCodegen(t *testing.T) {
 	source := "parity_str.ahoy"
 	src := `program parity_str
 @ main || do
-	words: array[string] = ["ahoy", "bell"]
+	words: array[string] = ["ahoy", "atoy"]
 	print(words)
 	words.push("typed")
 	print(words)
@@ -1481,7 +1481,7 @@ $
 	}
 	legacy := runBackend(t, dir, source, "legacy_str", false)
 	typed := runBackend(t, dir, source, "typed_str", true)
-	want := "[\"ahoy\", \"bell\"]\n[\"ahoy\", \"bell\", \"typed\"]\nir\n"
+	want := "[\"ahoy\", \"atoy\"]\n[\"ahoy\", \"atoy\", \"typed\"]\nir\n"
 	if legacy != want {
 		t.Fatalf("legacy string-array output changed: got %q, want %q", legacy, want)
 	}

@@ -9,7 +9,7 @@ import (
 
 // Explicit early disposal: free|s| on a tracked string local must emit
 // exactly one free, null the slot, and suppress the scope-exit free.
-// (Bell live-sync discard path: live_text is owned on every path and the
+// (Atoy live-sync discard path: live_text is owned on every path and the
 // element store duplicates into the array, so the original must be
 // released exactly once.)
 func TestExplicitFreeDisposesOnce(t *testing.T) {

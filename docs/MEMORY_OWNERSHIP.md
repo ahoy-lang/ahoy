@@ -14,7 +14,7 @@ bounded leak, never a dangling reference.
 
 This replaces the per-value ownership idea that ARC proved unworkable
 for Ahoy (`ARC_IMPLEMENTATION.md`): structs are copied by value
-(`cur: nodes[i]` … `nodes[id] = cur` throughout Bell), so a refcount
+(`cur: nodes[i]` … `nodes[id] = cur` throughout Atoy), so a refcount
 field on the value is incoherent. Ownership lives at the **region**,
 not the value.
 
@@ -119,7 +119,7 @@ blocks (38.6KB) to 2,201 allocs / 2,201 frees, 0 in use.
 
 ## Non-goals (explicit)
 
-- Compiler-managed slab/SoA: that is engine design (Bell), not language
+- Compiler-managed slab/SoA: that is engine design (Atoy), not language
   codegen. Slabs live *inside* the scene arena; the compiler never
   rewrites struct layout (C interop, hot reload, debuggability).
 - `move` / copy-on-write / per-element ownership metadata: performance

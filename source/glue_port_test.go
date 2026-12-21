@@ -11,7 +11,7 @@ import (
 )
 
 // TestGluePortDifferential proves the glue helpers in
-// bell/engine/glue_port.ahoy behave identically to the C bodies they
+// atoy/engine/glue_port.ahoy behave identically to the C bodies they
 // replaced in glue.h (copied verbatim below). The port is idiomatic
 // Ahoy now: part of `program ahoy_engine` (picked up by directory
 // imports, no explicit import), built on stdlib primitives
@@ -143,11 +143,11 @@ $
 `
 
 func TestGluePortDifferential(t *testing.T) {
-	// Locate the port file (bell/engine/glue_port.ahoy).
+	// Locate the port file (atoy/engine/glue_port.ahoy).
 	var portPath string
 	for _, cand := range []string{
-		"../bell/engine/glue_port.ahoy",
-		"../../bell/engine/glue_port.ahoy",
+		"../atoy/engine/glue_port.ahoy",
+		"../../atoy/engine/glue_port.ahoy",
 	} {
 		if _, err := os.Stat(cand); err == nil {
 			portPath = cand

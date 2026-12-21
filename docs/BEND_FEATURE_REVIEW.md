@@ -241,7 +241,7 @@ seed, pass it in explicitly.
 
 This is good architecture regardless of verification: it gives you replay,
 netcode, save/load, unit tests, and the ability to run the rules headlessly.
-Bell already has a fixed-step world step and deterministic seeds; the work is
+Atoy already has a fixed-step world step and deterministic seeds; the work is
 to formalize the pure core instead of letting rules leak into draw code.
 
 Bend's game demos are built this way (`Pong.event`/`Pong.step` are pure
@@ -492,10 +492,10 @@ gpu each i in 0..n:
 $
 ```
 
-**Backend order.** Bell already has an SDL3/SDL_GPU backend (Vulkan/Metal/
+**Backend order.** Atoy already has an SDL3/SDL_GPU backend (Vulkan/Metal/
 D3D12) and a raylib/OpenGL backend. SDL_GPU has compute pipelines
 (`SDL_CreateGPUComputePipeline`, `SDL_DispatchGPUCompute`) and is the natural
-first target. GLSL compute → SPIR-V via `glslc` fits Bell's existing shader
+first target. GLSL compute → SPIR-V via `glslc` fits Atoy's existing shader
 pipeline; Metal/D3D12 can come later through SDL_GPU's shader formats. On
 raylib/GL, fall back to a CPU implementation (`parloop`).
 
@@ -520,7 +520,7 @@ logic that must be deterministic for replay/netcode. If gameplay needs it, use
 fixed-point or integer kernels.
 
 **Hot reload.** Shader compilation is the new `tcc`-speed risk. Compile compute
-shaders to a sidecar cache (Bell already does this for `.shader`), watch the
+shaders to a sidecar cache (Atoy already does this for `.shader`), watch the
 source, and rebuild only on change. Keep `gpu` optional so normal builds stay
 at ~65 ms.
 
@@ -528,13 +528,13 @@ at ~65 ms.
 
 Good candidates (uniform, data-parallel):
 
-- particles (Bell already does vertex-shader particles; compute can add
+- particles (Atoy already does vertex-shader particles; compute can add
   collision/forces),
 - boids/flocking, flow fields, swarm steering,
 - cellular automata, terrain erosion, procedural textures,
 - tilemap visibility/light culling, frustum culling,
 - post-processing, bloom, SSAO, tonemapping (already shader-based),
-- skinning/animation (already GPU in Bell).
+- skinning/animation (already GPU in Atoy).
 
 Poor candidates (divergent/branchy):
 
@@ -566,7 +566,7 @@ whole-language GPU problem; Ahoy should solve a smaller problem.
 
 ### 4.5 Prototype before product
 
-1. **Hand-write one compute shader** for a real Bell workload (boids or a flow
+1. **Hand-write one compute shader** for a real Atoy workload (boids or a flow
    field) and wire it through SDL_GPU. Measure against `parloop` on the same
    scene. 2–4 weeks.
 2. If it wins by ≥2× on a uniform workload and shader compilation is
@@ -686,7 +686,7 @@ small team.
 
 ### Phase 0 — Laws as a library (2–4 weeks)
 
-- Write `game_model.ahoy` for one Bell demo: pure rules over `Board`, `Move`,
+- Write `game_model.ahoy` for one Atoy demo: pure rules over `Board`, `Move`,
   inventory, save/load. No raylib, no floats where avoidable.
 - Write `laws.ahoy` as an ordinary Ahoy program: generators, replay, checks,
   exit code.
@@ -695,7 +695,7 @@ small team.
 - Add a CI job.
 
 **Success:** catches a known bug (e.g. wrap-around win) with a minimal trace;
-runs in <5 s; no false positives on 3 Bell demos. If this is not useful, stop.
+runs in <5 s; no false positives on 3 Atoy demos. If this is not useful, stop.
 
 ### Phase 1 — Model checking (2–4 months)
 
@@ -717,7 +717,7 @@ in seconds; reports a shortest trace.
 
 **Success:** `gpu f(a, a)` is rejected; array/dict/string/FFI rejected in
 pure/GPU contexts; index/range checks catch a real OOB without false positives
-on Bell.
+on Atoy.
 
 ### Phase 3 — GPU kernel prototype (2–4 week spike, then 3–6 months)
 
@@ -778,7 +778,7 @@ Bend:
   `demos/proof_insertion_sort/*`, `demos/pure_par_sum/*`.
 - Bend `WONTFIX.txt` — design choices and capacity limits.
 
-Ahoy / Bell:
+Ahoy / Atoy:
 
 - `docs/SPEC_CORE.md` — ownership, arrays, buffers, `checkfree`/index-type
   future work.
@@ -790,7 +790,7 @@ Ahoy / Bell:
 - `docs/BUILTINS.md` — `buffer[f32]`/`buffer[int]`, predicates, math.
 - `README.md` — task model, `jobs`/`parloop`, GPU/GL main-thread rule, type
   system.
-- `bell/README.md` — SDL3/SDL_GPU backend, GPU particles, shaders, fixed-step
+- `atoy/README.md` — SDL3/SDL_GPU backend, GPU particles, shaders, fixed-step
   demos.
-- Bell sources — `engine/glue_shaders.h`, `engine/sdl_3d.h`,
+- Atoy sources — `engine/glue_shaders.h`, `engine/sdl_3d.h`,
   `engine/scene_loop.ahoy`, `engine/swarm_update.ahoy`.

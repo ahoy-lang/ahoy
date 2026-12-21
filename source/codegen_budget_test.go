@@ -8,7 +8,7 @@ import (
 	"ahoy/source/internal/typedir"
 )
 
-// Performance guard for the 28-file Bell editor codegen path. Thresholds are
+// Performance guard for the 28-file Atoy editor codegen path. Thresholds are
 // deliberately generous (roughly 2-3x the observed baseline) so a loaded CI
 // machine does not produce false failures, while a real regression such as
 // adding an O(n^2) pass is still caught.

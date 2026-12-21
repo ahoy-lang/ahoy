@@ -105,7 +105,7 @@ func (c *checker) safetyTrackMove(dst string, rhs *ASTNode) {
 		return
 	}
 	// Borrowed params are aliases, not moves: `b: path` where path is a param
-	// must not kill `path` (Bell aliases params freely; codegen dups soundly).
+	// must not kill `path` (Atoy aliases params freely; codegen dups soundly).
 	if c.safetyBorrowedParam(src) {
 		return
 	}

@@ -359,7 +359,7 @@ $
 	}
 }
 
-// The Bell accumulator shape: rebuild a string in a loop, then return an
+// The Atoy accumulator shape: rebuild a string in a loop, then return an
 // owned copy. No moved-value warning should fire anywhere here.
 func TestSafetyAccumulatorReturnDupeIsClean(t *testing.T) {
 	src := `@ history_fit |text:string| string do

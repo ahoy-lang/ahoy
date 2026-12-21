@@ -32,9 +32,9 @@ $
 	? empty-string guard picks the title
 	sdl: true
 	guard sdl else return $
-	title: "bell editor (sdl)"
+	title: "atoy editor (sdl)"
 	print(title)
-	expected.push("bell editor (sdl)")
+	expected.push("atoy editor (sdl)")
 
 	? guard inside a loop: skip without nesting
 	total: 0

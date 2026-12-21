@@ -556,7 +556,7 @@ $
 }
 
 // TestLintSeesDirectoryImports mirrors the -lint whole-program pass: a main
-// file importing a directory (the bell engine layout) must resolve the
+// file importing a directory (the atoy engine layout) must resolve the
 // imported names instead of reporting every engine call as undefined.
 func TestLintSeesDirectoryImports(t *testing.T) {
 	dir := t.TempDir()
@@ -1356,7 +1356,7 @@ func TestWordOperatorsWereRemoved(t *testing.T) {
 // TestLintMethodsAcrossFiles covers a multi-file package where a method (and a
 // function-valued field call) is declared away from the struct that owns it.
 // The checker runs per file, so the whole-program pass has to seed every file
-// with the sibling files' struct tables. This is the shape the bell engine
+// with the sibling files' struct tables. This is the shape the atoy engine
 // uses after core.ahoy was split into nodes/transform/scene_loop files.
 func TestLintMethodsAcrossFiles(t *testing.T) {
 	dir := t.TempDir()

@@ -7,7 +7,7 @@ echo "Building Ahoy compiler..."
 # CPU (and on arm64 and other architectures as usual). If you only ever run
 # the compiler on this machine you can opt into GOAMD64=v3 (AVX2) yourself:
 #   GOAMD64=v3 ./build.sh
-# It measured ~2% faster on the Bell editor build, but the binary then needs
+# It measured ~2% faster on the Atoy editor build, but the binary then needs
 # AVX2, so it is not the default.
 if ! (cd source && go build -o ../ahoy-bin . && cp ../ahoy-bin ../test/ahoy-bin); then
     echo "✗ Build failed"

@@ -29,7 +29,7 @@ ahoy -f program.ahoy -typed-ir -typed-ir-backend=llvm-ir -r
 `-typed-ir` can be combined with `-sea`, `-hotreload`, and `-coldreload`: all
 three consume the typed backend's C11 translation unit. The `llvm-ir` backend
 cannot use those modes because it emits no C. Very large C-import-heavy
-programs (such as the full Bell editor) may still exceed what the sea
+programs (such as the full Atoy editor) may still exceed what the sea
 compiler's C parser accepts; the default TCC/GCC path remains the reference.
 
 It fully supports `-cache`: unchanged builds can reuse parsed
@@ -43,7 +43,7 @@ under a key made only from source/header contents, defines, compiler identity
 and an IR schema version. When codegen flags such as `-debug-info` or `-fast`
 change but the sources do not, the generated-C cache misses while the IR cache
 hits: the compiler skips parse/lint/lower/optimize and only re-emits C. On the
-28-file Bell editor this measured **305.7 ms** cold, **192.6 ms** with a reused
+28-file Atoy editor this measured **305.7 ms** cold, **192.6 ms** with a reused
 IR and re-emitted C, and **20.3 ms** on a full generated-C cache hit.
 
 A third layer caches generated C **per translation unit** under
@@ -115,7 +115,7 @@ register its name in `internal/typedir/backend.go`.
 - **Predictable generated output:** switch-expression captures and support-type
   emission are deterministic, making generated C suitable for content-addressed
   build tools.
-- **Whole-program evidence:** the complete 28-file Bell editor compiles, links,
+- **Whole-program evidence:** the complete 28-file Atoy editor compiles, links,
   and runs through typed IR with the same `DEMO_SHOT` output as legacy codegen.
 - **Warm-build parity:** `-typed-ir -cache -r` reuses an unchanged executable,
   skipping the frontend and C compiler just like the default backend.
@@ -192,7 +192,7 @@ The initial backend supports self-contained scalar programs:
   globals and helper definitions are emitted, supplies stdlib shims
   (`fs_*`, `path_*`, `sb_*`, `clock_*`, `clamp`, `format`, ...), pool allocators
   (`ahoy_alloc_<Struct>`), and maps Ahoy builtins to their C names (e.g.
-  `draw_circle` → `DrawCircle`). The full Bell editor compiles, links and runs
+  `draw_circle` → `DrawCircle`). The full Atoy editor compiles, links and runs
   through `-typed-ir`; with `-D DEMO_SHOT` its output matches the legacy
   backend (`preview target 1100 x 640`, `editor closed after 40 frames`).
 - Function values (`fn|...| -> ...`) are emitted as C11 function-pointer
@@ -269,7 +269,7 @@ Unsupported typed-IR syntax fails with a source-positioned
 
 ## Performance and caching
 
-The same Bell-editor benchmark exercises both backends without parsing, linting,
+The same Atoy-editor benchmark exercises both backends without parsing, linting,
 or C compilation:
 
 ```bash
@@ -286,7 +286,7 @@ Representative results on the development machine:
 
 Typed IR is not claimed to win every cold-codegen benchmark; its advantages are
 strict portability, an explicit verified IR boundary, deterministic output, and
-full Bell-editor parity. On the full editor, final cold compile-to-binary runs
+full Atoy-editor parity. On the full editor, final cold compile-to-binary runs
 were about **748 ms** for typed IR versus **553 ms** for legacy. Warm builds
 close the practical latency gap: a cold `-typed-ir -cache -emit-c` run took about
 **0.43 s**, a generated-C cache hit **0.20 s**, and `-typed-ir -cache -r`
@@ -400,7 +400,7 @@ generated 12-file / 373-function fixture is built cold, edited with a one-line
 comment change, then rebuilt. The test requires hundreds of lower- and
 emit-cache hits, byte-identical C against a full uncached rebuild, and a
 generous absolute time budget. It is self-contained, so unlike the
-`bell`-dependent `TestEditorCodegenBudget` it runs in CI.
+`atoy`-dependent `TestEditorCodegenBudget` it runs in CI.
 
 ## Performance gates
 

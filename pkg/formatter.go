@@ -1310,7 +1310,7 @@ func assignIndent(lines []*fLine) {
 	// lastClosed remembers the block popped by the previous `$`. A branch
 	// line immediately after it (allowing blank/comment lines) may continue
 	// that same if/elif or when/else chain instead of belonging to an outer
-	// construct. This matters for the per-branch `$` spelling used by Bell:
+	// construct. This matters for the per-branch `$` spelling used by Atoy:
 	//
 	//   elif cond then
 	//     body

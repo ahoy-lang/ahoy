@@ -353,7 +353,7 @@ func (gen *CodeGenerator) takeFuncCapture(file string) *funcCode {
 func generateProgramParallel(gen *CodeGenerator, ast *ahoy.ASTNode) {
 	workers := runtime.GOMAXPROCS(0)
 	// Cloning the pre-pass state grows linearly with workers; measured
-	// 8–12 workers are the sweet spot for the Bell editor on a 12-core CPU.
+	// 8–12 workers are the sweet spot for the Atoy editor on a 12-core CPU.
 	if workers > 8 {
 		workers = 8
 	}

@@ -1,7 +1,7 @@
 # Ahoy core spec (scoped): memory, arrays, lifetimes
 
 *2026-10-22. The smallest normative slice that lets us reason about
-Bell crashes without reading codegen. Companion to
+Atoy crashes without reading codegen. Companion to
 `docs/MEMORY_MODEL.md` (user-facing) and `docs/MEMORY_OWNERSHIP.md`
 (compiler-side). Nothing here changes behavior; it writes down what
 the compiler already does, so future features (pass checks, buffer[T],
@@ -100,7 +100,7 @@ proves it fresh); proofs never cross a conditional arm, loop body,
 switch arm or lambda boundary.
 Dereferencing (`^p`) a possibly-null name warns; a proven name is
 clean. Member reads through a pointer (`h.ext.a`) are deliberately
-unchecked: Bell allocates every component in `node_make`, so a
+unchecked: Atoy allocates every component in `node_make`, so a
 general rule would be all false positives there.
 
 ## 5. What is explicitly not promised (yet)

@@ -6,7 +6,7 @@ import (
 )
 
 // TestPoolStopMethod checks that pool.stop() lowers to the C11 job runtime and
-// remains valid after optimization (the RELEASE-only Bell code path uses it).
+// remains valid after optimization (the RELEASE-only Atoy code path uses it).
 func TestPoolStopMethod(t *testing.T) {
 	src := `program poolstop
 

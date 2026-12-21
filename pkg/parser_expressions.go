@@ -2182,7 +2182,7 @@ func (p *Parser) parseUnaryExpression() *ASTNode {
 			Children: []*ASTNode{expr},
 		})
 	}
-	// `%name` is unique-name scene access (bell): a bare `%` stays the
+	// `%name` is unique-name scene access (atoy): a bare `%` stays the
 	// modulo operator, which the binary layer owns. `%` glued to an
 	// identifier (`%player`, also `%player` after `(`/`,`/`|`/newline) can
 	// only appear where a unary expression starts, so there is no

@@ -79,7 +79,7 @@ func codegenCacheDir(program string) string {
 }
 
 // codegenCacheKeyDir keeps one directory per fingerprint, so alternating
-// debug configurations (for example Bell's shot vs play defines, or a normal
+// debug configurations (for example Atoy's shot vs play defines, or a normal
 // compiler vs a race build) do not evict each other's generated C.
 func codegenCacheKeyDir(program, key string) string {
 	return filepath.Join(codegenCacheDir(program), key)

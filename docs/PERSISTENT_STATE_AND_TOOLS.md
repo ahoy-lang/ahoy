@@ -1,6 +1,6 @@
 # Persistent state, builders and low-level tool builtins
 
-This page covers the language support added while splitting the Bell engine.
+This page covers the language support added while splitting the Atoy engine.
 These builtins are part of the standard runtime (`source/stdlib.go`), so they
 do not require a project C header.
 
@@ -133,8 +133,8 @@ clipboard_set("copied text")
 When raylib or SDL is linked, the builtin uses its clipboard API. Otherwise it
 falls back to `clip` (Windows), `pbcopy` (macOS), `wl-copy`, `xclip` or `xsel`.
 
-## Retired C headers in Bell
+## Retired C headers in Atoy
 
-With the features above, these headers were deleted from `bell/engine`:
+With the features above, these headers were deleted from `atoy/engine`:
 `tileb64.h`, `text_util.h`, `xform.h`, `fidx.h`, `sidx.h`, `texstate.h`,
 `perf.h`, and `tools/gdfile.h` (the transpiler now uses the same builtins).

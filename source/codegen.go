@@ -925,7 +925,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("int ahoy_bool_test(_Bool value);\n\n")
 	// Arena globals (defined in main.c).
 	gen.header.WriteString("typedef struct AhoyArena AhoyArena;\n")
-	// tcc (the embedded backend used by `ahoy -r` / bell/run.sh) implements
+	// tcc (the embedded backend used by `ahoy -r` / atoy/run.sh) implements
 	// neither _Thread_local nor __thread, and its preprocessor reports a C99
 	// __STDC_VERSION__ so the generic fallback used to emit __thread and fail.
 	// Give tcc an empty qualifier: its builds were single-threaded before the
@@ -2264,7 +2264,7 @@ void ahoy_fatal_exit_at(const char* file, int line) {
 }
 
 /* Bounds failures used to be expanded as six fprintf calls per access site
- * (6.5k of them in the Bell editor, ~2.5 MB of generated C). One call keeps
+ * (6.5k of them in the Atoy editor, ~2.5 MB of generated C). One call keeps
  * the same report while making the generated C dramatically smaller. */
 void ahoy_bounds_fail(const char* file, int line, const char* message, const char* label, const char* name, intptr_t idx, size_t len) {
     fprintf(stderr, "RUNTIME ERROR: %s\n", message);
@@ -4306,7 +4306,7 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	// `__ahoy_line` must be fresh for every statement; file/function only
 	// change at file boundaries or after a call entered another function.
 	// Emitting all three every statement was ~27k extra assignments (3 MB of
-	// generated C) in the Bell editor.
+	// generated C) in the Atoy editor.
 	needFile := gen.crashLocDirty || display != gen.lastCrashFile
 	needFunc := gen.currentAhoyFunction != "" &&
 		(gen.crashLocDirty || gen.currentAhoyFunction != gen.lastCrashFunc)
@@ -10838,7 +10838,7 @@ func (gen *CodeGenerator) structFieldIsString(typeName, fieldName string) bool {
 // ownPushedStructLiteralFields marks every explicitly-set string field of a
 // struct literal pushed into an array as owned, returning the previous
 // pending set for the caller to restore after emission. Array teardown
-// deep-frees struct string fields unconditionally ("Bell discipline":
+// deep-frees struct string fields unconditionally ("Atoy discipline":
 // non-empty fields are heap), so borrowed sources (literals, parameters,
 // borrowed reads, C calls) must be duplicated here. emitStringCopy is safe
 // for every source class: ephemeral owned temps are freed after copying,
@@ -11668,7 +11668,7 @@ func (gen *CodeGenerator) enterScope() {
 	gen.scopeMarkSkipped[gen.scopeDepth] = skipMark
 	if gen.marksEnabled() && !skipMark {
 		// The emitted mark stack is fixed at 64 entries (function top).
-		// Bell peaks at depth 10; abort codegen rather than emitting an
+		// Atoy peaks at depth 10; abort codegen rather than emitting an
 		// out-of-bounds slot for pathological nesting.
 		if gen.scopeDepth >= 64 {
 			fmt.Fprintf(os.Stderr, "error: scope nesting depth %d exceeds arena mark stack (64); refactor to reduce nesting\n", gen.scopeDepth)
@@ -12501,7 +12501,7 @@ func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string)
 			// NodeTile*/NodeSlot*/NodeSwarm* plus direct strings; the
 			// components hold the remaining strings). Empty-string guard
 			// skips static "" defaults (alloc fn) safely: non-empty fields
-			// are heap by Bell discipline (node_make dups, stores dup,
+			// are heap by Atoy discipline (node_make dups, stores dup,
 			// splits are heap). Empty heap strings leak one byte — bounded,
 			// documented, safe (lean to leak per §2.1). Arrays and
 			// buffers nested inside components are intentionally left
@@ -12519,7 +12519,7 @@ func (gen *CodeGenerator) generateFreeCodeForVar(varName string, varType string)
 					// Freeing static "" aborts (munmap_chunk), so only free
 					// non-empty strings. Empty heap strings (strdup(""))
 					// leak one byte each — bounded, documented, safe.
-					// Non-empty fields are heap by Bell discipline
+					// Non-empty fields are heap by Atoy discipline
 					// (node_make dups, stores dup, splits are heap).
 					for _, f := range direct {
 						fmt.Fprintf(&b, " if(__el->%s && (__el->%s[0])) free(__el->%s);", f, f, f)
@@ -12962,7 +12962,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		}
 		// Explicit early disposal: free(s) on a tracked string local frees
 		// it now and releases ownership, so scope exit and early returns
-		// must not free it again (Bell live-sync discard path). The slot
+		// must not free it again (Atoy live-sync discard path). The slot
 		// is nulled so even map-blind paths skip it. Untracked (C and
 		// borrowed) pointers keep the plain free below.
 		if id := node.Children[0]; id != nil && id.Type == ahoy.NODE_IDENTIFIER {
@@ -14262,7 +14262,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		// Filesystem/path/clock/process/CLI/arena/flags stdlib: one C helper
 		// per builtin, emitted on demand by writeFsStdlibHelpers /
 		// writeArenaStdlibHelpers / writeFlagsStdlibHelpers. Helpers use the
-		// ahoy_std_ prefix so they never collide with bell's glue.h
+		// ahoy_std_ prefix so they never collide with atoy's glue.h
 		// (ahoy_fs_list et al. are static there).
 		gen.fsBuiltins[node.Value] = true
 		if node.Value == "fs_list" || node.Value == "fs_read_bytes" || node.Value == "string_to_bytes" || node.Value == "flags_args" || node.Value == "open_file" {
@@ -14748,7 +14748,7 @@ func (gen *CodeGenerator) generateMaybeCharArg(arg *ahoy.ASTNode, paramTypes []s
 		return
 	}
 	// FFI: pass strings by pointer (borrowed) by default. C calls in
-	// Bell are non-retaining for text (raylib reads immediately); retaining
+	// Atoy are non-retaining for text (raylib reads immediately); retaining
 	// callers must strdup explicitly. Promoting here leaked per frame because
 	// the strdup'd copy was never freed.
 	_ = gen.inForeignCall
@@ -24611,7 +24611,7 @@ const char* volatile __ahoy_func = "";
 #endif
 
 // The Windows SDK has no glibc FPE_* codes (MSVC/mingw headers): give them
-// the C standard values so cross builds compile (same fallback bell's
+// the C standard values so cross builds compile (same fallback atoy's
 // engine/glue.h uses). Other targets keep their own macros. The Windows
 // crash path always passes fpe=0, so these values never fire there.
 #ifndef FPE_INTDIV
@@ -27081,7 +27081,7 @@ func (gen *CodeGenerator) writeMathHelperFunctions() {
 // writeFsStdlibHelpers emits the C behind the fs/path/clock/process
 // stdlib builtins (path_join, fs_exists, fs_list, clock_ms, ...). Only the
 // helpers the program actually calls are written. Every helper carries the
-// ahoy_std_ prefix so it never collides with bell's glue.h, which defines
+// ahoy_std_ prefix so it never collides with atoy's glue.h, which defines
 // same-named statics (ahoy_fs_list et al.) in game translation units.
 //
 // Portability: sys/stat.h and dirent.h exist on Linux and on Windows
@@ -27089,7 +27089,7 @@ func (gen *CodeGenerator) writeMathHelperFunctions() {
 // list. unistd.h does NOT exist on tcc-win, fork/exec/waitpid do not exist
 // on Windows at all, and mkdir takes one argument there — those ride an
 // inline #ifdef block, and the process trio are documented Unix-only stubs
-// on Windows (same contract as bell's glue.h).
+// on Windows (same contract as atoy's glue.h).
 func (gen *CodeGenerator) writeFsStdlibHelpers() {
 	if len(gen.fsBuiltins) == 0 {
 		return
@@ -27178,7 +27178,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("str_hash") {
-		// FNV-1a, masked positive. Promoted from bell glue.h's
+		// FNV-1a, masked positive. Promoted from atoy glue.h's
 		// ahoy_str_hash: identical values, so existing hash tables and
 		// signatures keep working. The ahoy_std_ prefix avoids colliding
 		// with that (now deleted) static.
@@ -27525,7 +27525,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("}\n\n")
 	}
 
-	// ---- processes: Unix only, stubs on Windows (bell's contract) ----
+	// ---- processes: Unix only, stubs on Windows (atoy's contract) ----
 	if use("spawn_detached") {
 		gen.funcDecls.WriteString("int ahoy_std_spawn_detached(const char* cmd) {\n")
 		gen.funcDecls.WriteString("#ifdef _WIN32\n")
@@ -28707,7 +28707,7 @@ func (gen *CodeGenerator) writeStringHelperFunctions() {
 	// Byte-level UTF-8-safe editing (Tier-3 Feature 2). Positions snap down
 	// to lead bytes so ops never split a sequence; insert_at encodes a
 	// Unicode codepoint (1-3 bytes, '?' when out of range). Ported from
-	// bell's glue.h ahoy_str_* so the same text-area code can move to Ahoy.
+	// atoy's glue.h ahoy_str_* so the same text-area code can move to Ahoy.
 	if gen.stringMethods["byte_at"] {
 		gen.funcForwardDecls.WriteString("int ahoy_string_byte_at(const char* text, int i);\n")
 		gen.funcForwardDecls.WriteString("int ahoy_string_byte_at(const char* text, int i);\n")

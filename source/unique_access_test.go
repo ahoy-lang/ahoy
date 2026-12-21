@@ -7,7 +7,7 @@ import (
 	"ahoy"
 )
 
-// Tests for `%name` unique-name scene access (bell engine sugar).
+// Tests for `%name` unique-name scene access (atoy engine sugar).
 
 func findUniqueNodes(node *ahoy.ASTNode, out *[]*ahoy.ASTNode) {
 	if node == nil {

@@ -36,7 +36,7 @@ func TestGeneratedEditorGNUConstructBudgets(t *testing.T) {
 	// Buffer/SoA helper emission pulls in additional legacy statement
 	// expressions, and the count varies slightly with generator map order.
 	// The typed-IR backend is the standard-C path; this budget still guards
-	// the legacy generator from unbounded growth. The Bell editor has grown
+	// the legacy generator from unbounded growth. The Atoy editor has grown
 	// since this guard was written (the input-map editor added owned-call
 	// argument blocks, the animation FSM added per-layer array stores, the
 	// retained UI added focus/scroll/text registries, the asset pipeline

@@ -11,12 +11,12 @@ import (
 
 func loadEditorCodegenInputs(tb testing.TB) (*ahoy.ASTNode, string, []*ahoy.ASTNode) {
 	tb.Helper()
-	abs, err := filepath.Abs("../../bell/editor/main.ahoy")
+	abs, err := filepath.Abs("../../atoy/editor/main.ahoy")
 	if err != nil {
 		tb.Skip(err)
 	}
 	if _, err := os.Stat(abs); err != nil {
-		tb.Skip("bell/editor not present:", err)
+		tb.Skip("atoy/editor not present:", err)
 	}
 
 	pm := NewPackageManager(filepath.Dir(abs))
@@ -59,8 +59,8 @@ func TestParallelCodegenEditor(t *testing.T) {
 }
 
 // BenchmarkGenerateCEditor measures the full Ahoy -> C codegen step on the
-// Bell editor program (28 files) without parsing, linting, or C compilation.
-// It skips when the sibling bell checkout is not present.
+// Atoy editor program (28 files) without parsing, linting, or C compilation.
+// It skips when the sibling atoy checkout is not present.
 func BenchmarkGenerateCEditor(b *testing.B) {
 	ast, abs := loadEditorCodegenAST(b)
 	b.ReportAllocs()
@@ -71,7 +71,7 @@ func BenchmarkGenerateCEditor(b *testing.B) {
 }
 
 // BenchmarkGenerateTypedIRCEditor measures the complete cold typed-IR path on
-// the same 28-file Bell editor program, excluding parsing, linting and C
+// the same 28-file Atoy editor program, excluding parsing, linting and C
 // compilation just like BenchmarkGenerateCEditor.
 func BenchmarkGenerateTypedIRCEditor(b *testing.B) {
 	ast, abs, packageASTs := loadEditorCodegenInputs(b)

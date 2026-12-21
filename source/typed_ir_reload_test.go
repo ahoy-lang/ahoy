@@ -42,7 +42,7 @@ $
 	}
 }
 
-// TestTypedIRBellHotReloadLibrary checks the real 28-file Bell editor: the
+// TestTypedIRBellHotReloadLibrary checks the real 28-file Atoy editor: the
 // typed library must contain a reload hook inside its frame loop, not rely on
 // the legacy `while (!WindowShouldClose())` text.
 func TestTypedIRBellHotReloadLibrary(t *testing.T) {
@@ -55,26 +55,26 @@ func TestTypedIRBellHotReloadLibrary(t *testing.T) {
 	hotReloadDefines = []string{"DEMO_SHOT"}
 	hotReloadPackageASTs = packageASTs
 	setTypedIRDefines(hotReloadDefines)
-	// The sibling Bell checkout can carry a revision that the stricter typed
+	// The sibling Atoy checkout can carry a revision that the stricter typed
 	// IR rejects (for example a function parameter declared int but compared
 	// with a string). Lower once up front so the test skips with the real
 	// diagnostic instead of aborting the whole test binary.
 	if _, _, err := generateTypedIRC(ast, abs, packageASTs); err != nil {
-		t.Skipf("current Bell source does not lower through typed IR: %v", err)
+		t.Skipf("current Atoy source does not lower through typed IR: %v", err)
 	}
 	library, _ := GenerateCWithHotReload(ast, abs, false, "")
 	if !strings.Contains(library, "int ahoy_game_main(int argc, char** argv)") {
-		t.Fatal("Bell hot reload library has no exported entry")
+		t.Fatal("Atoy hot reload library has no exported entry")
 	}
 	hook := "if (ahoy_check_reload()) break;"
 	if !strings.Contains(library, hook) {
-		t.Fatal("Bell hot reload library has no typed loop hook")
+		t.Fatal("Atoy hot reload library has no typed loop hook")
 	}
 	// The hook must be inside ahoy_user_main's frame loop, not just in the
 	// declaration injected by transformToLibrary.
 	mainStart := strings.Index(library, "void ahoy_user_main(void) {")
 	if mainStart < 0 {
-		t.Fatal("no ahoy_user_main in Bell library")
+		t.Fatal("no ahoy_user_main in Atoy library")
 	}
 	mainBody := library[mainStart:]
 	if strings.Index(mainBody, hook) < 0 {

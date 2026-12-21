@@ -41,22 +41,22 @@ report to find hot functions, then benchmark the fix with `-release`.
 ## Limits
 
 - gprof samples at ~10 ms. Very short runs produce coarse or empty reports;
-  run several seconds, or use an uncapped mode (`BELL_UNCAPPED=1` for Bell).
+  run several seconds, or use an uncapped mode (`BELL_UNCAPPED=1` for Atoy).
 - It profiles the main thread's CPU time; worker-thread detail is limited.
 - Runtime/C library functions (raylib, libc, stb) may dominate the list; that
   is often exactly the answer you want.
 - There is no web UI or stack-trace flame graph. The report is a flat profile
   plus the generated call graph in the saved file.
 
-## Bell
+## Atoy
 
 ```bash
-cd bell
+cd atoy
 ./run.sh -profile shot 2d
 ./run.sh -profile shot demos/soa
 ```
 
 `run.sh -profile` passes the flag through to `ahoy-bin`, and the full report
-lands in `bell/output/<name>.gprof.txt`. Bell also has its own manual
+lands in `atoy/output/<name>.gprof.txt`. Atoy also has its own manual
 `BELL_PROF_FUNCS` pass timer (`engine/game_profiler.ahoy`); use that for
 per-frame pass breakdowns and `-profile` for function-level CPU costs.

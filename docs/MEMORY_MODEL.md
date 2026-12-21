@@ -7,7 +7,7 @@ longer than the scope that made them.*
 > Implementation companion: `MEMORY_OWNERSHIP.md` records the
 > compiler-side changes (allocation classes, frame/scene region
 > lifecycle, split-piece ownership, borrow promotion at store sites,
-> retaining-boundary ownership) and the ASan-validated Bell results in
+> retaining-boundary ownership) and the ASan-validated Atoy results in
 > `MEMORY_BASELINE.md`.
 
 ## The short version
@@ -134,7 +134,7 @@ copy has to be written back by hand.
   `__ahoy_marks` undeclared); multi-return string literals are `strdup`'d (fixes
   freeing statics). See `test/input/arena_regions.ahoy`, `MEMORY_OWNERSHIP.md`.
 
-### Bell runs are quiet
+### Atoy runs are quiet
 
 Move and borrow warnings are silenced: codegen auto-dupes soundly at store
 sites, so missing `.dupe()` is never an error and never warns. `.dupe()` stays
