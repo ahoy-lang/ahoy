@@ -21,6 +21,25 @@ func expectFormatOptions(t *testing.T, name, input, want string, options FormatO
 	}
 }
 
+// A variable named `sum` must not be mistaken for a sum-type
+// declaration opener: lines after `sum += ...` stay at loop-body level.
+func TestFormatSumVariableNotDeclaration(t *testing.T) {
+	src := `program fmtprobe2
+@ main || do
+  sum: f32 = f32(0)
+  i: int = 0
+  loop while (i < 10) do
+    k: f32 = 0.0
+    sum += ptr_f32_at(prog, i)
+    k = (ptr_f32_at(prog, i) + sum)
+    i += 1
+  $
+  print(sum)
+$
+`
+	expectFormat(t, "sum variable", src, src)
+}
+
 func TestFormatOptionsDefaults(t *testing.T) {
 	options := DefaultFormatOptions()
 	if options.Indent != "  " {

@@ -156,16 +156,18 @@ $
 }
 
 func TestMixedGenericAndDefaultDiagnostics(t *testing.T) {
+	// Generic and concrete parameters may be mixed; the generic argument is
+	// specialized while the typed parameter stays as declared.
 	out, err := compileSource(t, `
-@ scale[T] |x:T, factor:float| T do
+@ pick[T] |x:T, factor:float| T do
   return x
 $
 @ main || do
-  print(scale(3, 2.0))
+  print(pick(3, 2.0), pick("ok", 2.0))
 $
-`)
-	if err == nil || !strings.Contains(out, "mixes generic and typed parameters") {
-		t.Fatalf("expected mixed-parameter diagnostic, got err=%v:\n%s", err, out)
+`, "-r")
+	if err != nil || !strings.Contains(out, "3 ok") {
+		t.Fatalf("mixed generic/typed parameters should compile and run, got err=%v:\n%s", err, out)
 	}
 	out, err = compileSource(t, `
 @ add |a, b=1| infer do
@@ -216,10 +218,10 @@ $
 func TestLoopStep(t *testing.T) {
 	mustCompileSource(t, `
 @ main || do
-  loop i:0 to 10 step 2 do
+  loop i:0 to 10 step:2 do
     print(i)
   $
-  loop j:9 to 0 step -3 do
+  loop j:9 to 0 step:-3 do
     print(j)
   $
 $
@@ -229,7 +231,7 @@ $
 func TestLoopStepZeroIsDiagnosed(t *testing.T) {
 	out, err := compileSource(t, `
 @ main || do
-  loop i:0 to 5 step 0 do
+  loop i:0 to 5 step:0 do
     print(i)
   $
 $

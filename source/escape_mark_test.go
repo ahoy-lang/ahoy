@@ -143,20 +143,15 @@ $
 `
 	out := compileAhoy(t, src)
 	body := mainBody(out)
-	// Every stashed _ct_ temp must have a matching free in the same
-	// statement expression; count them textually.
-	stashes := strings.Count(body, "char* _ct_")
-	frees := 0
-	for _, line := range strings.Split(body, ";") {
-		if strings.Contains(line, "free(_ct_") {
-			frees++
-		}
+	// Chained concatenations transfer fresh operands to the ownership-aware
+	// concat helpers instead of emitting GNU statement-expression stashes.
+	// The helper frees each fresh middle buffer after copying it.
+	if strings.Contains(body, "char* _ct_") {
+		t.Errorf("nested concat should not emit statement-expression stashes, got:\n%s", body)
 	}
-	if stashes == 0 {
-		t.Errorf("expected stashed concat temps, got:\n%s", body)
-		return
-	}
-	if frees < stashes {
-		t.Errorf("every stashed concat temp must be freed (%d stashes, %d frees), got:\n%s", stashes, frees, body)
+	if !strings.Contains(body, "ahoy_string_concat_free_left(") &&
+		!strings.Contains(body, "ahoy_string_concat_free_both(") &&
+		!strings.Contains(body, "ahoy_string_concat_free_right(") {
+		t.Errorf("nested concat must use an ownership-aware concat helper, got:\n%s", body)
 	}
 }

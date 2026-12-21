@@ -16,7 +16,42 @@ import "fmt"
 type fstringSegment struct {
 	isExpr  bool
 	text    string
-	braceAt int // byte offset of '{' in the raw value, for error columns
+	spec    string // trailing format spec after a top-level ':' (empty when absent)
+	braceAt int    // byte offset of '{' in the raw value, for error columns
+}
+
+// splitFormatSpec finds the first top-level ':' inside an interpolation group.
+// Colons inside nested brackets, parentheses or quotes belong to expressions
+// (slices, dict types, strings) and are not format separators.
+func splitFormatSpec(expr string) (string, string) {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '[', '(', '{':
+			depth++
+		case ']', ')', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 {
+				return expr[:i], expr[i+1:]
+			}
+		}
+	}
+	return expr, ""
 }
 
 // splitFStringSegments splits value on top-level {..} groups, respecting
@@ -59,7 +94,8 @@ func splitFStringSegments(value string) []fstringSegment {
 			}
 		}
 		if depth == 0 && j < len(value) {
-			parts = append(parts, fstringSegment{isExpr: true, text: value[i+1 : j], braceAt: braceAt})
+			exprText, spec := splitFormatSpec(value[i+1 : j])
+			parts = append(parts, fstringSegment{isExpr: true, text: exprText, spec: spec, braceAt: braceAt})
 			i = j + 1
 		} else {
 			// Unmatched '{': literal to the end, as before.
@@ -103,6 +139,9 @@ func (p *Parser) parseFStringChildren(value string, line int) []*ASTNode {
 		expr, ok := p.parseFStringExpr(pt.text, line, pt.braceAt)
 		if !ok {
 			return nil
+		}
+		if pt.spec != "" {
+			expr.FormatSpec = pt.spec
 		}
 		children = append(children, expr)
 	}

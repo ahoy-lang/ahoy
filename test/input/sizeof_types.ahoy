@@ -1,0 +1,30 @@
+program sizeof_types
+
+? sizeof(T) must report the C sizes (LP64): size_t/ssize_t/ptrdiff_t
+? are 8 bytes (they used to fall through mapType to int = 4, which
+? broke converted code doing sizeof(unsigned long) arithmetic).
+
+@ main || do
+	expected: []
+
+	print(sizeof(size_t))
+	expected.push("8")
+
+	print(sizeof(ssize_t))
+	expected.push("8")
+
+	print(sizeof(ptrdiff_t))
+	expected.push("8")
+
+	print(sizeof(intptr_t))
+	expected.push("8")
+
+	print(sizeof(u32))
+	expected.push("4")
+
+	x: size_t = 3000000000
+	print(x)
+	expected.push("3000000000")
+
+	print(expected)
+$

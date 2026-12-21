@@ -853,10 +853,10 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 
 					if isDict {
 						// dict[key_type, value_type]= or dict<key_type, value_type>=
-						keyType := p.parseDottedTypeName()
+						keyType := p.parseComplexReturnType()
 						if p.current().Type == TOKEN_COMMA {
 							p.advance()
-							valueType := p.parseDottedTypeName()
+							valueType := p.parseComplexReturnType()
 							endBracket := TOKEN_RBRACKET
 							if bracketType == TOKEN_LANGLE {
 								endBracket = TOKEN_RANGLE
@@ -886,18 +886,21 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 							}
 						}
 					} else {
-						// array[element_type]= - supports nested arrays like array[array[int]]
-						elementType := p.parseDottedTypeName()
-						// Check for nested array type: array[array[inner_type]]
-						if elementType == "array" && p.current().Type == TOKEN_LBRACKET {
-							p.advance() // consume inner [
-							innerType := p.current().Value
-							p.advance()
-							if p.current().Type == TOKEN_RBRACKET {
-								p.advance() // consume inner ]
-								elementType = fmt.Sprintf("array[%s]", innerType)
+						// array[element_type]= - supports arbitrarily nested
+						// arrays like array[array[array[int]]] via recursion
+						// on the element type.
+						var readElem func() string
+						readElem = func() string {
+							if p.current().Value == "array" && p.peek(1).Type == TOKEN_LBRACKET {
+								p.advance() // array
+								p.advance() // [
+								inner := readElem()
+								p.expect(TOKEN_RBRACKET)
+								return "array[" + inner + "]"
 							}
+							return p.parseComplexReturnType()
 						}
+						elementType := readElem()
 						if p.current().Type == TOKEN_RBRACKET {
 							p.advance() // consume ]
 							possibleType = fmt.Sprintf("%s[%s]", baseType, elementType)

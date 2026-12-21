@@ -113,6 +113,8 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 		}
 	}
 	g.emitStringRuntime()
+	g.out.WriteString(fstringSpecRuntimeC)
+	g.line("")
 	if analysis.needJobs {
 		g.emitJobRuntime()
 	}
@@ -462,7 +464,11 @@ func (g *c11Gen) emitDictSupport(typ Type) {
 	g.indent++
 	g.line("int i = %s_find(d, key);", structName)
 	g.line("ahoy_dict_found = (i >= 0);")
-	g.line("if (i < 0) return %s;", g.zeroValue(value))
+	if value == TypeString {
+		g.line("if (i < 0) return \"\";")
+	} else {
+		g.line("if (i < 0) return %s;", g.zeroValue(value))
+	}
 	g.line("return d->values[i];")
 	g.indent--
 	g.line("}")
@@ -1081,6 +1087,7 @@ func (g *c11Gen) emitLegacyShims(program *Program, arrays []Type) {
 		"char* path_parent(const char* p) { char* out; char* slash; if (!p) return strdup(\"\"); out = strdup(p); slash = strrchr(out, '/'); if (slash) *slash = 0; else out[0] = 0; return out; }",
 		"char* path_name(const char* p) { const char* slash; if (!p) return (char*)\"\"; slash = strrchr(p, '/'); return (char*)(slash ? slash + 1 : p); }",
 		"bool path_ends_with(const char* p, const char* suffix) { size_t n, m; if (!p || !suffix) return false; n = strlen(p); m = strlen(suffix); return n >= m && strcmp(p + n - m, suffix) == 0; }",
+		"int str_hash(const char* s) { unsigned int h = 2166136261u; if (!s) return 0; while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; } return (int)(h & 0x7fffffffu); }",
 		"#define AHOY_STD_SB_MAX 64",
 		"static char* ahoy_std_sb_buf[AHOY_STD_SB_MAX]; static int ahoy_std_sb_len[AHOY_STD_SB_MAX]; static int ahoy_std_sb_cap[AHOY_STD_SB_MAX];",
 		"int sb_new(void) { int i; for (i = 0; i < AHOY_STD_SB_MAX; i++) if (!ahoy_std_sb_buf[i]) { ahoy_std_sb_cap[i] = 1024; ahoy_std_sb_buf[i] = (char*)malloc(1024); ahoy_std_sb_buf[i][0] = 0; ahoy_std_sb_len[i] = 0; return i; } return -1; }",
@@ -1644,9 +1651,6 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 		name := g.cLocal(stmt.Name)
 		g.declare(stmt.Name, name)
 		g.line("%s %s = %s;", g.cType(stmt.Type), name, init)
-		if flag, ok := g.dictFound[init]; ok {
-			g.dictFound[name] = flag
-		}
 		g.line("(void)%s;", name)
 	case StmtAssign:
 		rhs, err := g.expr(stmt.Expr)
@@ -1696,9 +1700,6 @@ func (g *c11Gen) emitStmt(stmt *Stmt) error {
 			return nil
 		}
 		g.line("%s = %s;", name, rhs)
-		if flag, ok := g.dictFound[rhs]; ok {
-			g.dictFound[name] = flag
-		}
 	case StmtTupleAssign:
 		value, err := g.expr(stmt.Expr)
 		if err != nil {
@@ -2283,6 +2284,7 @@ func (g *c11Gen) expr(expr *Expr) (string, error) {
 		g.line("%s %s = %s_get(%s, %s);", g.cType(expr.Type), tmp, dictStruct(expr.Args[0].Type), base, key)
 		found := g.newTemp(TypeBool)
 		g.line("bool %s = ahoy_dict_found != 0;", found)
+		g.line("(void)%s;", found)
 		g.dictFound[tmp] = found
 		return tmp, nil
 	case ExprDictLen:
@@ -2519,6 +2521,21 @@ func (g *c11Gen) expr(expr *Expr) (string, error) {
 		value, err := g.expr(arg)
 		if err != nil {
 			return "", err
+		}
+		if expr.Value != "" {
+			result := g.newTemp(TypeString)
+			spec := g.quoteCString(expr.Value)
+			switch {
+			case arg.Type == TypeString:
+				g.line("char* %s = ahoy_fmt_str(%s, %s);", result, value, spec)
+			case arg.Type.IsFloat():
+				g.line("char* %s = ahoy_fmt_f64((double)(%s), %s);", result, value, spec)
+			case isUnsigned(arg.Type):
+				g.line("char* %s = ahoy_fmt_u64((unsigned long long)(%s), %s);", result, value, spec)
+			default:
+				g.line("char* %s = ahoy_fmt_i64((long long)(%s), %s);", result, value, spec)
+			}
+			return result, nil
 		}
 		format, printed := printFormat(arg.Type, value)
 		if arg.Type.IsFloat() {

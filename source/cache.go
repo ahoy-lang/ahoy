@@ -27,6 +27,9 @@ type FileCache struct {
 	// parse, and therefore skips validation too. Without this, compiling with
 	// -cache would silently drop every diagnostic after the first run.
 	SemanticErrors []ahoy.ParseError
+	// Tokens is the parsed token stream. Cached so a per-file validation
+	// cache miss never has to tokenize unchanged files again.
+	Tokens []ahoy.Token
 }
 
 // CHeaderCache stores cached C header parsing results
@@ -48,13 +51,17 @@ type BuildCache struct {
 	// per-file diagnostics. A file's errors can depend on names declared in
 	// any other file, so per-file reuse is unsound on its own; the
 	// fingerprint covers every input, and only an exact match reuses.
-	Validation  *ValidationCache
-	Enabled     bool
-	dirty       bool          // true when Files/CHeaders/Validation changed since load
-	CacheTime   time.Duration // Total time spent on cache operations
-	CacheHits   int           // Number of cache hits
-	CacheMisses int           // Number of cache misses
-	mu          sync.RWMutex  // Protects concurrent access to cache
+	Validation *ValidationCache
+	// FileValidations reuses one file's semantic diagnostics when its
+	// content and the program's symbol table context are unchanged, even if
+	// another file's body changed.
+	FileValidations map[string]FileValidationEntry
+	Enabled         bool
+	dirty           bool          // true when Files/CHeaders/Validation changed since load
+	CacheTime       time.Duration // Total time spent on cache operations
+	CacheHits       int           // Number of cache hits
+	CacheMisses     int           // Number of cache misses
+	mu              sync.RWMutex  // Protects concurrent access to cache
 }
 
 // ValidationCache records the diagnostics of one whole-program validation
@@ -64,6 +71,12 @@ type BuildCache struct {
 type ValidationCache struct {
 	Fingerprint string
 	Errors      map[string][]ahoy.ParseError // file path -> diagnostics
+}
+
+// FileValidationEntry is one file's cached semantic diagnostics.
+type FileValidationEntry struct {
+	Key    string
+	Errors []ahoy.ParseError
 }
 
 // GetValidation returns the cached diagnostics when fingerprint matches the
@@ -93,10 +106,11 @@ func NewBuildCache(enabled bool) *BuildCache {
 	cacheDir := getCacheDir()
 
 	bc := &BuildCache{
-		CacheDir: cacheDir,
-		Files:    make(map[string]*FileCache),
-		CHeaders: make(map[string]*CHeaderCache),
-		Enabled:  enabled,
+		CacheDir:        cacheDir,
+		Files:           make(map[string]*FileCache),
+		CHeaders:        make(map[string]*CHeaderCache),
+		FileValidations: make(map[string]FileValidationEntry),
+		Enabled:         enabled,
 	}
 
 	// Don't load here - wait until SetProgramName is called
@@ -123,11 +137,39 @@ func getCacheDir() string {
 	return filepath.Join(homeDir, ".cache", "ahoy", "build")
 }
 
+// GetFileValidation returns a file's cached diagnostics when its key matches.
+func (bc *BuildCache) GetFileValidation(path, key string) ([]ahoy.ParseError, bool) {
+	bc.mu.RLock()
+	defer bc.mu.RUnlock()
+	if !bc.Enabled || bc.FileValidations == nil {
+		return nil, false
+	}
+	entry, ok := bc.FileValidations[path]
+	if !ok || entry.Key != key {
+		return nil, false
+	}
+	return entry.Errors, true
+}
+
+func (bc *BuildCache) SetFileValidation(path, key string, errs []ahoy.ParseError) {
+	if !bc.Enabled {
+		return
+	}
+	bc.mu.Lock()
+	if bc.FileValidations == nil {
+		bc.FileValidations = make(map[string]FileValidationEntry)
+	}
+	bc.FileValidations[path] = FileValidationEntry{Key: key, Errors: errs}
+	bc.dirty = true
+	bc.mu.Unlock()
+}
+
 // CacheData is the structure saved to disk
 type CacheData struct {
-	Files      map[string]*FileCache
-	CHeaders   map[string]*CHeaderCache
-	Validation *ValidationCache
+	Files           map[string]*FileCache
+	CHeaders        map[string]*CHeaderCache
+	Validation      *ValidationCache
+	FileValidations map[string]FileValidationEntry
 }
 
 // cacheFormatVersion is bumped whenever the shape of the cached data changes,
@@ -138,7 +180,8 @@ type CacheData struct {
 // v4 added the generic-function AST fields (HasGenerics/GenericVar); without
 // the bump an older cached AST would decode them as zero and generic calls
 // would skip monomorphization.
-const cacheFormatVersion = 4
+// v5 added FileCache.Tokens and per-file FileValidations.
+const cacheFormatVersion = 5
 
 // getCacheFileName returns the cache file name for the current program
 func (bc *BuildCache) getCacheFileName() string {
@@ -182,6 +225,9 @@ func (bc *BuildCache) load() {
 	if data.Validation != nil {
 		bc.Validation = data.Validation
 	}
+	if data.FileValidations != nil {
+		bc.FileValidations = data.FileValidations
+	}
 	bc.dirty = false
 }
 
@@ -204,9 +250,10 @@ func (bc *BuildCache) save() {
 	defer file.Close()
 
 	data := CacheData{
-		Files:      bc.Files,
-		CHeaders:   bc.CHeaders,
-		Validation: bc.Validation,
+		Files:           bc.Files,
+		CHeaders:        bc.CHeaders,
+		Validation:      bc.Validation,
+		FileValidations: bc.FileValidations,
 	}
 	w := bufio.NewWriterSize(file, 1<<20)
 	encoder := gob.NewEncoder(w)
@@ -322,6 +369,7 @@ func (bc *BuildCache) GetCachedFile(filePath string) (*PackageFile, bool) {
 		AST:            cached.AST,
 		Content:        cached.Content,
 		SemanticErrors: cached.SemanticErrors,
+		Tokens:         cached.Tokens,
 	}, true
 }
 
@@ -351,6 +399,7 @@ func (bc *BuildCache) CacheFile(pf *PackageFile) {
 		Content:        pf.Content,
 		ProgramName:    pf.ProgramName,
 		SemanticErrors: pf.SemanticErrors,
+		Tokens:         pf.Tokens,
 	}
 	bc.dirty = true
 	bc.mu.Unlock()

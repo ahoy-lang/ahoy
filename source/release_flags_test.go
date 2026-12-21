@@ -6,8 +6,12 @@ import (
 )
 
 func TestReleaseArchArgs(t *testing.T) {
-	t.Setenv("AHOY_LTO", "0")
+	t.Setenv("AHOY_LTO", "")
 	t.Setenv("AHOY_MARCH", "none")
+	if got := releaseArchArgs(); len(got) != 0 {
+		t.Fatalf("LTO must be opt-in (default should return no flags), got %v", got)
+	}
+	t.Setenv("AHOY_LTO", "0")
 	if got := releaseArchArgs(); len(got) != 0 {
 		t.Fatalf("opt-out should return no flags, got %v", got)
 	}

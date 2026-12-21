@@ -22,6 +22,9 @@ type PackageManifest struct {
 	RegistryRoot  string
 	RegistryURL   string
 	RegistryCache string
+	// PublicKey is an optional Ed25519 public key (PEM path or raw base64/hex)
+	// that signed ahoy.lock files must verify against.
+	PublicKey string
 }
 
 // currentEdition is set from -edition in main(). Package manifests can pin an
@@ -63,6 +66,8 @@ func LoadManifest(dir string) (*PackageManifest, error) {
 				m.Edition = value
 			case "sources":
 				m.Sources = parseManifestStringArray(value)
+			case "public_key":
+				m.PublicKey = value
 			default:
 				return nil, fmt.Errorf("%s:%d: unknown package key %q", path, lineNo+1, key)
 			}

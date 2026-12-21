@@ -135,6 +135,21 @@ func (gen *CodeGenerator) computeFuncReturnsOwnedString(fn string) bool {
 	if !ok || len(body.Children) < 2 {
 		return false
 	}
+	// Declared types of locals, for the identifier-return check below.
+	declTypes := map[string]string{}
+	var collectDecls func(n *ahoy.ASTNode)
+	collectDecls = func(n *ahoy.ASTNode) {
+		if n == nil {
+			return
+		}
+		if n.Type == ahoy.NODE_VARIABLE_DECLARATION && n.Value != "" {
+			declTypes[n.Value] = n.DataType
+		}
+		for _, c := range n.Children {
+			collectDecls(c)
+		}
+	}
+	collectDecls(body)
 	returns := 0
 	owned := true
 	var walk func(n *ahoy.ASTNode, depth int)
@@ -145,7 +160,7 @@ func (gen *CodeGenerator) computeFuncReturnsOwnedString(fn string) bool {
 		if n.Type == ahoy.NODE_RETURN_STATEMENT {
 			returns++
 			// Bare or multi-value returns are not single owned strings.
-			if len(n.Children) != 1 || !gen.stringReturnYieldsOwned(n.Children[0], depth+1) {
+			if len(n.Children) != 1 || !gen.stringReturnYieldsOwned(n.Children[0], declTypes, depth+1) {
 				owned = false
 			}
 			return
@@ -163,14 +178,22 @@ func (gen *CodeGenerator) computeFuncReturnsOwnedString(fn string) bool {
 // funcReturnsOwnedString). Direct identifier returns are included: the
 // return site duplicates borrowed/static names (or transfers an already
 // owned local, whose callee-side free is suppressed by escape marking).
-func (gen *CodeGenerator) stringReturnYieldsOwned(n *ahoy.ASTNode, depth int) bool {
+func (gen *CodeGenerator) stringReturnYieldsOwned(n *ahoy.ASTNode, declTypes map[string]string, depth int) bool {
 	if n == nil || depth > 16 {
 		return false
 	}
 	switch n.Type {
-	case ahoy.NODE_STRING, ahoy.NODE_RAW_STRING,
-		ahoy.NODE_IDENTIFIER,
-		ahoy.NODE_MEMBER_ACCESS, ahoy.NODE_DICT_ACCESS,
+	case ahoy.NODE_STRING, ahoy.NODE_RAW_STRING:
+		return true
+	case ahoy.NODE_IDENTIFIER:
+		// A pointer-typed identifier return (the converter's
+		// char*-via-u8* idiom) is NOT duplicated at the return site:
+		// it aliases the caller's storage and must not be freed.
+		if dt := strings.TrimSpace(declTypes[n.Value]); strings.HasSuffix(dt, "*") {
+			return false
+		}
+		return true
+	case ahoy.NODE_MEMBER_ACCESS, ahoy.NODE_DICT_ACCESS,
 		ahoy.NODE_OBJECT_ACCESS, ahoy.NODE_ARRAY_ACCESS,
 		ahoy.NODE_STRING_SLICE:
 		return true
@@ -640,6 +663,66 @@ func (gen *CodeGenerator) collectFuncBodies(root *ahoy.ASTNode) {
 	}
 }
 
+// isCastCallName reports whether a call-shaped node is a type
+// conversion rather than a function call: numbers/lengths via
+// string(x) are arena temporaries or reinterpretations of the
+// argument's storage, never fresh ownership for the target to free.
+func (gen *CodeGenerator) isCastCallName(name string) bool {
+	switch name {
+	case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+		"float", "double", "f32", "f64", "char", "string",
+		"intptr_t", "uintptr_t", "size_t", "ssize_t", "ptrdiff_t",
+		"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t":
+		return true
+	}
+	if ahoy.IsCastTypeName(name) {
+		return true
+	}
+	if _, ok := gen.distinctTypes[name]; ok {
+		return true
+	}
+	if _, ok := gen.ahoyAliases[name]; ok {
+		return true
+	}
+	return false
+}
+
+// funcReturnsPointerTemp reports whether fn returns through a
+// pointer-typed local temp (the C converter's char*-via-u8* return
+// idiom, which deliberately skips the Owned-copy promotion).
+func (gen *CodeGenerator) funcReturnsPointerTemp(fn string) bool {
+	body, ok := gen.funcBodies[fn]
+	if !ok || body == nil {
+		return false
+	}
+	declTypes := map[string]string{}
+	found := false
+	var walk func(n *ahoy.ASTNode)
+	walk = func(n *ahoy.ASTNode) {
+		if n == nil || found {
+			return
+		}
+		if n.Type == ahoy.NODE_VARIABLE_DECLARATION && n.Value != "" {
+			declTypes[n.Value] = n.DataType
+		}
+		if n.Type == ahoy.NODE_RETURN_STATEMENT {
+			for _, c := range n.Children {
+				if c != nil && c.Type == ahoy.NODE_IDENTIFIER {
+					if dt := declTypes[c.Value]; strings.HasSuffix(strings.TrimSpace(dt), "*") {
+						found = true
+					}
+				}
+			}
+			return
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(body)
+	return found
+}
+
 // callAliasKind determines whether calls to fn may return storage owned
 // elsewhere: a parameter (borrowed from the caller), a global/field
 // (immortal), or fresh values (caller owns). Conservative: any alias
@@ -670,6 +753,7 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 		}
 	}
 	locals := map[string]bool{}
+	localInit := map[string]*ahoy.ASTNode{}
 	foundParam, foundStatic := false, false
 	var walk func(n *ahoy.ASTNode, depth int)
 	walk = func(n *ahoy.ASTNode, depth int) {
@@ -678,7 +762,7 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 		}
 		if n.Type == ahoy.NODE_RETURN_STATEMENT {
 			for _, child := range n.Children {
-				gen.classifyReturnValue(child, params, locals, body, &foundParam, &foundStatic, depth+1)
+				gen.classifyReturnValue(child, params, locals, localInit, body, &foundParam, &foundStatic, depth+1)
 			}
 			return
 		}
@@ -689,6 +773,17 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 			// what makes a `static` registry accessor safe to share.
 			if n.Value != "" && !n.IsStatic {
 				locals[n.Value] = true
+				if len(n.Children) > 0 && n.Children[0] != nil {
+					localInit[n.Value] = n.Children[0]
+				}
+			}
+		}
+		if n.Type == ahoy.NODE_ASSIGNMENT && n.Value != "" && len(n.Children) > 0 && n.Children[0] != nil {
+			// A local assigned from a param/global result keeps that
+			// value's aliasing (converted code loves `t = param; ...
+			// return t`). Last assignment wins — conservative is fine.
+			if locals[n.Value] {
+				localInit[n.Value] = n.Children[0]
 			}
 		}
 		for _, c := range n.Children {
@@ -709,7 +804,7 @@ func (gen *CodeGenerator) callAliasKind(fn string) callAliasInfo {
 // Param identifiers (or accesses rooted in one) borrow the caller's
 // argument; globals/fields are immortal; locals transfer fresh ownership.
 // Selects recurse branches; calls inherit single-hop via the cache.
-func (gen *CodeGenerator) classifyReturnValue(n *ahoy.ASTNode, params, locals map[string]bool, body *ahoy.ASTNode, foundParam, foundStatic *bool, depth int) {
+func (gen *CodeGenerator) classifyReturnValue(n *ahoy.ASTNode, params, locals map[string]bool, localInit map[string]*ahoy.ASTNode, body *ahoy.ASTNode, foundParam, foundStatic *bool, depth int) {
 	if n == nil || depth > 8 || (*foundParam) {
 		return
 	}
@@ -720,6 +815,10 @@ func (gen *CodeGenerator) classifyReturnValue(n *ahoy.ASTNode, params, locals ma
 		}
 		if params[n.Value] {
 			*foundParam = true
+		} else if init, ok := localInit[n.Value]; ok && init != nil {
+			// A local bound straight from a param/global keeps that
+			// value's aliasing — trace through the binding.
+			gen.classifyReturnValue(init, params, locals, localInit, body, foundParam, foundStatic, depth+1)
 		} else if !locals[n.Value] {
 			*foundStatic = true
 		}
@@ -738,7 +837,18 @@ func (gen *CodeGenerator) classifyReturnValue(n *ahoy.ASTNode, params, locals ma
 			if i == 0 {
 				continue
 			}
-			gen.classifyReturnValue(child, params, locals, body, foundParam, foundStatic, depth+1)
+			gen.classifyReturnValue(child, params, locals, localInit, body, foundParam, foundStatic, depth+1)
+		}
+	case ahoy.NODE_METHOD_CALL:
+		// Fresh-producing methods (dup(), upper(), ...) return new
+		// storage that does not alias the receiver — tracing into
+		// the receiver would misclassify the call as param-aliasing
+		// (and leak the receiver argument at call sites).
+		if ahoy.FreshStringMethods[n.Value] {
+			return
+		}
+		for _, c := range n.Children {
+			gen.classifyReturnValue(c, params, locals, localInit, body, foundParam, foundStatic, depth+1)
 		}
 	case ahoy.NODE_CALL:
 		if n.Value != "" && n.Value != body.Value {
@@ -751,7 +861,7 @@ func (gen *CodeGenerator) classifyReturnValue(n *ahoy.ASTNode, params, locals ma
 		}
 	default:
 		for _, c := range n.Children {
-			gen.classifyReturnValue(c, params, locals, body, foundParam, foundStatic, depth+1)
+			gen.classifyReturnValue(c, params, locals, localInit, body, foundParam, foundStatic, depth+1)
 		}
 	}
 }

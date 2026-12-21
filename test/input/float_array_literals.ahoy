@@ -1,0 +1,33 @@
+program float_array_literals
+
+? Float/f32 array literals and pushes must box elements as heap
+? doubles (the read paths dereference them): literals, pushes,
+? nested literals and chained reads all round-trip.
+
+@ main || do
+	expected: []
+
+	a: array[f32] = [f32(1.5), f32(2.5)]
+	print(a[0])
+	expected.push("1.500000")
+
+	b: array[float] = [2.5]
+	print(b[0])
+	expected.push("2.5")
+
+	c: array[f32] = []
+	c.push(f32(3.5))
+	print(c[0])
+	expected.push("3.500000")
+
+	d: array[array[f32]] = [[f32(3.5), f32(4.5)]]
+	print(d[0][1])
+	expected.push("4.500000")
+
+	e: array[array[f32]] = [[f32(0.0)]]
+	e[0][0] = f32(9.25)
+	print(e[0][0])
+	expected.push("9.250000")
+
+	print(expected)
+$

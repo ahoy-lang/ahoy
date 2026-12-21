@@ -1491,6 +1491,10 @@ func (p *Parser) parseSwitchStatement() *ASTNode {
 					stmt = p.parseIfStatement()
 				case TOKEN_ASSERT:
 					stmt = p.parseAssertStatement()
+				case TOKEN_UNSAFE:
+					stmt = p.parseUnsafeStatement()
+				case TOKEN_DEFER:
+					stmt = p.parseDeferStatement()
 				case TOKEN_GUARD:
 					stmt = p.parseGuardStatement()
 				case TOKEN_SWITCH:
@@ -1903,9 +1907,9 @@ func (p *Parser) parseLoop() *ASTNode {
 	if p.current().Type == TOKEN_ASSIGN && loopVar == nil {
 		// Bare `loop:` was removed: an infinite loop says so explicitly.
 		if !p.LintMode {
-			panic(fmt.Sprintf("bare `loop:` was removed; write `loop while true do` (or `loop do`) for an infinite loop (line %d)", p.current().Line))
+			panic(fmt.Sprintf("bare `loop:` was removed; write `loop while true do` for an infinite loop (line %d)", p.current().Line))
 		}
-		p.recordError("bare `loop:` was removed; write `loop while true do` (or `loop do`) for an infinite loop")
+		p.recordError("bare `loop:` was removed; write `loop while true do` for an infinite loop")
 		return p.newNode(ASTNode{Type: NODE_FOR_COUNT_LOOP, Value: "0", Children: []*ASTNode{}})
 	}
 	if p.current().Type == TOKEN_ASSIGN && loopVar != nil {
@@ -1948,6 +1952,14 @@ func (p *Parser) parseLoop() *ASTNode {
 			var stepExpr *ASTNode
 			if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "step" {
 				p.advance()
+				if p.current().Type == TOKEN_ASSIGN {
+					p.advance() // consume ':'
+				} else {
+					if !p.LintMode {
+						panic(fmt.Sprintf("`step N` was removed; write `step:N` (line %d)", p.current().Line))
+					}
+					p.recordError("`step N` was removed; write `step:N`")
+				}
 				stepExpr = p.parseExpression()
 			}
 
@@ -2059,7 +2071,12 @@ func (p *Parser) parseLoop() *ASTNode {
 				Line:     startLine,
 			})
 		} else if p.current().Type == TOKEN_DO {
-			// loop i:start do - infinite loop with an explicit counter start
+			// `loop i:start do` was removed: an infinite loop says
+			// `loop i:start while true do`.
+			if !p.LintMode {
+				panic(fmt.Sprintf("`loop %s:START do` was removed; write `loop %s:START while true do` for an infinite loop (line %d)", loopVar.Value, loopVar.Value, p.current().Line))
+			}
+			p.recordError(fmt.Sprintf("`loop %s:START do` was removed; write `loop %s:START while true do` for an infinite loop", loopVar.Value, loopVar.Value))
 			p.advance() // consume 'do'
 
 			// Both inline and multiline now require $ to close
@@ -2076,19 +2093,19 @@ func (p *Parser) parseLoop() *ASTNode {
 				Line:   loopVar.Line,
 				Column: loopVar.Column,
 			})
+			trueNode := p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "true", Line: startLine})
 			return p.newNode(ASTNode{
-				Type:     NODE_FOR_COUNT_LOOP,
-				Value:    loopVar.Value,
-				Children: []*ASTNode{loopVarNode, startExpr, body},
+				Type:     NODE_WHILE_LOOP,
+				Children: []*ASTNode{loopVarNode, startExpr, trueNode, body},
 				Line:     startLine,
 			})
 		} else if p.current().Type == TOKEN_ASSIGN {
 			// `loop i:start:` was removed: a counter loop that never ends
-			// says `loop i:START do` with an explicit start.
+			// says `loop i:START while true do` with an explicit start.
 			if !p.LintMode {
-				panic(fmt.Sprintf("`loop i:start:` was removed; write `loop i:START do` instead (line %d)", p.current().Line))
+				panic(fmt.Sprintf("`loop i:start:` was removed; write `loop i:START while true do` instead (line %d)", p.current().Line))
 			}
-			p.recordError("`loop i:start:` was removed; write `loop i:START do` instead")
+			p.recordError("`loop i:start:` was removed; write `loop i:START while true do` instead")
 			p.advance() // consume ':' so the body still parses
 
 			// Both inline and multiline now require $ to close
@@ -2127,6 +2144,14 @@ func (p *Parser) parseLoop() *ASTNode {
 		var stepExpr *ASTNode
 		if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "step" {
 			p.advance()
+			if p.current().Type == TOKEN_ASSIGN {
+				p.advance() // consume ':'
+			} else {
+				if !p.LintMode {
+					panic(fmt.Sprintf("`step N` was removed; write `step:N` (line %d)", p.current().Line))
+				}
+				p.recordError("`step N` was removed; write `step:N`")
+			}
 			stepExpr = p.parseExpression()
 		}
 
@@ -2374,13 +2399,19 @@ func (p *Parser) parseLoop() *ASTNode {
 			Line:     startLine,
 		})
 	} else if p.current().Type == TOKEN_DO {
-		// loop [i] do - infinite loop, optionally with counter
-		// (`loop i do` without a start was removed: say `loop i:0 do`.)
+		// Unconditional loops were removed: the one way to write an
+		// infinite loop is `loop while true do` (optionally counted:
+		// `loop i:0 while true do`).
 		if loopVar != nil {
 			if !p.LintMode {
-				panic(fmt.Sprintf("`loop i do` needs an explicit start; write `loop i:0 do` instead (line %d)", p.current().Line))
+				panic(fmt.Sprintf("`loop %s do` was removed; write `loop %s:0 while true do` for an infinite loop (line %d)", loopVar.Value, loopVar.Value, p.current().Line))
 			}
-			p.recordError("`loop i do` needs an explicit start; write `loop i:0 do` instead")
+			p.recordError(fmt.Sprintf("`loop %s do` was removed; write `loop %s:0 while true do` for an infinite loop", loopVar.Value, loopVar.Value))
+		} else {
+			if !p.LintMode {
+				panic(fmt.Sprintf("bare `loop do` was removed; write `loop while true do` for an infinite loop (line %d)", p.current().Line))
+			}
+			p.recordError("bare `loop do` was removed; write `loop while true do` for an infinite loop")
 		}
 		p.advance() // consume 'do'
 
@@ -2392,8 +2423,8 @@ func (p *Parser) parseLoop() *ASTNode {
 		p.blockDepth++
 		body := p.parseBlockUntilEnd("loop", startLine)
 
+		trueNode := p.newNode(ASTNode{Type: NODE_BOOLEAN, Value: "true", Line: startLine})
 		if loopVar != nil {
-			// loop i do - i starts at 0, increments each iteration
 			loopVarNode := p.newNode(ASTNode{
 				Type:   NODE_IDENTIFIER,
 				Value:  loopVar.Value,
@@ -2402,23 +2433,28 @@ func (p *Parser) parseLoop() *ASTNode {
 			})
 			zeroNode := p.newNode(ASTNode{Type: NODE_NUMBER, Value: "0"})
 			return p.newNode(ASTNode{
-				Type:     NODE_FOR_COUNT_LOOP,
-				Value:    loopVar.Value,
-				Children: []*ASTNode{loopVarNode, zeroNode, body},
+				Type:     NODE_WHILE_LOOP,
+				Children: []*ASTNode{loopVarNode, zeroNode, trueNode, body},
 				Line:     startLine,
 			})
-		} else {
-			// loop do - infinite loop without counter
-			return p.newNode(ASTNode{
-				Type:     NODE_FOR_COUNT_LOOP,
-				Value:    "0",
-				Children: []*ASTNode{body},
-			})
 		}
+		return p.newNode(ASTNode{
+			Type:     NODE_WHILE_LOOP,
+			Children: []*ASTNode{trueNode, body},
+			Line:     startLine,
+		})
 	} else {
+		// `loop true do` was never the way to write an infinite loop.
+		if p.current().Type == TOKEN_TRUE {
+			if !p.LintMode {
+				panic(fmt.Sprintf("`loop true do` is not valid; write `loop while true do` for an infinite loop (line %d)", p.current().Line))
+			}
+			p.recordError("`loop true do` is not valid; write `loop while true do` for an infinite loop")
+			return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
+		}
 		// Unexpected token
 		if !p.LintMode {
-			panic(fmt.Sprintf("Expected 'to', 'while', 'in', 'do', or ':' after loop%s at line %d",
+			panic(fmt.Sprintf("Expected 'to', 'while', 'in' or ':' after loop%s at line %d",
 				func() string {
 					if loopVar != nil {
 						return " " + loopVar.Value
@@ -2428,7 +2464,7 @@ func (p *Parser) parseLoop() *ASTNode {
 				}(),
 				p.current().Line))
 		}
-		p.recordError("Expected 'to', 'while', 'in', 'do', or ':' after loop")
+		p.recordError("Expected 'to', 'while', 'in' or ':' after loop")
 		return p.newNode(ASTNode{Type: NODE_WHILE_LOOP, Children: []*ASTNode{}})
 	}
 }
@@ -2895,6 +2931,11 @@ func (p *Parser) parseDeferStatement() *ASTNode {
 		statement = p.parsePanicStatement()
 	} else if p.current().Type == TOKEN_AHOY {
 		statement = p.parseAhoyStatement()
+	} else if p.current().Type == TOKEN_UNSAFE {
+		// `defer unsafe: free(p)` — the C-cleanup idiom the C converter
+		// emits for goto-fail blocks; the deferred unsafe block runs the
+		// deliberate release at function exit like any other defer.
+		statement = p.parseUnsafeStatement()
 	} else {
 		statement = p.parseExpression()
 	}

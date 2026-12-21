@@ -94,9 +94,11 @@ func editionDefine(edition string) (string, error) {
 }
 
 // releaseArchArgs returns the host release codegen defaults: a conservative
-// x86-64-v2 baseline (SSE4.2/POPCNT, no AVX requirement) and LTO. Both are
-// overridable: AHOY_MARCH=none disables the arch flag, AHOY_MARCH=<gcc -march>
-// overrides it, and AHOY_LTO=0 disables LTO. Non-x86 hosts only get LTO.
+// x86-64-v2 baseline (SSE4.2/POPCNT, no AVX requirement). LTO is opt-in via
+// AHOY_LTO=1 because a whole-program LTO link takes tens of seconds on large
+// games (the editor's 116 TUs spent ~31 s in every cached release link); the
+// ordinary -O3 object link is sub-second. AHOY_MARCH=none disables the arch
+// flag, AHOY_MARCH=<gcc -march> overrides it.
 func releaseArchArgs() []string {
 	out := []string{}
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
@@ -108,7 +110,8 @@ func releaseArchArgs() []string {
 			out = append(out, "-march="+march)
 		}
 	}
-	if os.Getenv("AHOY_LTO") != "0" {
+	lto := os.Getenv("AHOY_LTO")
+	if lto == "1" || lto == "on" || lto == "true" || lto == "auto" {
 		out = append(out, "-flto=auto")
 	}
 	return out
@@ -1603,6 +1606,20 @@ func pthreadFlags() []string {
 
 // defineList collects -D NAME flags. Names are made available to `when NAME:`
 // blocks, which emit #ifdef NAME into the generated C.
+// stringListFlag collects a repeatable, comma-separated flag (-I dir).
+type stringListFlag []string
+
+func (d *stringListFlag) String() string { return strings.Join(*d, ",") }
+
+func (d *stringListFlag) Set(value string) error {
+	for _, part := range strings.Split(value, ",") {
+		if name := strings.TrimSpace(part); name != "" {
+			*d = append(*d, name)
+		}
+	}
+	return nil
+}
+
 type defineList []string
 
 func (d *defineList) String() string { return strings.Join(*d, ",") }
@@ -1700,6 +1717,10 @@ func watchHeapMB(capMB int, interval time.Duration, onFire func(mb float64)) fun
 }
 
 func main() {
+	// Command-style entry points (ahoy test/repl/dap/keygen/sign-lock).
+	if maybeRunSubcommand(os.Args[1:]) {
+		return
+	}
 	// Define CLI flags
 	fileFlag := flag.String("f", "", "Input .ahoy source file")
 	runFlag := flag.Bool("r", false, "Run the compiled C program after compilation")
@@ -1754,6 +1775,19 @@ func main() {
 	emitCFlag := flag.Bool("emit-c", false, "Emit unity C on stdout (or -emit-c-out) and exit")
 	emitCOutFlag := flag.String("emit-c-out", "-", "Output for -emit-c: path, or - for stdout")
 	emitManifestFlag := flag.String("emit-manifest", "", "Write the -emit-c build manifest JSON to this path")
+	// -from-c: convert a C header (.h) to .ahoy declarations and exit (no C
+	// compile, no run). -from-c-arena records the allocation strategy for
+	// Phase 2 body conversion; header mode converts declarations only.
+	fromCFlag := flag.Bool("from-c", false, "Convert a C header/source file (-f) to .ahoy and exit")
+	fromCOutFlag := flag.String("from-c-out", "", "Output for -from-c: path, or - for stdout (default: input name with .ahoy)")
+	fromCModeFlag := flag.String("from-c-mode", "auto", "Conversion mode: auto, doc, decls, or full (.c bodies; Phase 2)")
+	fromCArenaFlag := flag.String("from-c-arena", "preserve", "Allocation strategy for converted bodies: preserve, owned, frame, or scene")
+	fromCReportFlag := flag.String("from-c-report", "", "Write the -from-c JSON conversion report to this path")
+	fromCStrictFlag := flag.Bool("from-c-strict", false, "Fail -from-c on the first unsupported C construct")
+	fromCTargetFlag := flag.String("from-c-target", "", "C ABI for -from-c type mapping: linux/macos/web (LP64 long) or windows (LLP64 long)")
+	fromCNoFormatFlag := flag.Bool("from-c-no-format", false, "Skip the formatter pass on -from-c output (debug aid)")
+	var fromCIncDirs stringListFlag
+	flag.Var(&fromCIncDirs, "I", "Include path for -from-c (repeatable)")
 	helpFlag := flag.Bool("h", false, "Show help")
 
 	flag.Parse()
@@ -1967,6 +2001,44 @@ func main() {
 		}
 		fmt.Printf("✓ Generated stdlib documentation: %s\n", filename)
 		return
+	}
+
+	// -from-c: pure text conversion, exits before any package loading or C
+	// compilation (the -format/-gen_stdlib_docs precedent).
+	if *fromCFlag {
+		if *fileFlag == "" {
+			fmt.Println("Error: -from-c needs an input file: -f <file.c|file.h> -from-c")
+			os.Exit(1)
+		}
+		conflicts := []struct {
+			on   bool
+			name string
+		}{
+			{*runFlag, "-r"}, {*noRunFlag, "-no-run"}, {*releaseFlag, "-release"},
+			{*hotReloadFlag, "-hotreload"}, {*coldReloadFlag, "-coldreload"},
+			{*seaFlag, "-sea"}, {*typedIRFlag, "-typed-ir"}, {*emitCFlag, "-emit-c"},
+			{*raceFlag, "-race"}, {*debugFlag, "-show_leaks"}, {*profileFlag, "-profile"},
+			{*formatFlag, "-format"}, {*lintFlag, "-lint"}, {*lockFlag, "-lock"},
+			{*callFlag != "", "-call"}, {*targetFlag != "", "-target"},
+		}
+		for _, c := range conflicts {
+			if c.on {
+				fmt.Printf("Error: -from-c cannot be combined with %s\n", c.name)
+				os.Exit(1)
+			}
+		}
+		os.Exit(runFromC(cConvertOptions{
+			Input:      *fileFlag,
+			Out:        *fromCOutFlag,
+			Mode:       *fromCModeFlag,
+			Arena:      *fromCArenaFlag,
+			ReportPath: *fromCReportFlag,
+			Strict:     *fromCStrictFlag,
+			NoFormat:   *fromCNoFormatFlag,
+			IncDirs:    []string(fromCIncDirs),
+			Defines:    defines,
+			Target:     *fromCTargetFlag,
+		}))
 	}
 
 	// Upfront checks. The entry file is read and tokenized here only for
@@ -2362,7 +2434,39 @@ func main() {
 			}
 		}
 		if !lintReused {
-			lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums, programFunctions)
+			if *incFlag {
+				// Per-file reuse: unchanged files are valid when their own
+				// source and the whole-program symbol tables are unchanged.
+				// Only files whose key misses are re-validated.
+				ctxKey := validationContextFingerprint(packages, defines)
+				symKey := validationSymbolsFingerprint(programNames, programMethods, programStructs, programEnums, programFunctions)
+				fileKeys := make(map[string]string)
+				toValidate := make([]*PackageFile, 0)
+				for _, p := range packages {
+					for i := range p.Files {
+						file := &p.Files[i]
+						key := computeChecksum(file.Content + "\x00" + ctxKey + "\x00" + symKey)
+						fileKeys[file.Path] = key
+						if errs, ok := GetBuildCache().GetFileValidation(file.Path, key); ok {
+							file.SemanticErrors = errs
+						} else {
+							toValidate = append(toValidate, file)
+						}
+					}
+				}
+				lintFilesParallel(toValidate, programNames, programMethods, programStructs, programEnums, programFunctions)
+				for _, p := range packages {
+					for i := range p.Files {
+						file := &p.Files[i]
+						GetBuildCache().SetFileValidation(file.Path, fileKeys[file.Path], file.SemanticErrors)
+					}
+				}
+				if !quietWarnings && len(toValidate) < len(fileKeys) {
+					fmt.Printf("✓ Reused %d cached file validation(s)\n", len(fileKeys)-len(toValidate))
+				}
+			} else {
+				lintPackagesParallel(packages, programNames, programMethods, programStructs, programEnums, programFunctions)
+			}
 			if *incFlag {
 				collected := make(map[string][]ahoy.ParseError)
 				for _, p := range packages {
@@ -3499,6 +3603,133 @@ func validationFingerprint(packages []*Package, defines defineList) string {
 	return computeChecksum(b.String())
 }
 
+// validationContextFingerprint covers the non-source inputs of the semantic
+// pass: file paths, -D defines, imported C header contents, edition, strict
+// mode and compiler identity. Per-file validation keys combine this with the
+// program symbol table and that one file's source hash.
+func validationContextFingerprint(packages []*Package, defines defineList) string {
+	var b strings.Builder
+	b.WriteString(inputFingerprint(packages, defines, false))
+	b.WriteString("\x00edition:" + currentEdition)
+	fmt.Fprintf(&b, "\x00strict:%t", ahoy.StrictLint)
+	appendCompilerIdentity(&b)
+	return computeChecksum(b.String())
+}
+
+func fpFunctionSig(b *strings.Builder, name string, params []ahoy.ParameterInfo, returns []string, inferRet bool) {
+	b.WriteString(name)
+	b.WriteByte('(')
+	for _, p := range params {
+		b.WriteString(p.Name)
+		b.WriteByte(':')
+		b.WriteString(p.Type)
+		b.WriteByte(',')
+	}
+	b.WriteString(")->")
+	for _, r := range returns {
+		b.WriteString(r)
+		b.WriteByte(',')
+	}
+	if inferRet {
+		b.WriteString("infer")
+	}
+	b.WriteByte(';')
+}
+
+// validationSymbolsFingerprint hashes exactly the whole-program tables passed
+// to ValidateSemanticsWithPathInProgramTypes. Function bodies are excluded so
+// changing one file's body does not invalidate every other file's cached
+// diagnostics; declaration changes do invalidate them.
+func validationSymbolsFingerprint(names []string, methods map[string]map[string]*ahoy.MethodEntry,
+	structs map[string]*ahoy.StructDefinition, enums map[string]*ahoy.EnumDefinition,
+	functions map[string]*ahoy.FunctionSignature) string {
+	var b strings.Builder
+	sortedNames := append([]string(nil), names...)
+	sort.Strings(sortedNames)
+	b.WriteString("N:")
+	for _, n := range sortedNames {
+		b.WriteString(n)
+		b.WriteByte('\x00')
+	}
+	b.WriteString("M:")
+	recvs := make([]string, 0, len(methods))
+	for r := range methods {
+		recvs = append(recvs, r)
+	}
+	sort.Strings(recvs)
+	for _, r := range recvs {
+		mnames := make([]string, 0, len(methods[r]))
+		for m := range methods[r] {
+			mnames = append(mnames, m)
+		}
+		sort.Strings(mnames)
+		for _, m := range mnames {
+			e := methods[r][m]
+			b.WriteString(r + "." + m + ":")
+			if e != nil {
+				if e.Info != nil {
+					fmt.Fprintf(&b, "i(%s|%s|%t|%t)", e.Info.Receiver, e.Info.Name, e.Info.Associated, e.Info.Pointer)
+				}
+				if e.Sig != nil {
+					fpFunctionSig(&b, e.Sig.Name, e.Sig.Parameters, e.Sig.ReturnTypes, e.Sig.IsInfer)
+				}
+			}
+			b.WriteByte(';')
+		}
+	}
+	b.WriteString("S:")
+	snames := make([]string, 0, len(structs))
+	for n := range structs {
+		snames = append(snames, n)
+	}
+	sort.Strings(snames)
+	for _, n := range snames {
+		d := structs[n]
+		if d == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "%s|%s|%t%t%t|", d.Name, d.Parent, d.IsContract, d.IsSum, d.IsC)
+		for _, f := range d.Fields {
+			fmt.Fprintf(&b, "%s:%s:%t%t%t,", f.Name, f.Type, f.IsStatic, f.IsConst, f.IsDefault)
+		}
+		b.WriteByte(';')
+	}
+	b.WriteString("E:")
+	enames := make([]string, 0, len(enums))
+	for n := range enums {
+		enames = append(enames, n)
+	}
+	sort.Strings(enames)
+	for _, n := range enames {
+		d := enums[n]
+		if d == nil {
+			continue
+		}
+		b.WriteString(d.Name + "|")
+		for _, mem := range d.Members {
+			if mem != nil {
+				b.WriteString(mem.Value + "=" + mem.DataType + ",")
+			}
+		}
+		b.WriteByte(';')
+	}
+	b.WriteString("F:")
+	fnames := make([]string, 0, len(functions))
+	for n := range functions {
+		fnames = append(fnames, n)
+	}
+	sort.Strings(fnames)
+	for _, n := range fnames {
+		f := functions[n]
+		if f == nil {
+			continue
+		}
+		fpFunctionSig(&b, f.Name, f.Parameters, f.ReturnTypes, f.IsInfer)
+		b.WriteByte(';')
+	}
+	return computeChecksum(b.String())
+}
+
 // emitterContextFingerprint hashes only the inputs that can change a function's
 // emitted C without changing that function's own source file or the shared
 // preamble (both already part of functionIRKey): -D defines and imported C
@@ -3579,6 +3810,10 @@ func lintPackagesParallel(packages []*Package, programNames []string, programMet
 			files = append(files, &p.Files[i])
 		}
 	}
+	lintFilesParallel(files, programNames, programMethods, programStructs, programEnums, programFunctions)
+}
+
+func lintFilesParallel(files []*PackageFile, programNames []string, programMethods map[string]map[string]*ahoy.MethodEntry, programStructs map[string]*ahoy.StructDefinition, programEnums map[string]*ahoy.EnumDefinition, programFunctions map[string]*ahoy.FunctionSignature) {
 	if len(files) == 0 {
 		return
 	}
@@ -3849,7 +4084,7 @@ func showHelp() {
 	fmt.Println("  -r            Run the compiled C program")
 	fmt.Println("  -no-run       Compile the executable without running it (debugger build tasks)")
 	fmt.Println("  -call <name>  Run a declared no-argument function instead of main")
-	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3, LTO, x86-64-v2; AHOY_LTO=0 / AHOY_MARCH=none opt out)")
+	fmt.Println("  -release      Use optimizing compiler (gcc/clang -O3, x86-64-v2; AHOY_LTO=1 enables LTO, AHOY_MARCH=none opt out)")
 	fmt.Println("  -profile      Profile the program with gprof (implies -r; gcc/clang -pg)")
 	fmt.Println("  -profile-top  Functions shown in the -profile flat report (default 25)")
 	fmt.Println("  -race         Build with ThreadSanitizer (gcc/clang) to report data races")
@@ -3874,6 +4109,14 @@ func showHelp() {
 	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")
 	fmt.Println("  -emit-c-out <path>  -emit-c output path (default - = stdout)")
 	fmt.Println("  -emit-manifest <path>  Write the -emit-c build manifest JSON")
+	fmt.Println("  -from-c       Convert a C header/source file (-f) to .ahoy and exit (no C compile)")
+	fmt.Println("  -from-c-out <p>  -from-c output path (default: input name with .ahoy; - = stdout)")
+	fmt.Println("  -from-c-mode <m>  doc | decls | foreign | treesitter | full (default auto: .h=doc, .c=full)")
+	fmt.Println("  -from-c-arena <m>  preserve | owned | frame | scene (default preserve; .c body conversion)")
+	fmt.Println("  -from-c-report <p>  Write the -from-c JSON conversion report to path")
+	fmt.Println("  -from-c-strict  Fail -from-c on the first unsupported C construct")
+	fmt.Println("  -from-c-target <t>  C ABI: linux/macos/web (LP64) or windows (LLP64 long)")
+	fmt.Println("  -I <dir>        Include path for -from-c (repeatable)")
 	fmt.Println("  -D NAME       Define NAME for `when NAME then` blocks (repeatable, comma-separated)")
 	fmt.Println("  -edition TAG  Language edition: legacy or dated tag (default 2026-11)")
 	fmt.Println("  -lock         Generate ahoy.lock from ahoy.toml (semver ranges + checksums)")

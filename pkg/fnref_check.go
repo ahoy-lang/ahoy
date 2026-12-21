@@ -114,6 +114,8 @@ var FreshStringMethods = map[string]bool{
 	"camel_case": true, "snake_case": true, "pascal_case": true, "kebab_case": true,
 	"get_file": true, "dup": true, "dupe": true,
 	"prefix": true, "byte_slice": true, "insert_at": true, "delete_range": true,
+	"codepoint_slice": true, "grapheme_at": true, "grapheme_slice": true,
+	"reverse_graphemes": true, "upper_unicode": true, "lower_unicode": true, "graphemes": true,
 	// dict.get returns a fresh heap copy of the value/default so callers can
 	// treat it like the other fresh-string methods.
 	"get": true,

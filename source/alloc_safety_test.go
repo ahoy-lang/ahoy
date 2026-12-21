@@ -148,6 +148,63 @@ $
 	}
 }
 
+// Huge identical-row nested defaults (converted fixed tables like
+// float[256][256][2]) collapse to one template row cloned at runtime
+// (ahoy_array_filled_clone) instead of megabytes of compound-literal
+// C. Cloned rows are independent shells with re-boxed float slots:
+// writes to one cell must not leak into sibling rows.
+func TestNestedIdenticalDefaultCloned(t *testing.T) {
+	withoutArenaMarks(t)
+	row := "[f32(0.0), f32(0.0)]"
+	mid := "[" + strings.Repeat(row+", ", 15) + row + "]"
+	outer := "[" + strings.Repeat(mid+", ", 15) + mid + "]"
+	src := "program safe\n\nstruct Buf:\n  z: array[array[array[f32]]] = " + outer + "\n$\n\n@ main || do\n  b: Buf = Buf{}\n  b.z[1][2][0] = f32(3.5)\n  b.z[1][2][1] = f32(4.5)\n  b.z[2][2][0] = f32(9.0)\n  print(b.z[1][2][0])\n  print(b.z[1][2][1])\n  print(b.z[2][2][0])\n  print(b.z[1][3][0])\n  print(b.z[3][2][0])\n$\n"
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "safe.ahoy")
+	header, files := generateC(ast, "safe.ahoy")
+	c := buildUnityC(header, files)
+	if !strings.Contains(c, "ahoy_array_filled_clone") {
+		t.Error("generated C missing ahoy_array_filled_clone for nested identical default")
+	}
+	if len(c) > 300_000 {
+		t.Errorf("generated C unexpectedly large for cloned default: %d bytes", len(c))
+	}
+	got := runGeneratedC(t, c)
+	want := "3.500000\n4.500000\n9.000000\n0.000000\n0.000000\n"
+	if got != want {
+		t.Errorf("cloned default aliasing: got %q want %q", got, want)
+	}
+}
+
+// Float-expression pushes into array[f32] must box as floats: binary
+// type promotion recognized only float/double spellings, so
+// (a + b) / f32(2.0) over f32 vars inferred int and stored the raw
+// truncated value into float slots (pop_float then dereferenced the
+// integer bit pattern — stb_truetype's tessellation stack crashed).
+func TestF32ExpressionPushBoxesFloat(t *testing.T) {
+	withoutArenaMarks(t)
+	src := `program safe
+@ main || do
+	s: array[f32] = []
+	a: f32 = f32(561.0)
+	b: f32 = f32(495.0)
+	s.push(a)
+	s.push(((a + b) / f32(2.0)))
+	s.push((a * f32(1.5)))
+	print(s.pop())
+	print(s.pop())
+	print(s.pop())
+$
+`
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "safe.ahoy")
+	header, files := generateC(ast, "safe.ahoy")
+	c := buildUnityC(header, files)
+	got := runGeneratedC(t, c)
+	want := "841.500000\n528.000000\n561.000000\n"
+	if got != want {
+		t.Errorf("f32 push boxing: got %q want %q", got, want)
+	}
+}
+
 func TestFullWidthUint64LiteralAccepted(t *testing.T) {
 	src := `program safe
 @ main || do

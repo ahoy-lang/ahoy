@@ -1422,7 +1422,7 @@ $
 	}
 	legacy := runBackend(t, dir, source, "legacy_missing", false)
 	typed := runBackend(t, dir, source, "typed_missing", true)
-	want := "E: \nE1: 1\nD: \nT: \nTL: !\n"
+	want := "E: 0\nE1: 1\nD: \nT: \nTL: !\n"
 	if legacy != want {
 		t.Fatalf("legacy missing-key output changed: got %q, want %q", legacy, want)
 	}

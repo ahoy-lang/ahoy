@@ -1,0 +1,88 @@
+? Small assertion library for `ahoy test` user programs.
+?
+? Usage:
+?   import "../libs/test.ahoy"
+?   @ main || do
+?     ok: bool = true
+?     ok = test_eq_int("adds", 2 + 2, 4) and ok
+?     ok = test_eq_str("greets", "hi", "hi") and ok
+?     test_done("example", ok)
+?   $
+?
+? Every helper prints PASS/FAIL and returns bool; test_done exits non-zero
+? when any failure is passed so `ahoy test` reports it without extra code.
+
+@ test_ok |name:string, cond:bool| bool do
+  if cond then
+    print("PASS ", name)
+  $
+  if not cond then
+    print("FAIL ", name)
+  $
+  return cond
+$
+
+@ test_eq_int |name:string, got:int, want:int| bool do
+  ok: bool = got is want
+  if not ok then
+    print("FAIL ", name, ": got ", got, " want ", want)
+    return false
+  $
+  print("PASS ", name)
+  return ok
+$
+
+@ test_eq_i64 |name:string, got:i64, want:i64| bool do
+  ok: bool = got is want
+  if not ok then
+    print("FAIL ", name, ": got ", got, " want ", want)
+    return false
+  $
+  print("PASS ", name)
+  return ok
+$
+
+@ test_eq_str |name:string, got:string, want:string| bool do
+  ok: bool = got is want
+  if not ok then
+    print("FAIL ", name, ": got [", got, "] want [", want, "]")
+    return false
+  $
+  print("PASS ", name)
+  return ok
+$
+
+@ test_eq_bool |name:string, got:bool, want:bool| bool do
+  ok: bool = got is want
+  if not ok then
+    print("FAIL ", name, ": got ", got, " want ", want)
+    return false
+  $
+  print("PASS ", name)
+  return ok
+$
+
+@ test_near |name:string, got:float, want:float, eps:float| bool do
+  ok: bool = abs(got - want) <= eps
+  if not ok then
+    print("FAIL ", name, ": got ", got, " want ", want, " eps ", eps)
+    return false
+  $
+  print("PASS ", name)
+  return ok
+$
+
+@ test_fail |name:string| bool do
+  print("FAIL ", name)
+  return false
+$
+
+@ test_done |name:string, ok:bool| int do
+  if ok then
+    print("TEST ", name, ": OK")
+    return 0
+  $
+  print("TEST ", name, ": FAILED")
+  exit(1)
+  return 1
+$

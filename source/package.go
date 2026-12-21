@@ -357,12 +357,14 @@ func (pm *PackageManager) LoadPackageFromFile(mainFilePath string) (*Package, er
 			continue
 		}
 		if result.err != nil {
-			// Skip files that fail to parse instead of failing the whole package.
-			// Only report it when the file could have joined this build
-			// (same program): headerless files are standalone and never
-			// merge, so their breakage is none of this build's business.
-			if peekProgramName(result.path) == mainFile.ProgramName {
-				fmt.Printf("Warning: Skipping file %s due to error: %v\n", filepath.Base(result.path), result.err)
+			// A file that belongs to this program must not be skipped silently:
+			// the build would succeed with missing functions or stale errors.
+			// Headerless files are standalone and never merge, so their
+			// breakage is none of this build's business (unless the manifest
+			// explicitly pinned the source list).
+			manifestPinned := manifest != nil && len(manifest.Sources) > 0
+			if peekProgramName(result.path) == mainFile.ProgramName || manifestPinned {
+				return nil, fmt.Errorf("parse error in %s: %w", filepath.Base(result.path), result.err)
 			}
 			continue
 		}
@@ -511,16 +513,17 @@ func (pm *PackageManager) LoadPackageFromDirectory(dirPath string) (*Package, er
 		}
 	}
 
-	// Report parse failures only for files that could have joined one
-	// of the grouped programs (or carry no readable header, where we
-	// cannot tell): unrelated breakage stays quiet.
+	// A parse failure in a file that belongs to one of the imported programs
+	// is a hard error. The old warning-and-skip path let a broken engine or
+	// library file disappear from the build. Unrelated/headerless files stay
+	// ignored as before.
 	for _, f := range loadFailures {
 		if f.peek == "" {
-			fmt.Printf("Warning: Skipping file %s due to error: %v\n", f.name, f.err)
+			fmt.Fprintf(os.Stderr, "Warning: Skipping headerless file %s due to error: %v\n", f.name, f.err)
 			continue
 		}
 		if _, ok := packageFiles[f.peek]; ok {
-			fmt.Printf("Warning: Skipping file %s due to error: %v\n", f.name, f.err)
+			return nil, fmt.Errorf("parse error in imported package file %s: %w", f.name, f.err)
 		}
 	}
 

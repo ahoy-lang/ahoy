@@ -30,13 +30,13 @@ loop m:0 while m <= 5 do ahoy|"Still going\n"|
 
 ```ahoy
 ? Forever loop with counter (must use break)
-loop n:0 do
+loop n:0 while true do
     print|f"Iteration {n}\n"|
     if n is 5 do halt
 $
 
 ? Forever loop break first loop though
-loop do
+loop while true do
     ahoy|"Infinite!\n"|
     halt
 $
@@ -177,12 +177,12 @@ loop x in arr do
 ### 3. Break out of infinite loops
 ```ahoy
 ? Good
-loop counter:0 do
+loop counter:0 while true do
     print|f"{counter}\n"|
     if counter is 100 do break
 
 ? Bad (truly infinite, program hangs)
-loop do
+loop while true do
     ahoy|"Forever!"|
 ```
 
@@ -203,7 +203,7 @@ loop:1 to 10 then
 |----------------------|------------------------|-------------------------|
 | Range loop           | `loop:1 to 10 then`    | `loop i from 1 to 10 do`|
 | While loop           | `loop:x < 10 then`     | `loop x:0 while x < 10 do` |
-| Forever loop         | `loop:0 then`          | `loop do` or `loop i:`  |
+| Forever loop         | `loop:0 then`          | `loop while true do`   |
 | If statement         | `if x is 5 then`       | `if x is 5 do`          |
 | String interpolation | `ahoy|"x=%d\n", x|`    | `print|f"x={x}\n"|`     |
 

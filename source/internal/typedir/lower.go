@@ -2328,6 +2328,12 @@ func (b *builder) lowerExprFor(node *ahoy.ASTNode, expected Type) (*Expr, error)
 	if node.Type == ahoy.NODE_NULL_LITERAL && expected.IsPtr() {
 		return b.newExpr(Expr{Kind: ExprLiteral, Type: expected, Value: "NULL", Position: b.pos(node)}), nil
 	}
+	// Numeric literals take their destination's width/signedness. Otherwise
+	// `u: u64 = 18446744073709551615` lowered as an int literal and was later
+	// converted through double, losing the low bits (and printing 2^64).
+	if node.Type == ahoy.NODE_NUMBER && expected.IsNumeric() {
+		return b.newExpr(Expr{Kind: ExprLiteral, Type: expected, Value: node.Value, Position: b.pos(node)}), nil
+	}
 	if node.Type == ahoy.NODE_CALL && expected.IsValueType() {
 		b.externalHint = expected
 		defer func() { b.externalHint = TypeVoid }()
@@ -3275,8 +3281,8 @@ func (b *builder) lowerFString(node *ahoy.ASTNode) (*Expr, error) {
 		if value.Type == TypeVoid {
 			return nil, b.errorf(piece, "cannot interpolate a void value")
 		}
-		if value.Type != TypeString {
-			value = b.newExpr(Expr{Kind: ExprStringify, Type: TypeString, Args: []*Expr{value}, Position: b.pos(piece)})
+		if value.Type != TypeString || piece.FormatSpec != "" {
+			value = b.newExpr(Expr{Kind: ExprStringify, Type: TypeString, Value: piece.FormatSpec, Args: []*Expr{value}, Position: b.pos(piece)})
 		}
 		if result == nil {
 			result = value
@@ -3521,7 +3527,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 			Args: []*Expr{base, size}, Position: b.pos(node)}), nil
 	}
 	if hint, ok := map[string]Type{
-		"fs_list": ArrayType(TypeString), "fs_read_text": TypeString,
+		"fs_list": ArrayType(TypeString), "fs_read_text": TypeString, "str_hash": TypeInt,
 		"fs_read_bytes": TypeString, "exec_capture": TypeString,
 		"path_join": TypeString, "path_parent": TypeString,
 		"path_name": TypeString, "cwd": TypeString, "exe_dir": TypeString,

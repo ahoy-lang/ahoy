@@ -1,0 +1,35 @@
+program compiler_features_test
+? expect: TEST  compiler_features : OK
+import "../../libs/test.ahoy"
+
+@ first[T] |xs:array[T]| T do
+  return xs[0]
+$
+@ twice |x:int| int do
+  return x + x
+$
+@ main || do
+  ok: bool = true
+  xs: array[int] = [4, 8, 15]
+  ok = test_eq_int("generic array[T]", first(xs), 4) and ok
+  ys: array[string] = ["a", "b"]
+  ok = test_eq_str("generic array[string]", first(ys), "a") and ok
+  x: float = 3.14159
+  ok = test_eq_str("fstring spec", f"{x:.2f} {42:04d} {255:x}", "3.14 0042 ff") and ok
+  raw: raw_string = `first
+second`
+  ok = test_eq_str("multiline raw", raw, "first\nsecond") and ok
+  s: string = "héllo😀"
+  ok = test_eq_int("codepoints", s.codepoint_len(), 6) and ok
+  ok = test_eq_int("graphemes family", "👨‍👩‍👧‍👦".grapheme_len(), 1) and ok
+  ok = test_eq_str("grapheme slice", s.grapheme_slice(1, 3), "él") and ok
+  ok = test_eq_str("unicode upper", "héllo".upper_unicode(), "HÉLLO") and ok
+  callbacks: array[fn|int|->int] = [&twice]
+  cb: fn|int|->int = callbacks[0]
+  ok = test_eq_int("fn array call", cb(21), 42) and ok
+  ch: Channel = channel_new(2)
+  ok = test_eq_bool("channel send", channel_send(ch, 99), true) and ok
+  ok = test_eq_i64("channel recv", channel_recv(ch), 99) and ok
+  channel_free(ch)
+  test_done("compiler_features", ok)
+$

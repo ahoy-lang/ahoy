@@ -403,9 +403,13 @@ func constantIntRange(t string) (min, max int64) {
 		return 0, 65535
 	case "u32":
 		return 0, 4294967295
-	case "i64", "u64":
+	case "i64", "u64", "int64_t", "uint64_t", "intptr_t", "uintptr_t",
+		"size_t", "ssize_t", "ptrdiff_t", "long", "unsigned long",
+		"long long", "unsigned long long":
 		// Stored as int64 bit patterns; the parser accepts the full uint64
-		// range for u64 (handled by the caller's literal check).
+		// range for u64 (handled by the caller's literal check). These
+		// are the 64-bit C size/pointer spellings (LP64) — they must not
+		// fall into the 32-bit default below.
 		return -9223372036854775807 - 1, 9223372036854775807
 	default:
 		return -2147483648, 2147483647
@@ -441,6 +445,9 @@ func validStringMethods() map[string]bool {
 		"match": true, "split": true, "count": true, "lpad": true, "rpad": true, "pad": true,
 		"strip": true, "get_file": true, "dup": true, "dupe": true, "prefix": true,
 		"byte_at": true, "byte_len": true, "byte_slice": true, "insert_at": true, "delete_range": true, "utf8_len": true,
+		"codepoint_len": true, "codepoint_at": true, "codepoint_slice": true,
+		"grapheme_len": true, "grapheme_at": true, "grapheme_slice": true, "graphemes": true,
+		"reverse_graphemes": true, "is_valid_utf8": true, "upper_unicode": true, "lower_unicode": true,
 	}
 }
 

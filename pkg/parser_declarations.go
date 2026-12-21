@@ -340,6 +340,28 @@ func (p *Parser) normalizeGenericType(t string) (string, string) {
 // (`(a = 1, b, c = 2): T`) and/or one scalar base after the type
 // (`(a, b, c = 2): T = 3`). It leaves the cursor at the comma, pipe, or
 // return-type colon.
+// isParamNameToken reports whether tok can serve as a parameter name at
+// this position: a word-like token (identifier or keyword spelling)
+// followed by a parameter separator. Structural tokens (`(`, `$`, `@`,
+// numbers, strings) never qualify.
+func (p *Parser) isParamNameToken(tok Token, next TokenType) bool {
+	switch next {
+	case TOKEN_ASSIGN, TOKEN_COMMA, TOKEN_PIPE, TOKEN_EQUALS, TOKEN_RPAREN:
+	default:
+		return false
+	}
+	if tok.Value == "" {
+		return false
+	}
+	for i, r := range tok.Value {
+		isWord := r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (i > 0 && r >= '0' && r <= '9')
+		if !isWord {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool) {
 	var group groupedParamGroup
 	startLine := p.current().Line
@@ -350,7 +372,7 @@ func (p *Parser) parseGroupedParams(allowDefaults bool) (groupedParamGroup, bool
 	var perName []*ASTNode
 
 	for p.current().Type != TOKEN_RPAREN && p.current().Type != TOKEN_EOF {
-		if p.current().Type != TOKEN_IDENTIFIER {
+		if p.current().Type != TOKEN_IDENTIFIER && !p.isParamNameToken(p.current(), p.peek(1).Type) {
 			msg := fmt.Sprintf("Expected a parameter name inside the group at line %d", p.current().Line)
 			if p.LintMode {
 				p.recordErrorAtLine(msg, p.current().Line)
@@ -536,6 +558,9 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			vars[name] = true
 		}
 		fn.SetGenericParams(names, constraints)
+		// Named generic functions always enter the specializer, even when
+		// every parameter type is a composite containing T (array[T]).
+		fn.HasGenerics = true
 		p.genericVars = append(p.genericVars, vars)
 		p.genericConstraints = append(p.genericConstraints, constraints)
 		defer func() {
@@ -633,12 +658,17 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			continue
 		}
 
-		// Safety check: if current token is not an identifier, break to avoid infinite loop
-		if p.current().Type != TOKEN_IDENTIFIER {
+		// Safety check: if current token is not an identifier, break to avoid infinite loop.
+		// Word-like keyword tokens are also accepted as parameter names
+		// when a separator follows (`|array:int|`, `|on:int, x:int|`):
+		// C signatures routinely name parameters after Ahoy keywords, and
+		// the C converter emits them verbatim.
+		if p.current().Type != TOKEN_IDENTIFIER && !p.isParamNameToken(p.current(), p.peek(1).Type) {
 			break
 		}
 
-		paramName := p.expect(TOKEN_IDENTIFIER)
+		paramName := p.current()
+		p.advance()
 
 		var paramType string
 		var defaultValue *ASTNode
@@ -821,104 +851,132 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		}
 	}
 
-	// An empty body may omit the marker entirely: `@ f || void $`, including
-	// when the `$` sits on the next line.
-	if p.current().Type != TOKEN_END {
-		lookahead := p.pos
-		for lookahead < len(p.tokens) {
-			t := p.tokens[lookahead].Type
-			if t != TOKEN_NEWLINE && t != TOKEN_INDENT && t != TOKEN_DEDENT {
-				break
-			}
-			lookahead++
-		}
-		if lookahead < len(p.tokens) && p.tokens[lookahead].Type == TOKEN_END {
-			// A wrapped signature can put the closing `|` on an indented
-			// continuation and the empty body's `$` on the next line; the
-			// tokenizer emits NEWLINE/INDENT/DEDENT in between.
-			p.skipSignatureWhitespace()
-		} else {
-			p.consumeSignatureBodyMarker("a function signature")
-		}
-	}
-
-	// Skip newline after the signature marker
-	if p.current().Type == TOKEN_NEWLINE {
+	// Foreign declaration: `@ name |params| ret extern` — signature only;
+	// the definition lives in C. Codegen emits just a prototype, so a
+	// converted header can bind a library without import-ing it (and
+	// without shadowing its symbols with empty stubs).
+	foreign := false
+	if p.current().Type == TOKEN_EXTERN {
+		foreign = true
+		fn.SetForeign(true)
 		p.advance()
+		if p.current().Type == TOKEN_END {
+			p.advance()
+		}
+		if p.current().Type == TOKEN_NEWLINE {
+			p.advance()
+		}
+		if len(returnTypesArray) > 1 {
+			p.recordErrorAtLine("extern functions cannot have multiple return types (the C signature would differ)", name.Line)
+		}
+		if returnType == "infer" {
+			p.recordErrorAtLine("extern functions cannot use 'infer' return type", name.Line)
+		}
 	}
-
-	// Expect indent for function body
-	if p.current().Type == TOKEN_INDENT {
-		p.advance()
-	}
-
-	// In lint mode, save the function return type and clear function scope
 	var savedFunctionRet string
 	var savedFunctionScope map[string]string
 	var savedInFunctionBody bool
 	var savedFunctionName string
 	var savedDeclaredVars map[string]int
 	var savedAliased bool
-	if p.LintMode {
-		savedFunctionRet = p.currentFunctionRet
-		savedFunctionScope = p.functionScope
-		savedInFunctionBody = p.inFunctionBody
-		savedFunctionName = p.currentFunctionName
-		savedAliased = p.scopeAliased
-		// Save and clear declaredVars for function scope
-		savedDeclaredVars = p.declaredVars
-		p.declaredVars = make(map[string]int)
-		p.scopeAliased = false
-		p.currentFunctionRet = returnType
-		p.currentFunctionName = name.Value // Track current function name for recursion detection
-		p.inFunctionBody = true            // Mark that we're inside function body
-		// Create a COMPLETELY NEW function scope (don't copy from old one)
-		// Parameters have already been added to functionScope before we get here,
-		// so we need to extract just the current function's parameters and create a new scope
-		currentParams := make(map[string]string)
-		if params != nil {
-			for _, paramNode := range params.Children {
-				if paramNode != nil {
-					currentParams[paramNode.Value] = paramNode.DataType
+	var body *ASTNode
+	if foreign {
+		body = p.newNode(ASTNode{Type: NODE_BLOCK, Line: startLine})
+	} else {
+		// An empty body may omit the marker entirely: `@ f || void $`, including
+		// when the `$` sits on the next line.
+		if p.current().Type != TOKEN_END {
+			lookahead := p.pos
+			for lookahead < len(p.tokens) {
+				t := p.tokens[lookahead].Type
+				if t != TOKEN_NEWLINE && t != TOKEN_INDENT && t != TOKEN_DEDENT {
+					break
 				}
+				lookahead++
+			}
+			if lookahead < len(p.tokens) && p.tokens[lookahead].Type == TOKEN_END {
+				// A wrapped signature can put the closing `|` on an indented
+				// continuation and the empty body's `$` on the next line; the
+				// tokenizer emits NEWLINE/INDENT/DEDENT in between.
+				p.skipSignatureWhitespace()
+			} else {
+				p.consumeSignatureBodyMarker("a function signature")
 			}
 		}
-		// Create new scope with only current function's parameters
-		p.functionScope = currentParams
-	}
 
-	// Parse body (function with :: syntax always uses '$')
-	p.inSignature = false
-	p.blockDepth++ // Opening a multi-line block
-	body := p.parseBlockUntilEnd("function", startLine)
-
-	// Track the function-level `$` so a later surplus `$` can point back at
-	// the extra `$` that closed the function early. A surplus `$` inside the
-	// body closes the function itself (opens still balance), so the only
-	// reliable signal is what follows: indented code after the close means
-	// the body was cut short.
-	if p.LintMode {
-		closeLine := startLine
-		if p.pos > 0 && p.pos-1 < len(p.tokens) && p.tokens[p.pos-1].Type == TOKEN_END {
-			closeLine = p.tokens[p.pos-1].Line
+		// Skip newline after the signature marker
+		if p.current().Type == TOKEN_NEWLINE {
+			p.advance()
 		}
-		p.lastFuncName = name.Value
-		p.lastFuncStartLine = startLine
-		p.lastFuncCloseLine = closeLine
-		p.checkEarlyFunctionClose(name.Value, startLine, closeLine)
-	}
 
+		// Expect indent for function body
+		if p.current().Type == TOKEN_INDENT {
+			p.advance()
+		}
+
+		if p.LintMode {
+			savedFunctionRet = p.currentFunctionRet
+			savedFunctionScope = p.functionScope
+			savedInFunctionBody = p.inFunctionBody
+			savedFunctionName = p.currentFunctionName
+			savedAliased = p.scopeAliased
+			// Save and clear declaredVars for function scope
+			savedDeclaredVars = p.declaredVars
+			p.declaredVars = make(map[string]int)
+			p.scopeAliased = false
+			p.currentFunctionRet = returnType
+			p.currentFunctionName = name.Value // Track current function name for recursion detection
+			p.inFunctionBody = true            // Mark that we're inside function body
+			// Create a COMPLETELY NEW function scope (don't copy from old one)
+			// Parameters have already been added to functionScope before we get here,
+			// so we need to extract just the current function's parameters and create a new scope
+			currentParams := make(map[string]string)
+			if params != nil {
+				for _, paramNode := range params.Children {
+					if paramNode != nil {
+						currentParams[paramNode.Value] = paramNode.DataType
+					}
+				}
+			}
+			// Create new scope with only current function's parameters
+			p.functionScope = currentParams
+		}
+
+		// Parse body (function with :: syntax always uses '$')
+		p.inSignature = false
+		p.blockDepth++ // Opening a multi-line block
+		body = p.parseBlockUntilEnd("function", startLine)
+
+		// Track the function-level `$` so a later surplus `$` can point back at
+		// the extra `$` that closed the function early. A surplus `$` inside the
+		// body closes the function itself (opens still balance), so the only
+		// reliable signal is what follows: indented code after the close means
+		// the body was cut short.
+		if p.LintMode {
+			closeLine := startLine
+			if p.pos > 0 && p.pos-1 < len(p.tokens) && p.tokens[p.pos-1].Type == TOKEN_END {
+				closeLine = p.tokens[p.pos-1].Line
+			}
+			p.lastFuncName = name.Value
+			p.lastFuncStartLine = startLine
+			p.lastFuncCloseLine = closeLine
+			p.checkEarlyFunctionClose(name.Value, startLine, closeLine)
+		}
+
+	}
 	// parseBlockUntilEnd already consumes the '$' token and decrements blockDepth
 
 	// In lint mode, restore previous function context
 	if p.LintMode {
-		p.currentFunctionRet = savedFunctionRet
-		p.functionScope = savedFunctionScope
-		p.inFunctionBody = savedInFunctionBody
-		p.currentFunctionName = savedFunctionName
-		// Restore declaredVars
-		p.declaredVars = savedDeclaredVars
-		p.scopeAliased = savedAliased
+		if !foreign {
+			p.currentFunctionRet = savedFunctionRet
+			p.functionScope = savedFunctionScope
+			p.inFunctionBody = savedInFunctionBody
+			p.currentFunctionName = savedFunctionName
+			// Restore declaredVars
+			p.declaredVars = savedDeclaredVars
+			p.scopeAliased = savedAliased
+		}
 
 		// Register function signature for later validation
 		paramInfos := []ParameterInfo{}
@@ -1662,40 +1720,12 @@ func (p *Parser) parseAliasDeclaration() *ASTNode {
 	name := p.expect(TOKEN_IDENTIFIER)
 	p.expect(TOKEN_ASSIGN) // :
 
-	// Parse the type being aliased
+	// Parse the type being aliased. parseComplexReturnType covers function
+	// types, array[...] / dict<...>, generic instantiations, dotted names
+	// and pointer suffixes uniformly, including array[fn|...|->...].
 	var aliasedType string
-	if p.current().Type == TOKEN_INT_TYPE || p.current().Type == TOKEN_FLOAT_TYPE ||
-		p.current().Type == TOKEN_STRING_TYPE || p.current().Type == TOKEN_BOOL_TYPE ||
-		p.current().Type == TOKEN_CHAR_TYPE || p.current().Type == TOKEN_DICT_TYPE ||
-		p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_IDENTIFIER {
-		aliasedType = p.current().Value
-		p.advance()
-
-		// Handle array[type] syntax - supports nested arrays like array[array[int]]
-		if p.current().Type == TOKEN_LBRACKET {
-			p.advance()
-			// Check for nested array
-			if p.current().Type == TOKEN_ARRAY_TYPE && p.peek(1).Type == TOKEN_LBRACKET {
-				// Nested array - recursively build type string
-				innerType := p.current().Value
-				p.advance()
-				p.advance() // consume [
-				if p.current().Type == TOKEN_INT_TYPE || p.current().Type == TOKEN_FLOAT_TYPE ||
-					p.current().Type == TOKEN_STRING_TYPE || p.current().Type == TOKEN_BOOL_TYPE ||
-					p.current().Type == TOKEN_IDENTIFIER {
-					innerType = innerType + "[" + p.current().Value + "]"
-					p.advance()
-				}
-				p.expect(TOKEN_RBRACKET) // inner ]
-				aliasedType = aliasedType + "[" + innerType + "]"
-			} else if p.current().Type == TOKEN_INT_TYPE || p.current().Type == TOKEN_FLOAT_TYPE ||
-				p.current().Type == TOKEN_STRING_TYPE || p.current().Type == TOKEN_BOOL_TYPE ||
-				p.current().Type == TOKEN_IDENTIFIER {
-				aliasedType = aliasedType + "[" + p.current().Value + "]"
-				p.advance()
-			}
-			p.expect(TOKEN_RBRACKET)
-		}
+	if p.isTypeToken(p.current().Type) || p.current().Type == TOKEN_FN {
+		aliasedType = p.parseComplexReturnType()
 	} else {
 		errMsg := fmt.Sprintf("Expected type after 'alias %s:' at line %d", name.Value, startLine)
 		if p.LintMode {
@@ -1927,20 +1957,16 @@ func (p *Parser) checkBufferElem(elem string) {
 }
 
 func (p *Parser) parsePointerSuffix(fieldType string) string {
-	for p.current().Type == TOKEN_MULTIPLY {
-		p.advance()
-		fieldType += "*"
-	}
 	// `**` lexes as POWER: `char**` is two stars, not exponentiation.
-	for p.current().Type == TOKEN_POWER {
+	// Alternating runs (`char* + **`, `char** **`) are possible with
+	// spaces, so drain both token kinds until neither remains.
+	for p.current().Type == TOKEN_MULTIPLY || p.current().Type == TOKEN_POWER {
+		if p.current().Type == TOKEN_POWER {
+			fieldType += "**"
+		} else {
+			fieldType += "*"
+		}
 		p.advance()
-		fieldType += "**"
-	}
-	// Mixed `*` + `**` (e.g. `char* **` with spaces is already split, but
-	// `char***` lexes as `**` + `*`): drain any remainder.
-	for p.current().Type == TOKEN_MULTIPLY {
-		p.advance()
-		fieldType += "*"
 	}
 	return fieldType
 }
@@ -1981,22 +2007,24 @@ func (p *Parser) parseStructFieldType() (string, bool) {
 		p.advance()
 		if p.current().Type == TOKEN_LBRACKET {
 			p.advance() // consume [
-			fieldType += "[" + p.current().Value
-			p.advance() // consume type
+			element := p.parseComplexReturnType()
+			fieldType += "[" + element + "]"
 			p.expect(TOKEN_RBRACKET)
-			fieldType += "]"
 		}
 	case TOKEN_DICT_TYPE:
 		fieldType = "dict"
 		p.advance()
 		if p.current().Type == TOKEN_LANGLE {
 			p.advance() // consume <
-			fieldType += "<" + p.current().Value
-			p.advance() // consume key type
+			keyType := p.parseComplexReturnType()
+			valType := ""
 			if p.current().Type == TOKEN_COMMA {
 				p.advance()
-				fieldType += "," + p.current().Value
-				p.advance() // consume value type
+				valType = p.parseComplexReturnType()
+			}
+			fieldType += "<" + keyType
+			if valType != "" {
+				fieldType += "," + valType
 			}
 			p.expect(TOKEN_RANGLE)
 			fieldType += ">"
@@ -2017,10 +2045,15 @@ func (p *Parser) parseStructFieldType() (string, bool) {
 			p.advance()
 			p.advance() // [
 			p.checkBufferElem(p.current().Value)
-			fieldType += "[" + p.current().Value
-			p.advance() // consume type
+			if p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE {
+				// Nested collection element type (`array[array[T]]`).
+				inner, _ := p.parseStructFieldType()
+				fieldType += "[" + inner + "]"
+			} else {
+				elem := p.parseComplexReturnType()
+				fieldType += "[" + elem + "]"
+			}
 			p.expect(TOKEN_RBRACKET)
-			fieldType += "]"
 		default:
 			fieldType = p.current().Value
 			p.advance()
@@ -2598,22 +2631,30 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 								p.advance()
 								if p.current().Type == TOKEN_LBRACKET {
 									p.advance() // consume [
-									fieldType += "[" + p.current().Value
-									p.advance() // consume type
+									if p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE {
+										// Nested collection element type (`array[array[T]]`).
+										inner, _ := p.parseStructFieldType()
+										fieldType += "[" + inner + "]"
+									} else {
+										elem := p.parseComplexReturnType()
+										fieldType += "[" + elem + "]"
+									}
 									p.expect(TOKEN_RBRACKET)
-									fieldType += "]"
 								}
 							} else if p.current().Type == TOKEN_DICT_TYPE {
 								fieldType = "dict"
 								p.advance()
 								if p.current().Type == TOKEN_LANGLE {
 									p.advance() // consume <
-									fieldType += "<" + p.current().Value
-									p.advance() // consume key type
+									keyType := p.parseComplexReturnType()
+									valType := ""
 									if p.current().Type == TOKEN_COMMA {
 										p.advance()
-										fieldType += "," + p.current().Value
-										p.advance() // consume value type
+										valType = p.parseComplexReturnType()
+									}
+									fieldType += "<" + keyType
+									if valType != "" {
+										fieldType += "," + valType
 									}
 									p.expect(TOKEN_RANGLE)
 									fieldType += ">"
@@ -2707,22 +2748,30 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 					p.advance()
 					if p.current().Type == TOKEN_LBRACKET {
 						p.advance() // consume [
-						fieldType += "[" + p.current().Value
-						p.advance() // consume type
+						if p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE {
+							// Nested collection element type (`array[array[T]]`).
+							inner, _ := p.parseStructFieldType()
+							fieldType += "[" + inner + "]"
+						} else {
+							elem := p.parseComplexReturnType()
+							fieldType += "[" + elem + "]"
+						}
 						p.expect(TOKEN_RBRACKET)
-						fieldType += "]"
 					}
 				} else if p.current().Type == TOKEN_DICT_TYPE {
 					fieldType = "dict"
 					p.advance()
 					if p.current().Type == TOKEN_LANGLE {
 						p.advance() // consume <
-						fieldType += "<" + p.current().Value
-						p.advance() // consume key type
+						keyType := p.parseComplexReturnType()
+						valType := ""
 						if p.current().Type == TOKEN_COMMA {
 							p.advance()
-							fieldType += "," + p.current().Value
-							p.advance() // consume value type
+							valType = p.parseComplexReturnType()
+						}
+						fieldType += "<" + keyType
+						if valType != "" {
+							fieldType += "," + valType
 						}
 						p.expect(TOKEN_RANGLE)
 						fieldType += ">"
@@ -2734,10 +2783,15 @@ func (p *Parser) parseStructDeclaration() *ASTNode {
 					if p.current().Type == TOKEN_LBRACKET {
 						p.advance() // consume [
 						p.checkBufferElem(p.current().Value)
-						fieldType += "[" + p.current().Value
-						p.advance() // consume type
+						if p.current().Type == TOKEN_ARRAY_TYPE || p.current().Type == TOKEN_DICT_TYPE {
+							// Nested collection element type (`array[array[T]]`).
+							inner, _ := p.parseStructFieldType()
+							fieldType += "[" + inner + "]"
+						} else {
+							elem := p.parseComplexReturnType()
+							fieldType += "[" + elem + "]"
+						}
 						p.expect(TOKEN_RBRACKET)
-						fieldType += "]"
 					}
 				} else if p.current().Type == TOKEN_IDENTIFIER && p.current().Value == "view" && p.peek(1).Type == TOKEN_LBRACKET {
 					// Non-owning view field: view[int] / view[string].

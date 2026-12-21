@@ -121,6 +121,7 @@ const (
 	TOKEN_UNDERSCORE      // _ (discard placeholder in multiple returns)
 	TOKEN_STATIC          // static (function-local persistent storage)
 	TOKEN_UNSAFE          // unsafe (explicit free / FFI escape hatch)
+	TOKEN_EXTERN          // extern (foreign function declaration marker)
 	TOKEN_IF_REMOVED      // when (removed; write if)
 )
 
@@ -193,6 +194,7 @@ var keywords = map[string]TokenType{
 	"any":      TOKEN_ANY_TYPE,
 	"static":   TOKEN_STATIC,
 	"unsafe":   TOKEN_UNSAFE,
+	"extern":   TOKEN_EXTERN,
 	"error":    TOKEN_STRING_TYPE,
 }
 
@@ -208,6 +210,10 @@ func Tokenize(input string) []Token {
 // the LSP transport when this package is embedded in a language server, so
 // lexical problems must be returned as data rather than printed.
 func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
+	// Multiline backtick literals are folded onto their opening line first
+	// (with the same number of newlines appended as blank lines), because the
+	// fast scanner below is line-oriented. See multiline_raw.go.
+	input = rewriteMultilineRawStrings(input)
 	// Block comments are blanked out before the line-based scanner runs. Newlines
 	// and columns are preserved, so line numbers and diagnostics stay accurate.
 	code, blockErrors := stripBlockComments(input)
@@ -347,6 +353,21 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 				for i < len(content) && (isDigit(content[i]) || content[i] == '.' || content[i] == '_') {
 					i++
 				}
+				// Scientific exponent (1.5e-32, 2E10): consumed only when
+				// digits follow the optional sign, so a trailing `e`
+				// identifier stays a separate token.
+				if i < len(content) && (content[i] == 'e' || content[i] == 'E') {
+					j := i + 1
+					if j < len(content) && (content[j] == '+' || content[j] == '-') {
+						j++
+					}
+					if j < len(content) && isDigit(content[j]) {
+						i = j
+						for i < len(content) && (isDigit(content[i]) || content[i] == '_') {
+							i++
+						}
+					}
+				}
 				// Remove underscores from the number value (they're just for readability).
 				// Most literals have none; avoid allocating a replacement string.
 				numValue := content[start:i]
@@ -375,7 +396,7 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 				}
 
 				if i < len(content) {
-					value := content[start:i]
+					value := decodeRawString(content[start:i])
 					tokens = append(tokens, Token{
 						Type:   TOKEN_RAW_STRING,
 						Value:  value,

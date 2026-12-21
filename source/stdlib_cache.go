@@ -157,13 +157,15 @@ func generateStdlibCFile() string {
 // Every builtin the compiler can emit on demand is included so F12 reaches
 // the real implementation instead of a stub in the .ahoy signature file.
 var referenceFSBuiltins = []string{
-	"path_join", "path_parent", "path_name", "path_ends_with",
+	"path_join", "path_parent", "path_name", "path_ends_with", "str_hash",
 	"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
 	"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
 	"fs_read_text", "fs_read_bytes", "fs_write_bytes", "exec_capture",
 	"bytes_to_string", "string_to_bytes", "shell_quote", "clipboard_set",
 	"env_get", "ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
 	"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
+	"ptr_i16_at", "ptr_set_i16", "ptr_u16_at", "ptr_set_u16", "ptr_u32_at", "ptr_set_u32",
+	"ptr_i64_at", "ptr_set_i64", "ptr_u64_at", "ptr_set_u64", "ptr_f64_at", "ptr_set_f64",
 	"clock_string", "clock_ms", "cwd", "exe_dir",
 	"spawn_detached", "pid_alive", "proc_kill", "open_folder",
 	"argc", "argv",
@@ -322,7 +324,7 @@ func writeCMethodDoc(sb *strings.Builder, method StdlibFunc) {
 // reference each time was pure repeated cost. A sidecar version file lets a
 // steady-state build skip the generation entirely; bump this when stdlib.go's
 // definitions change so the LSP's copy is refreshed.
-const stdlibCacheVersion = "6"
+const stdlibCacheVersion = "8"
 
 // EnsureStdlibExists ensures the stdlib file exists in cache
 // This should be called during compiler initialization

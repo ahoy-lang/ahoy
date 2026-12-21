@@ -115,6 +115,7 @@ func cloneCodeGenerator(src *CodeGenerator) *CodeGenerator {
 	dst.mathBuiltins = copyMap(src.mathBuiltins)
 	dst.fsBuiltins = copyMap(src.fsBuiltins)
 	dst.sbBuiltins = copyMap(src.sbBuiltins)
+	dst.concurrencyBuiltins = copyMap(src.concurrencyBuiltins)
 	dst.funcSpawns = copyMap(src.funcSpawns)
 	dst.spawnScopes = copyMap(src.spawnScopes)
 	dst.spawnArgRoots = copyMapNodeSlice(src.spawnArgRoots)
@@ -133,6 +134,7 @@ func cloneCodeGenerator(src *CodeGenerator) *CodeGenerator {
 	dst.constantValues = copyMap(src.constantValues)
 	dst.poolSuffixes = append([]string(nil), src.poolSuffixes...)
 	dst.funcRefThunks = copyMap(src.funcRefThunks)
+	dst.rawFnAdapters = copyMap(src.rawFnAdapters)
 	dst.closureCaptures = copyMap(src.closureCaptures)
 	dst.lambdaValues = copyMap(src.lambdaValues)
 	dst.valueBindings = copyMap(src.valueBindings)
@@ -401,6 +403,13 @@ func generateProgramParallel(gen *CodeGenerator, ast *ahoy.ASTNode) {
 	// particular populate cFunctionNames/cNamespaces, includes and C type
 	// maps that function bodies read; cloning before they run left workers
 	// with PascalCase C names instead of the snake_case aliases.
+	globalsEmitted := false
+	emitGlobals := func() {
+		if !globalsEmitted && len(gen.pendingGlobals) > 0 && !gen.hasMainFunc {
+			globalsEmitted = true
+			gen.emitGlobalInits()
+		}
+	}
 	for _, child := range ast.Children {
 		if child == nil {
 			continue
@@ -411,11 +420,13 @@ func generateProgramParallel(gen *CodeGenerator, ast *ahoy.ASTNode) {
 		if child.Type == ahoy.NODE_FUNCTION {
 			continue
 		}
-		if child.Type == ahoy.NODE_VARIABLE_DECLARATION && gen.hasMainFunc {
+		if child.Type == ahoy.NODE_VARIABLE_DECLARATION && gen.promotedGlobals[child.Value] {
 			continue
 		}
+		emitGlobals()
 		gen.generateNodeInternal(child, true)
 	}
+	emitGlobals()
 
 	// Snapshot before the master starts generating non-function nodes, so
 	// workers see the complete pre-pass state and never read a mutating map.
@@ -544,7 +555,7 @@ func appendFuncCapture(gen *CodeGenerator, c *funcCode) {
 		trailingNL := strings.HasSuffix(c.closure, "\n")
 		lines := strings.Split(strings.TrimSuffix(c.closure, "\n"), "\n")
 		for i, line := range lines {
-			if strings.HasPrefix(line, "static void __ahoy_ref_") {
+			if strings.HasPrefix(line, "static void __ahoy_ref_") || strings.Contains(line, "__ahoy_rawfn_") {
 				name := line
 				if j := strings.IndexByte(name, '('); j > 0 {
 					name = name[:j]
@@ -573,16 +584,16 @@ func appendFuncCapture(gen *CodeGenerator, c *funcCode) {
 var mergeMapFields = []string{
 	"includes",
 	"arrayMethods", "stringMethods", "dictMethods", "mathBuiltins",
-	"fsBuiltins", "sbBuiltins", "funcSpawns", "jobTaskFunctions",
+	"fsBuiltins", "sbBuiltins", "concurrencyBuiltins", "funcSpawns", "jobTaskFunctions",
 	"sumStructs", "sumDestroyGenerated", "structDestroyGenerated",
-	"generatedTypes", "calledFunctions", "userFunctions", "funcRefThunks",
+	"generatedTypes", "calledFunctions", "userFunctions", "funcRefThunks", "rawFnAdapters",
 	"contractGenerated", "globalConstantGetters", "sumVariants", "structs",
 	"jsonVariables", "jsonStructs", "soaDestroyed",
 }
 
 var mergeBoolFields = []string{
 	"arrayImpls", "useJSON", "useJobs", "useSpawn", "topLevelSpawn",
-	"hasError", "hasMainFunc", "hasUntypedParams", "randHelperEmitted", "useSoa",
+	"hasError", "hasMainFunc", "hasUntypedParams", "randHelperEmitted", "useSoa", "rawFnBoxEmitted",
 }
 
 var mergeIntFields = []string{"varCounter", "maxMarkDepth"}

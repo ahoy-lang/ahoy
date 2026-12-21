@@ -390,6 +390,15 @@ func normaliseSpacing(line string, inParams bool) string {
 			pendingSpace = false
 			continue
 		}
+		// A `*` immediately before the `]`/`>` closing a collection type
+		// (`array[int*]`, `dict<string,int*>`) is a pointer-type suffix,
+		// not multiplication. Spacing it produced `array[int * ]`.
+		if ch == '*' && i+1 < len(runes) && (runes[i+1] == ']' || runes[i+1] == '>') {
+			trimTrailingSpace(&b)
+			b.WriteRune('*')
+			pendingSpace = false
+			continue
+		}
 		// `N*Type` in a return-type list is a count, not multiplication:
 		// keep it tight so formatting is idempotent.
 		if ch == '*' && insideReturnTypeRepeat(runes, i) {
@@ -409,6 +418,15 @@ func normaliseSpacing(line string, inParams bool) string {
 				b.WriteString(" ")
 				i++
 			}
+			pendingSpace = false
+			continue
+		}
+		// Scientific exponent sign (`1.5e-32`): the +/- belongs to the
+		// number token, not a binary operator — keep it tight or the
+		// formatted output no longer lexes as one literal.
+		if (ch == '-' || ch == '+') && !pendingSpace && i+1 < len(runes) &&
+			runes[i+1] >= '0' && runes[i+1] <= '9' && endsWithExponentMarker(b.String()) {
+			b.WriteRune(ch)
 			pendingSpace = false
 			continue
 		}
@@ -508,6 +526,31 @@ func isOperandEnd(ch rune) bool {
 		return true
 	}
 	return isWordRune(ch)
+}
+
+// endsWithExponentMarker reports whether s ends with `<number>e` or
+// `<number>E` (a scientific-notation literal scanned so far), so a
+// following sign is part of the literal.
+func endsWithExponentMarker(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	if last := s[len(s)-1]; last != 'e' && last != 'E' {
+		return false
+	}
+	i := len(s) - 2
+	for i >= 0 && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == '_') {
+		i--
+	}
+	// The digit run is the whole token: it must start at a boundary
+	// (not inside an identifier like `x1e`) and contain a digit.
+	if i == len(s)-2 {
+		return false
+	}
+	if i >= 0 && isWordRune(rune(s[i])) {
+		return false
+	}
+	return true
 }
 
 func lastNonSpaceRune(b *strings.Builder) rune {
@@ -1710,7 +1753,26 @@ func opensBlock(text string) bool {
 	if isContractMethodHeader(trimmed) {
 		return true
 	}
-	for _, keyword := range []string{"struct ", "struct:", "enum ", "enum:", "type ", "#if ", "contract ", "sum "} {
+	// `sum Name:` opens a sum declaration block; a variable named
+	// `sum` (`sum += x`) must not. Require the declaration shape.
+	if strings.HasPrefix(trimmed, "sum ") {
+		rest := strings.TrimSpace(trimmed[len("sum "):])
+		i := 0
+		for i < len(rest) && (rest[i] == '_' || (rest[i] >= 'a' && rest[i] <= 'z') || (rest[i] >= 'A' && rest[i] <= 'Z') || (rest[i] >= '0' && rest[i] <= '9')) {
+			i++
+		}
+		if i > 0 {
+			after := strings.TrimSpace(rest[i:])
+			if strings.HasPrefix(after, ":") && !strings.HasPrefix(after, "::") {
+				if strings.TrimSpace(after[1:]) == "" {
+					return true
+				}
+				// Inline variants on the declaration line: complete.
+				return false
+			}
+		}
+	}
+	for _, keyword := range []string{"struct ", "struct:", "enum ", "enum:", "type ", "#if ", "contract "} {
 		if strings.HasPrefix(trimmed, keyword) {
 			// `type Name = T` is an alias/contract-local type, not a block;
 			// only nested declarations `type Name:` open one.

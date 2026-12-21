@@ -1,0 +1,309 @@
+
+@ main || do
+  W: int = 24
+  H: int = 16
+  vcount: int = ((W * H) + W)
+  verts: f32 * = malloc(((vcount * 3) * sizeof(f32)))
+  loop y:0 to H do
+    loop x:0 to (W + 1) do
+      idx: int = ((y * (W + 1)) + x)
+      ptr_set_f32(verts, ((idx * 3) + 0), f32(x))
+      ptr_set_f32(verts, ((idx * 3) + 1), f32(y))
+      ptr_set_f32(verts, ((idx * 3) + 2), f32(((x * x) + y)) * f32(0.01))
+    $
+  $
+  tris: int = (((W - 1) * (H - 1)) * 2)
+  indices: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  t: int = 0
+  loop y:0 to (H - 1) do
+    loop x:0 to (W - 1) do
+      a: int = (((y * (W + 1)) + x))
+      b: int = (a + 1)
+      c: int = (a + (W + 1))
+      d: int = (c + 1)
+      ptr_set_u32(indices, t, u32(a))
+      t += 1
+      ptr_set_u32(indices, t, u32(b))
+      t += 1
+      ptr_set_u32(indices, t, u32(c))
+      t += 1
+      ptr_set_u32(indices, t, u32(b))
+      t += 1
+      ptr_set_u32(indices, t, u32(d))
+      t += 1
+      ptr_set_u32(indices, t, u32(c))
+      t += 1
+    $
+  $
+  i: int = tris
+  loop while (i > 1) do
+    uj: u32 = (u32(i) * u32(2654435761))
+    j: int = int((uj % u32(i)))
+    loop k:0 to 3 do
+      tmp: u32 = ptr_u32_at(indices, (((i - 1) * 3) + k))
+      ptr_set_u32(indices, (((i - 1) * 3) + k), ptr_u32_at(indices, ((j * 3) + k)))
+      ptr_set_u32(indices, ((j * 3) + k), tmp)
+    $
+    i -= 1
+  $
+  remap: u32 * = malloc((vcount * sizeof(u32)))
+  nu: size_t = meshopt_generateVertexRemap(remap, indices, (tris * 3), i64(verts), vcount, (3 * sizeof(f32)))
+  print(nu)
+  opt: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  meshopt_optimizeVertexCache(opt, indices, (tris * 3), vcount)
+  s: intptr_t = 0
+  loop i2:0 to (tris * 3) do
+    s += i64(ptr_u32_at(opt, i2)) * i64(((i2 % 7) + 1))
+  $
+  print(s)
+  print(ptr_u32_at(opt, 0))
+  print(ptr_u32_at(opt, ((tris * 3) - 1)))
+  nv: f32 * = malloc(((int(nu) * 3) * sizeof(f32)))
+  meshopt_remapVertexBuffer(i64(nv), i64(verts), vcount, (3 * sizeof(f32)), remap)
+  ni: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  meshopt_remapIndexBuffer(ni, indices, (tris * 3), remap)
+  s = 0
+  loop i3:0 to (int(nu) * 3) do
+    s += i64(int((ptr_f32_at(nv, i3) * f32(1000.0))))
+  $
+  print(s)
+  print(ptr_u32_at(ni, 5))
+  sni: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  ns: size_t = meshopt_simplifySloppy(sni, ni, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)), ((tris * 3) / 2), f32(0.01), null)
+  s = 0
+  loop i4:0 to int(ns) do
+    s += i64(ptr_u32_at(sni, i4)) * i64(((i4 % 7) + 1))
+  $
+  print(ns)
+  print(s)
+  print(ptr_u32_at(sni, (int(ns) - 1)))
+  dni: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  err: f32 = f32(0.0)
+  nd: size_t = meshopt_simplify(dni, ni, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)), ((tris * 3) / 2), f32(0.01), u32(0), &err)
+  s = 0
+  loop i5:0 to int(nd) do
+    s += i64(ptr_u32_at(dni, i5)) * i64(((i5 % 7) + 1))
+  $
+  print(nd)
+  print(s)
+  print(ptr_u32_at(dni, (int(nd) - 1)))
+  print(int((err * f32(1000000000.0))))
+  wts: f32 * = malloc((3 * sizeof(f32)))
+  ptr_set_f32(wts, 0, f32(1.0))
+  ptr_set_f32(wts, 1, f32(1.0))
+  ptr_set_f32(wts, 2, f32(1.0))
+  err2: f32 = f32(0.0)
+  wni: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  nw: size_t = meshopt_simplifyWithAttributes(wni, ni, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)), i64(nv), (3 * sizeof(f32)), wts, 3, null, ((tris * 3) / 2), f32(0.01), u32(0), &err2)
+  s = 0
+  loop i6:0 to int(nw) do
+    s += i64(ptr_u32_at(wni, i6)) * i64(((i6 % 7) + 1))
+  $
+  print(nw)
+  print(s)
+  print(ptr_u32_at(wni, (int(nw) - 1)))
+  print(int((err2 * f32(1000000000.0))))
+  pts: u32 * = malloc(((int(nu) * 3) * sizeof(u32)))
+  np: size_t = meshopt_simplifyPoints(pts, i64(nv), int(nu), (3 * sizeof(f32)), i64(nv), (3 * sizeof(f32)), f32(0.5), int(nu) / 2)
+  s = 0
+  loop i7:0 to int(np) do
+    s += i64(ptr_u32_at(pts, i7)) * i64(((i7 % 7) + 1))
+  $
+  print(np)
+  print(s)
+  s = 0
+  loop i8:0 to (int(nu) * 3) do
+    qv: u16 = meshopt_quantizeHalf(ptr_f32_at(nv, i8))
+    qd: f32 = meshopt_dequantizeHalf(qv)
+    s += i64(qv) * i64(((i8 % 7) + 1))
+    s += i64(int((qd * f32(100000.0))))
+  $
+  print(s)
+  vc: meshopt_VertexCacheStatistics = meshopt_analyzeVertexCache(ni, (tris * 3), int(nu), u32(16), u32(4), u32(0))
+  print(vc.vertices_transformed)
+  print(vc.warps_executed)
+  print(int((vc.acmr * f32(1000000.0))))
+  print(int((vc.atvr * f32(1000000.0))))
+  vf: meshopt_VertexFetchStatistics = meshopt_analyzeVertexFetch(ni, (tris * 3), int(nu), (3 * sizeof(f32)))
+  print(vf.bytes_fetched)
+  print(int((vf.overfetch * f32(1000000.0))))
+  od: meshopt_OverdrawStatistics = meshopt_analyzeOverdraw(opt, (tris * 3), verts, vcount, (3 * sizeof(f32)))
+  print(od.pixels_covered)
+  print(od.pixels_shaded)
+  print(int((od.overdraw * f32(1000000.0))))
+  odbuf: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  meshopt_optimizeOverdraw(odbuf, ni, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)), f32(1.01))
+  s = 0
+  loop i9:0 to (tris * 3) do
+    s += i64(ptr_u32_at(odbuf, i9)) * i64(((i9 % 7) + 1))
+  $
+  print(s)
+  print(ptr_u32_at(odbuf, ((tris * 3) - 1)))
+  sremap: u32 * = malloc((int(nu) * sizeof(u32)))
+  meshopt_spatialSortRemap(sremap, i64(nv), int(nu), (3 * sizeof(f32)))
+  s = 0
+  loop i10:0 to int(nu) do
+    s += i64(ptr_u32_at(sremap, i10)) * i64(((i10 % 7) + 1))
+  $
+  print(s)
+  print(ptr_u32_at(sremap, (int(nu) - 1)))
+  stri: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  meshopt_spatialSortTriangles(stri, ni, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)))
+  s = 0
+  loop i11:0 to (tris * 3) do
+    s += i64(ptr_u32_at(stri, i11)) * i64(((i11 % 7) + 1))
+  $
+  print(s)
+  print(ptr_u32_at(stri, ((tris * 3) - 1)))
+  stripbound: size_t = meshopt_stripifyBound((tris * 3))
+  strip: u32 * = malloc((int(stripbound) * sizeof(u32)))
+  nst: size_t = meshopt_stripify(strip, ni, (tris * 3), int(nu), u32(4294967295))
+  s = 0
+  loop i12:0 to int(nst) do
+    s += i64(ptr_u32_at(strip, i12)) * i64(((i12 % 7) + 1))
+  $
+  unstripped: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  nun: size_t = meshopt_unstripify(unstripped, strip, int(nst), u32(4294967295))
+  sus: intptr_t = 0
+  loop i13:0 to int(nun) do
+    sus += i64(ptr_u32_at(unstripped, i13)) * i64(((i13 % 7) + 1))
+  $
+  print(nst)
+  print(s)
+  print(nun)
+  print(sus)
+  encbound: size_t = meshopt_encodeIndexBufferBound((tris * 3), int(nu))
+  enc: u8 * = malloc(int(encbound))
+  eclen: size_t = meshopt_encodeIndexBuffer(enc, encbound, ni, (tris * 3))
+  s = 0
+  loop i14:0 to int(eclen) do
+    s += i64(ptr_u8_at(enc, i14)) * i64(((i14 % 7) + 1))
+  $
+  decidx: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  drc: int = meshopt_decodeIndexBuffer(i64(decidx), (tris * 3), 4, enc, int(eclen))
+  same3: int = 1
+  if (drc is not 0) then same3 = 0 $
+  loop i15:0 to (tris * 3) do
+    if (ptr_u32_at(decidx, i15) is not ptr_u32_at(ni, i15)) then same3 = 0 $
+  $
+  sdec: intptr_t = 0
+  loop i16:0 to (tris * 3) do
+    sdec += i64(ptr_u32_at(decidx, i16)) * i64(((i16 % 7) + 1))
+  $
+  print(eclen)
+  print(s)
+  print(drc)
+  print(same3)
+  print(sdec)
+  vencbound: size_t = meshopt_encodeVertexBufferBound(int(nu), (3 * sizeof(f32)))
+  venc: u8 * = malloc(int(vencbound))
+  vlen: size_t = meshopt_encodeVertexBuffer(venc, vencbound, i64(nv), int(nu), (3 * sizeof(f32)))
+  s = 0
+  loop i17:0 to int(vlen) do
+    s += i64(ptr_u8_at(venc, i17)) * i64(((i17 % 7) + 1))
+  $
+  decv: f32 * = malloc(((int(nu) * 3) * sizeof(f32)))
+  dvrc: int = meshopt_decodeVertexBuffer(i64(decv), int(nu), (3 * sizeof(f32)), venc, int(vlen))
+  same4: int = 1
+  if (dvrc is not 0) then same4 = 0 $
+  loop i18:0 to (int(nu) * 3) do
+    if (ptr_f32_at(decv, i18) is not ptr_f32_at(nv, i18)) then same4 = 0 $
+  $
+  print(vlen)
+  print(s)
+  print(dvrc)
+  print(same4)
+  meshlets: meshopt_Meshlet * = malloc((64 * sizeof(meshopt_Meshlet)))
+  mv: u32 * = malloc((4096 * sizeof(u32)))
+  mt: u8 * = malloc(16384)
+  nm: size_t = meshopt_buildMeshlets(meshlets, mv, mt, ni, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)), 64, 128, f32(0.25))
+  totv: int = 0
+  tott: int = 0
+  loop i19:0 to int(nm) do
+    totv += int(meshlets[i19].vertex_count)
+    tott += int((meshlets[i19].triangle_count * u32(3)))
+  $
+  s = 0
+  loop i20:0 to int(totv) do
+    s += i64(ptr_u32_at(mv, i20)) * i64(((i20 % 7) + 1))
+  $
+  loop i21:0 to int(tott) do
+    s += i64(ptr_u8_at(mt, i21)) * i64(((i21 % 5) + 1))
+  $
+  print(nm)
+  print(s)
+  print(meshlets[0].vertex_offset)
+  print(meshlets[0].vertex_count)
+  print(meshlets[0].triangle_offset)
+  print(meshlets[0].triangle_count)
+  nrm: f32 * = malloc(((int(nu) * 4) * sizeof(f32)))
+  loop i22:0 to int(nu) do
+    ptr_set_f32(nrm, ((i22 * 4) + 0), (ptr_f32_at(nv, ((i22 * 3) + 0)) * f32(0.1)))
+    ptr_set_f32(nrm, ((i22 * 4) + 1), (ptr_f32_at(nv, ((i22 * 3) + 1)) * f32(0.1)))
+    ptr_set_f32(nrm, ((i22 * 4) + 2), (ptr_f32_at(nv, ((i22 * 3) + 2)) * f32(0.1)))
+    ptr_set_f32(nrm, ((i22 * 4) + 3), f32(0.5))
+  $
+  octenc: u8 * = malloc((int(nu) * 4))
+  meshopt_encodeFilterOct(i64(octenc), int(nu), 4, 8, nrm)
+  s = 0
+  loop i23:0 to (int(nu) * 4) do
+    s += i64(ptr_u8_at(octenc, i23)) * i64(((i23 % 7) + 1))
+  $
+  octdec: u8 * = malloc((int(nu) * 4))
+  memcpy(octdec, octenc, (int(nu) * 4))
+  meshopt_decodeFilterOct(i64(octdec), int(nu), 4)
+  s2: intptr_t = 0
+  loop i24:0 to (int(nu) * 4) do
+    s2 += i64(ptr_u8_at(octdec, i24)) * i64(((i24 % 7) + 1))
+  $
+  print(s)
+  print(s2)
+  fetchremap: u32 * = malloc((int(nu) * sizeof(u32)))
+  nfr: size_t = meshopt_optimizeVertexFetchRemap(fetchremap, ni, (tris * 3), int(nu))
+  s = 0
+  loop i25:0 to int(nu) do
+    s += i64(ptr_u32_at(fetchremap, i25)) * i64(((i25 % 7) + 1))
+  $
+  print(nfr)
+  print(s)
+  print(ptr_u32_at(fetchremap, (int(nu) - 1)))
+  fetchidx: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  memcpy(fetchidx, ni, ((tris * 3) * sizeof(u32)))
+  fetchdest: f32 * = malloc(((int(nu) * 3) * sizeof(f32)))
+  nfd: size_t = meshopt_optimizeVertexFetch(i64(fetchdest), fetchidx, (tris * 3), i64(nv), int(nu), (3 * sizeof(f32)))
+  sf: intptr_t = 0
+  loop i26:0 to (int(nfd) * 3) do
+    sf += i64(int((ptr_f32_at(fetchdest, i26) * f32(1000.0))))
+  $
+  s = 0
+  loop i27:0 to (tris * 3) do
+    s += i64(ptr_u32_at(fetchidx, i27)) * i64(((i27 % 7) + 1))
+  $
+  print(nfd)
+  print(sf)
+  print(s)
+  print(ptr_u32_at(fetchidx, ((tris * 3) - 1)))
+  fetchidx2: u32 * = malloc(((tris * 3) * sizeof(u32)))
+  memcpy(fetchidx2, ni, ((tris * 3) * sizeof(u32)))
+  fetchin: f32 * = malloc(((int(nu) * 3) * sizeof(f32)))
+  memcpy(fetchin, nv, ((int(nu) * 3) * sizeof(f32)))
+  nfi: size_t = meshopt_optimizeVertexFetch(i64(fetchin), fetchidx2, (tris * 3), i64(fetchin), int(nu), (3 * sizeof(f32)))
+  sf = 0
+  loop i28:0 to (int(nfi) * 3) do
+    sf += i64(int((ptr_f32_at(fetchin, i28) * f32(1000.0))))
+  $
+  s = 0
+  loop i29:0 to (tris * 3) do
+    s += i64(ptr_u32_at(fetchidx2, i29)) * i64(((i29 % 7) + 1))
+  $
+  print(nfi)
+  print(sf)
+  print(s)
+  print(ptr_u32_at(fetchidx2, ((tris * 3) - 1)))
+  unsafe: free(verts)
+  unsafe: free(indices)
+  unsafe: free(remap)
+  unsafe: free(opt)
+  unsafe: free(nv)
+  unsafe: free(ni)
+$

@@ -45,7 +45,10 @@ for prog in "$TESTDIR"/input/leak_*.ahoy; do
     "$BIN" -single-tu -show_leaks -f "$prog" >/dev/null 2>&1 || { echo "  ahoy compile FAILED"; fail=1; continue; }
     if [ ! -f "$cfile" ]; then echo "  missing $cfile"; fail=1; continue; fi
     rm -f "$exe"
-    gcc -O1 -g "$cfile" -o "$exe" -lm 2>&1 | head -5
+    # NOT `| head -5`: closing the pipe early SIGPIPEs gcc mid-link when
+    # warnings exceed five lines, so no binary is produced (spurious FAIL
+    # on leak_buffer_lanes/leak_bytes_roundtrip, Dec 2026).
+    gcc -O1 -g "$cfile" -o "$exe" -lm 2>"$MEMTMP/gcc.log" || { tail -20 "$MEMTMP/gcc.log"; echo "  gcc FAILED (compile error)"; fail=1; continue; }
     if [ ! -x "$exe" ]; then echo "  gcc FAILED (no binary produced)"; fail=1; continue; fi
     out="$("$exe")" || { echo "  run FAILED"; fail=1; continue; }
     echo "  output tail: $(echo "$out" | tail -1)"

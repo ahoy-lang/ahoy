@@ -1,0 +1,30 @@
+program return_borrowed_string
+
+? Returning a borrowed container element as a string promotes to an
+? owned copy (strdup): the caller may free it at scope exit without
+? freeing the static storage. Regression: the pointer-valued return
+? branch shadowed the access-strdup branch for string returns.
+
+@ state || array[string] do
+  static a: array[string] = ["hello"]
+  return a
+$
+
+@ get || string do
+  s: array[string] = state()
+  return s[0]
+$
+
+@ main || do
+  expected: []
+  t1: string = get()
+  print(t1)
+  expected.push("hello")
+  t2: string = get()
+  print(t2)
+  expected.push("hello")
+  t3: string = get()
+  print(t3)
+  expected.push("hello")
+  print(expected)
+$

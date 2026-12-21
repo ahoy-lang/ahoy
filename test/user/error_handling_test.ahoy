@@ -1,0 +1,67 @@
+program error_handling_test
+? expect: TEST  error_handling : OK
+? expect: FAIL  failing read :  missing input
+import "../../libs/test.ahoy"
+import "../../libs/result.ahoy"
+
+@ load |ok:bool| string, error do
+  if ok then return "payload", null $
+  return "", "missing input"
+$
+
+@ read_number |ok:bool| int, error do
+  if ok then return 42, null $
+  return 0, "bad number"
+$
+
+@ main || do
+  ok: bool = true
+
+  ? documented (value, error) convention: null ok, message on failure
+  body: string = ""
+  err: error = null
+  body, err := load(true)
+  if err then ok = test_fail("unexpected load error") and ok $
+  if not err then
+    ok = test_eq_bool("result_ok", result_ok(err), true) and ok
+    ok = test_eq_bool("result_err", result_err(err), false) and ok
+    ok = test_eq_str("result_or value", result_or(body, "fallback", err), "payload") and ok
+    ok = test_eq_bool("option_is_some string", option_is_some(body), true) and ok
+    ok = test_eq_bool("option_is_none string", option_is_none(body), false) and ok
+  $
+
+  num: int = 0
+  nerr: error = null
+  num, nerr := read_number(true)
+  if nerr then ok = test_fail("unexpected number error") and ok $
+  if not nerr then
+    ok = test_eq_int("result_or int", result_or(num, -1, nerr), 42) and ok
+    ok = test_eq_bool("option_is_some int", option_is_some(num), true) and ok
+  $
+
+  ? failure path: error text survives helper unwrapping
+  bad_body: string = ""
+  bad_err: error = null
+  bad_body, bad_err = load(false)
+  if bad_err then
+    ok = test_eq_bool("result_err failure", result_err(bad_err), true) and ok
+    ok = test_eq_bool("result_ok failure", result_ok(bad_err), false) and ok
+    ok = test_eq_str("result_or fallback", result_or(bad_body, "fallback", bad_err), "fallback") and ok
+    ok = test_eq_str("success value empty", bad_body, "") and ok
+    ok = test_eq_bool("result_expect reports", result_expect(bad_err, "failing read"), false) and ok
+  $
+  if not bad_err then
+    ok = test_fail("expected failure") and ok
+  $
+
+  ? Option helpers use null as None; an empty string is still Some
+  none_str: string = null
+  ok = test_eq_bool("option_is_some null", option_is_some(none_str), false) and ok
+  ok = test_eq_bool("option_is_none null", option_is_none(none_str), true) and ok
+  ok = test_eq_str("option_or null", option_or(none_str, "none"), "none") and ok
+  ok = test_eq_str("option_expect present", option_expect("present", "x"), "present") and ok
+  ok = test_eq_bool("empty string is Some", option_is_some(""), true) and ok
+  ok = test_eq_str("option_or keeps present", option_or("value", "fallback"), "value") and ok
+
+  test_done("error_handling", ok)
+$

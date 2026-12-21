@@ -28,7 +28,7 @@
 - ✅ `skip` statement - continues to next iteration
 - ✅ Range loops: `loop 0 to 10 do`
 - ✅ Array iteration: `loop item in array do`
-- ✅ Count loops: `loop 0 do` or `loop do`
+- ✅ Count loops: `loop i:0 while true do` or `loop while true do`
 
 ### 4. Data Structures
 - ✅ Arrays: `[1, 2, 3]`

@@ -113,6 +113,27 @@ rejects `return value, ""` from a function whose second result is `error`.
 3. At the call site, unpack with `:=` and check before use — `if err then`,
    `if not err then`, or `guard err is null else return $`.
 
+## Uniform helper module
+
+`libs/result.ahoy` wraps the convention without hiding it — there is still no
+wrapper allocation and the value/error pair is exactly the function result:
+
+```ahoy
+import "libs/result.ahoy"
+
+body, err := load_text("level.scene")
+guard result_ok(err) else return $
+text: string = result_or(body, "default", err)
+if not result_expect(err, "load_text") then return $
+```
+
+`result_ok(err)` / `result_err(err)` / `result_or(value, fallback, err)` /
+`result_expect(err, context)` cover the Result side. The Option side uses
+`null` as None (`option_is_some(value)`, `option_is_none(value)`,
+`option_or(value, fallback)`, `option_expect(value, context)`); an empty
+string is still a present value because only `null` is falsy. The module has
+runtime coverage in `test/user/error_handling_test.ahoy`.
+
 ## Checker enforcement
 
 * Signature-inferred: only a second return of `error` is fallible. Plain

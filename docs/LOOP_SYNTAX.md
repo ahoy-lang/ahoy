@@ -11,8 +11,8 @@ This document describes the new loop syntax that has been implemented in Ahoy.
 - `loop i:0 to 5:` - Range loop with explicit start and end
 - `loop i:0 to 5:` - Range loop from 0 to end
 - `loop i:0 while condition:` - Conditional loop with explicit counter variable
-- `loop i:0 do` - Forever loop with explicit counter (use with halt)
-- `loop do` - Forever loop without counter (`loop while true do` says so explicitly; bare `loop:` was removed)
+- `loop i:0 while true do` - Forever loop with explicit counter (use with halt)
+- `loop while true do` - Forever loop without counter (the only way to write an infinite loop)
 - `loop while COND do` - Condition loop: runs while COND holds
 - `loop until COND do` - Runs till COND holds (clearer than negating by hand)
 - `loop i:0 while COND do` - Counter (from 0) plus condition
@@ -99,12 +99,12 @@ loop val:0 to values.length
     print|f"Value: {val}\n"|
 
 ? Loop forever with explicit counter dont run this as it will infinite loop
-loop i:0 do
+loop i:0 while true do
     print|f"Loop {i}\n"|
     if i is 5 do halt
 
 ? Loop forever without counter; dont run this
-loop do
+loop while true do
     ahoy|"Forever!\n"|
 
 ? Alternative syntax (also works)
@@ -161,15 +161,15 @@ See `test/input/new_loop_syntax_test.ahoy` for working examples.
 
 ## Step
 
-Range loops accept an optional `step` after the end bound. It is evaluated once,
-like the upper bound, and may be negative:
+Range loops accept an optional `step` after the end bound, written `step:N`. It is
+evaluated once, like the upper bound, and may be negative:
 
 ```ahoy
-loop i:0 to 10 step 2 do
+loop i:0 to 10 step:2 do
     print(i)          ? 0, 2, 4, 6, 8
 $
 
-loop j:10 to 0 step -3 do
+loop j:10 to 0 step:-3 do
     print(j)          ? 10, 7, 4, 1
 $
 ```

@@ -449,49 +449,116 @@ var StringMethods = map[string]StdlibFunc{
 		Params: "s:string", Doc: "Unicode character count (lead bytes); byte_len counts bytes",
 		Code: "int ahoy_string_utf8_len(const char* text) {\n    const char* s = text ? text : \"\";\n    int n = 0;\n    for (; *s; s++) if (((unsigned char)*s & 0xC0) != 0x80) n++;\n    return n;\n}\n",
 	},
+	"codepoint_len": {
+		Name: "ahoy_string_codepoint_len", Category: "string", MethodName: "codepoint_len", ReturnType: "int",
+		Params: "s:string", Doc: "Number of Unicode codepoints (same as utf8_len; invalid bytes count once)",
+	},
+	"codepoint_at": {
+		Name: "ahoy_string_codepoint_at", Category: "string", MethodName: "codepoint_at", ReturnType: "int",
+		Params: "s:string, i:int", Doc: "Unicode codepoint at codepoint index i, or -1 out of range/invalid",
+	},
+	"codepoint_slice": {
+		Name: "ahoy_string_codepoint_slice", Category: "string", MethodName: "codepoint_slice", ReturnType: "string",
+		Params: "s:string, a:int, b:int", Doc: "Slice [a,b) by Unicode codepoint index",
+	},
+	"grapheme_len": {
+		Name: "ahoy_string_grapheme_len", Category: "string", MethodName: "grapheme_len", ReturnType: "int",
+		Params: "s:string", Doc: "Number of extended grapheme clusters (combining marks, ZWJ emoji, flags)",
+	},
+	"grapheme_at": {
+		Name: "ahoy_string_grapheme_at", Category: "string", MethodName: "grapheme_at", ReturnType: "string",
+		Params: "s:string, i:int", Doc: "Extended grapheme cluster at index i (empty when out of range)",
+	},
+	"grapheme_slice": {
+		Name: "ahoy_string_grapheme_slice", Category: "string", MethodName: "grapheme_slice", ReturnType: "string",
+		Params: "s:string, a:int, b:int", Doc: "Slice [a,b) by extended grapheme cluster index",
+	},
+	"graphemes": {
+		Name: "ahoy_string_graphemes", Category: "string", MethodName: "graphemes", ReturnType: "array[string]",
+		Params: "s:string", Doc: "Split into an array of extended grapheme clusters",
+	},
+	"reverse_graphemes": {
+		Name: "ahoy_string_reverse_graphemes", Category: "string", MethodName: "reverse_graphemes", ReturnType: "string",
+		Params: "s:string", Doc: "Reverse a string by extended grapheme cluster (keeps combining marks/emoji intact)",
+	},
+	"is_valid_utf8": {
+		Name: "ahoy_string_is_valid_utf8", Category: "string", MethodName: "is_valid_utf8", ReturnType: "bool",
+		Params: "s:string", Doc: "True when the string is well-formed UTF-8",
+	},
+	"upper_unicode": {
+		Name: "ahoy_string_upper_unicode", Category: "string", MethodName: "upper_unicode", ReturnType: "string",
+		Params: "s:string", Doc: "Unicode-aware uppercase for ASCII, Latin, Greek and Cyrillic",
+	},
+	"lower_unicode": {
+		Name: "ahoy_string_lower_unicode", Category: "string", MethodName: "lower_unicode", ReturnType: "string",
+		Params: "s:string", Doc: "Unicode-aware lowercase for ASCII, Latin, Greek and Cyrillic",
+	},
 }
 
 // BuiltinFuncs contains built-in function definitions
 var BuiltinFuncs = map[string]StdlibFunc{
-	"print":           {Name: "print", Category: "builtin", MethodName: "print", ReturnType: "void", Params: "value:generic", Doc: "Prints a value to stdout"},
-	"log":             {Name: "log", Category: "builtin", MethodName: "log", ReturnType: "void", Params: "value:generic", Doc: "Logs a value with debug formatting"},
-	"panic":           {Name: "panic", Category: "builtin", MethodName: "panic", ReturnType: "void", Params: "message:string", Doc: "Terminates with error message"},
-	"assert":          {Name: "assert", Category: "builtin", MethodName: "assert", ReturnType: "void", Params: "condition:bool, message:string", Doc: "Asserts condition is true"},
-	"free":            {Name: "free", Category: "builtin", MethodName: "free", ReturnType: "void", Params: "ptr:intptr_t", Doc: "Frees heap-allocated memory"},
-	"ahoy_wait":       {Name: "ahoy_wait", Category: "builtin", MethodName: "ahoy_wait", ReturnType: "void", Params: "ms:int", Doc: "Joins every task spawned by the current function (implicit at function end). With ms, waits at most that long, then cancels the group and aborts listing the outstanding tasks"},
-	"ahoy_task_count": {Name: "ahoy_task_count", Category: "builtin", MethodName: "ahoy_task_count", ReturnType: "int", Params: "", Doc: "Number of tasks still outstanding in the current implicit group"},
-	"ahoy_tasks":      {Name: "ahoy_tasks", Category: "builtin", MethodName: "ahoy_tasks", ReturnType: "string", Params: "", Doc: "Human-readable snapshot of the current task group (queued/running tasks and their spawn sites)"},
-	"read_json":       {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, error", Params: "filename:string", Doc: "Reads and parses a JSON file; second result is null on success, a message on failure"},
-	"write_json":      {Name: "write_json", Category: "builtin", MethodName: "write_json", ReturnType: "string", Params: "filename:string, data:json", Doc: "Writes JSON to file"},
-	"len":             {Name: "len", Category: "builtin", MethodName: "len", ReturnType: "int", Params: "value:generic", Doc: "Returns length of arrays/strings/dicts"},
-	"typeof":          {Name: "typeof", Category: "builtin", MethodName: "typeof", ReturnType: "string", Params: "value:generic", Doc: "Returns type as string"},
-	"str":             {Name: "str", Category: "builtin", MethodName: "str", ReturnType: "string", Params: "value:generic", Doc: "Converts to string"},
-	"int":             {Name: "int", Category: "builtin", MethodName: "int", ReturnType: "int", Params: "value:generic", Doc: "Converts to integer"},
-	"float":           {Name: "float", Category: "builtin", MethodName: "float", ReturnType: "float", Params: "value:generic", Doc: "Converts to float"},
-	"f32":             {Name: "f32", Category: "builtin", MethodName: "f32", ReturnType: "f32", Params: "value:generic", Doc: "Narrows to 4-byte float"},
-	"i8":              {Name: "i8", Category: "builtin", MethodName: "i8", ReturnType: "i8", Params: "value:generic", Doc: "Casts to a signed 8-bit integer"},
-	"u8":              {Name: "u8", Category: "builtin", MethodName: "u8", ReturnType: "u8", Params: "value:generic", Doc: "Casts to an unsigned 8-bit integer"},
-	"i16":             {Name: "i16", Category: "builtin", MethodName: "i16", ReturnType: "i16", Params: "value:generic", Doc: "Casts to a signed 16-bit integer"},
-	"u16":             {Name: "u16", Category: "builtin", MethodName: "u16", ReturnType: "u16", Params: "value:generic", Doc: "Casts to an unsigned 16-bit integer"},
-	"i32":             {Name: "i32", Category: "builtin", MethodName: "i32", ReturnType: "i32", Params: "value:generic", Doc: "Casts to a signed 32-bit integer"},
-	"u32":             {Name: "u32", Category: "builtin", MethodName: "u32", ReturnType: "u32", Params: "value:generic", Doc: "Casts to an unsigned 32-bit integer"},
-	"i64":             {Name: "i64", Category: "builtin", MethodName: "i64", ReturnType: "i64", Params: "value:generic", Doc: "Casts to a signed 64-bit integer"},
-	"u64":             {Name: "u64", Category: "builtin", MethodName: "u64", ReturnType: "u64", Params: "value:generic", Doc: "Casts to an unsigned 64-bit integer"},
-	"buffer":          {Name: "buffer", Category: "builtin", MethodName: "buffer", ReturnType: "buffer[f32]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[f32] of length n"},
-	"buffer_int":      {Name: "buffer_int", Category: "builtin", MethodName: "buffer_int", ReturnType: "buffer[int]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[int] of length n"},
-	"from_code":       {Name: "from_code", Category: "builtin", MethodName: "from_code", ReturnType: "string", Params: "code:int", Doc: "Encodes a Unicode codepoint as UTF-8 (1-3 bytes; out-of-range yields '?')"},
-	"grow":            {Name: "grow", Category: "builtin", MethodName: "grow", ReturnType: "buffer", Params: "buf:buffer, n:int", Doc: "Returns a new buffer of length n with the first elements copied over"},
-	"to_bytes":        {Name: "to_bytes", Category: "builtin", MethodName: "to_bytes", ReturnType: "array", Params: "buf:buffer", Doc: "Serializes a buffer[f32] to an array[int] image: LE u32 count followed by LE float32 bytes"},
-	"from_bytes":      {Name: "from_bytes", Category: "builtin", MethodName: "from_bytes", ReturnType: "buffer[f32]", Params: "bytes:array", Doc: "Rebuilds a buffer[f32] from an image, verifying framing exactly; corrupt images yield an empty buffer"},
-	"from_bytes_int":  {Name: "from_bytes_int", Category: "builtin", MethodName: "from_bytes_int", ReturnType: "buffer[int]", Params: "bytes:array", Doc: "Rebuilds a buffer[int] from an image, verifying framing and lane exactly; corrupt images yield an empty buffer"},
-	"from_bytes_ok":   {Name: "from_bytes_ok", Category: "builtin", MethodName: "from_bytes_ok", ReturnType: "bool", Params: "bytes:array", Doc: "Verifies a to_bytes image (length, count, tags, ranges) without rebuilding it"},
-	"input":           {Name: "input", Category: "builtin", MethodName: "input", ReturnType: "string", Params: "prompt:string", Doc: "Reads input from stdin"},
-	"sleep":           {Name: "sleep", Category: "builtin", MethodName: "sleep", ReturnType: "void", Params: "milliseconds:int", Doc: "Pauses execution"},
-	"exit":            {Name: "exit", Category: "builtin", MethodName: "exit", ReturnType: "void", Params: "code:int", Doc: "Exits with code"},
-	"rand":            {Name: "rand", Category: "builtin", MethodName: "rand", ReturnType: "int", Params: "", Doc: "Returns random integer"},
-	"rand_range":      {Name: "rand_range", Category: "builtin", MethodName: "rand_range", ReturnType: "int", Params: "min:int, max:int", Doc: "Returns random integer in range (inclusive)"},
-	"randi":           {Name: "randi", Category: "builtin", MethodName: "randi", ReturnType: "int", Params: "lo:int, hi:int", Doc: "Random integer in [lo, hi] (inclusive)"},
-	"randf":           {Name: "randf", Category: "builtin", MethodName: "randf", ReturnType: "float", Params: "lo:float, hi:float", Doc: "Random float in [lo, hi]"},
+	"print":                   {Name: "print", Category: "builtin", MethodName: "print", ReturnType: "void", Params: "value:generic", Doc: "Prints a value to stdout"},
+	"log":                     {Name: "log", Category: "builtin", MethodName: "log", ReturnType: "void", Params: "value:generic", Doc: "Logs a value with debug formatting"},
+	"panic":                   {Name: "panic", Category: "builtin", MethodName: "panic", ReturnType: "void", Params: "message:string", Doc: "Terminates with error message"},
+	"assert":                  {Name: "assert", Category: "builtin", MethodName: "assert", ReturnType: "void", Params: "condition:bool, message:string", Doc: "Asserts condition is true"},
+	"free":                    {Name: "free", Category: "builtin", MethodName: "free", ReturnType: "void", Params: "ptr:intptr_t", Doc: "Frees heap-allocated memory"},
+	"ahoy_wait":               {Name: "ahoy_wait", Category: "builtin", MethodName: "ahoy_wait", ReturnType: "void", Params: "ms:int", Doc: "Joins every task spawned by the current function (implicit at function end). With ms, waits at most that long, then cancels the group and aborts listing the outstanding tasks"},
+	"ahoy_task_count":         {Name: "ahoy_task_count", Category: "builtin", MethodName: "ahoy_task_count", ReturnType: "int", Params: "", Doc: "Number of tasks still outstanding in the current implicit group"},
+	"ahoy_tasks":              {Name: "ahoy_tasks", Category: "builtin", MethodName: "ahoy_tasks", ReturnType: "string", Params: "", Doc: "Human-readable snapshot of the current task group (queued/running tasks and their spawn sites)"},
+	"mutex_new":               {Name: "mutex_new", Category: "builtin", MethodName: "mutex_new", ReturnType: "Mutex", Params: "", Doc: "Allocate a recursive-free (non-recursive) mutex handle; pair with mutex_free"},
+	"mutex_lock":              {Name: "mutex_lock", Category: "builtin", MethodName: "mutex_lock", ReturnType: "void", Params: "m:Mutex", Doc: "Block until the mutex is held"},
+	"mutex_unlock":            {Name: "mutex_unlock", Category: "builtin", MethodName: "mutex_unlock", ReturnType: "void", Params: "m:Mutex", Doc: "Release the mutex"},
+	"mutex_trylock":           {Name: "mutex_trylock", Category: "builtin", MethodName: "mutex_trylock", ReturnType: "bool", Params: "m:Mutex", Doc: "Try to acquire the mutex without blocking"},
+	"mutex_free":              {Name: "mutex_free", Category: "builtin", MethodName: "mutex_free", ReturnType: "void", Params: "m:Mutex", Doc: "Destroy and free an unlocked mutex"},
+	"atomic_new":              {Name: "atomic_new", Category: "builtin", MethodName: "atomic_new", ReturnType: "Atomic", Params: "initial:i64", Doc: "Allocate a 64-bit atomic counter"},
+	"atomic_load":             {Name: "atomic_load", Category: "builtin", MethodName: "atomic_load", ReturnType: "i64", Params: "a:Atomic", Doc: "Atomically load the 64-bit value"},
+	"atomic_store":            {Name: "atomic_store", Category: "builtin", MethodName: "atomic_store", ReturnType: "void", Params: "a:Atomic, v:i64", Doc: "Atomically store a 64-bit value"},
+	"atomic_add":              {Name: "atomic_add", Category: "builtin", MethodName: "atomic_add", ReturnType: "i64", Params: "a:Atomic, delta:i64", Doc: "Atomically add and return the new value"},
+	"atomic_sub":              {Name: "atomic_sub", Category: "builtin", MethodName: "atomic_sub", ReturnType: "i64", Params: "a:Atomic, delta:i64", Doc: "Atomically subtract and return the new value"},
+	"atomic_exchange":         {Name: "atomic_exchange", Category: "builtin", MethodName: "atomic_exchange", ReturnType: "i64", Params: "a:Atomic, v:i64", Doc: "Atomically replace and return the old value"},
+	"atomic_compare_exchange": {Name: "atomic_compare_exchange", Category: "builtin", MethodName: "atomic_compare_exchange", ReturnType: "bool", Params: "a:Atomic, expected:i64, desired:i64", Doc: "Atomically replace when equal to expected; returns whether it swapped"},
+	"atomic_free":             {Name: "atomic_free", Category: "builtin", MethodName: "atomic_free", ReturnType: "void", Params: "a:Atomic", Doc: "Destroy and free an atomic"},
+	"channel_new":             {Name: "channel_new", Category: "builtin", MethodName: "channel_new", ReturnType: "Channel", Params: "capacity:int", Doc: "Allocate a bounded blocking channel (capacity >= 1)"},
+	"channel_send":            {Name: "channel_send", Category: "builtin", MethodName: "channel_send", ReturnType: "bool", Params: "c:Channel, value:i64", Doc: "Blocking send; returns false when the channel is closed"},
+	"channel_try_send":        {Name: "channel_try_send", Category: "builtin", MethodName: "channel_try_send", ReturnType: "bool", Params: "c:Channel, value:i64", Doc: "Non-blocking send; false when full or closed"},
+	"channel_recv":            {Name: "channel_recv", Category: "builtin", MethodName: "channel_recv", ReturnType: "i64", Params: "c:Channel", Doc: "Blocking receive; returns 0 after close and drain"},
+	"channel_try_recv":        {Name: "channel_try_recv", Category: "builtin", MethodName: "channel_try_recv", ReturnType: "bool", Params: "c:Channel", Doc: "Non-blocking receive; on success read the value with channel_last"},
+	"channel_last":            {Name: "channel_last", Category: "builtin", MethodName: "channel_last", ReturnType: "i64", Params: "c:Channel", Doc: "Value produced by the most recent receive"},
+	"channel_close":           {Name: "channel_close", Category: "builtin", MethodName: "channel_close", ReturnType: "void", Params: "c:Channel", Doc: "Close the channel and wake blocked senders/receivers"},
+	"channel_len":             {Name: "channel_len", Category: "builtin", MethodName: "channel_len", ReturnType: "int", Params: "c:Channel", Doc: "Number of buffered values"},
+	"channel_is_closed":       {Name: "channel_is_closed", Category: "builtin", MethodName: "channel_is_closed", ReturnType: "bool", Params: "c:Channel", Doc: "Whether the channel has been closed"},
+	"channel_free":            {Name: "channel_free", Category: "builtin", MethodName: "channel_free", ReturnType: "void", Params: "c:Channel", Doc: "Destroy and free a closed channel"},
+	"read_json":               {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, error", Params: "filename:string", Doc: "Reads and parses a JSON file; second result is null on success, a message on failure"},
+	"write_json":              {Name: "write_json", Category: "builtin", MethodName: "write_json", ReturnType: "string", Params: "filename:string, data:json", Doc: "Writes JSON to file"},
+	"len":                     {Name: "len", Category: "builtin", MethodName: "len", ReturnType: "int", Params: "value:generic", Doc: "Returns length of arrays/strings/dicts"},
+	"typeof":                  {Name: "typeof", Category: "builtin", MethodName: "typeof", ReturnType: "string", Params: "value:generic", Doc: "Returns type as string"},
+	"str":                     {Name: "str", Category: "builtin", MethodName: "str", ReturnType: "string", Params: "value:generic", Doc: "Converts to string"},
+	"int":                     {Name: "int", Category: "builtin", MethodName: "int", ReturnType: "int", Params: "value:generic", Doc: "Converts to integer"},
+	"float":                   {Name: "float", Category: "builtin", MethodName: "float", ReturnType: "float", Params: "value:generic", Doc: "Converts to float"},
+	"f32":                     {Name: "f32", Category: "builtin", MethodName: "f32", ReturnType: "f32", Params: "value:generic", Doc: "Narrows to 4-byte float"},
+	"i8":                      {Name: "i8", Category: "builtin", MethodName: "i8", ReturnType: "i8", Params: "value:generic", Doc: "Casts to a signed 8-bit integer"},
+	"u8":                      {Name: "u8", Category: "builtin", MethodName: "u8", ReturnType: "u8", Params: "value:generic", Doc: "Casts to an unsigned 8-bit integer"},
+	"i16":                     {Name: "i16", Category: "builtin", MethodName: "i16", ReturnType: "i16", Params: "value:generic", Doc: "Casts to a signed 16-bit integer"},
+	"u16":                     {Name: "u16", Category: "builtin", MethodName: "u16", ReturnType: "u16", Params: "value:generic", Doc: "Casts to an unsigned 16-bit integer"},
+	"i32":                     {Name: "i32", Category: "builtin", MethodName: "i32", ReturnType: "i32", Params: "value:generic", Doc: "Casts to a signed 32-bit integer"},
+	"u32":                     {Name: "u32", Category: "builtin", MethodName: "u32", ReturnType: "u32", Params: "value:generic", Doc: "Casts to an unsigned 32-bit integer"},
+	"i64":                     {Name: "i64", Category: "builtin", MethodName: "i64", ReturnType: "i64", Params: "value:generic", Doc: "Casts to a signed 64-bit integer"},
+	"u64":                     {Name: "u64", Category: "builtin", MethodName: "u64", ReturnType: "u64", Params: "value:generic", Doc: "Casts to an unsigned 64-bit integer"},
+	"buffer":                  {Name: "buffer", Category: "builtin", MethodName: "buffer", ReturnType: "buffer[f32]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[f32] of length n"},
+	"buffer_int":              {Name: "buffer_int", Category: "builtin", MethodName: "buffer_int", ReturnType: "buffer[int]", Params: "n:int", Doc: "Allocates a zeroed flat buffer[int] of length n"},
+	"from_code":               {Name: "from_code", Category: "builtin", MethodName: "from_code", ReturnType: "string", Params: "code:int", Doc: "Encodes a Unicode codepoint as UTF-8 (1-4 bytes; out-of-range yields '?')"},
+	"grow":                    {Name: "grow", Category: "builtin", MethodName: "grow", ReturnType: "buffer", Params: "buf:buffer, n:int", Doc: "Returns a new buffer of length n with the first elements copied over"},
+	"to_bytes":                {Name: "to_bytes", Category: "builtin", MethodName: "to_bytes", ReturnType: "array", Params: "buf:buffer", Doc: "Serializes a buffer[f32] to an array[int] image: LE u32 count followed by LE float32 bytes"},
+	"from_bytes":              {Name: "from_bytes", Category: "builtin", MethodName: "from_bytes", ReturnType: "buffer[f32]", Params: "bytes:array", Doc: "Rebuilds a buffer[f32] from an image, verifying framing exactly; corrupt images yield an empty buffer"},
+	"from_bytes_int":          {Name: "from_bytes_int", Category: "builtin", MethodName: "from_bytes_int", ReturnType: "buffer[int]", Params: "bytes:array", Doc: "Rebuilds a buffer[int] from an image, verifying framing and lane exactly; corrupt images yield an empty buffer"},
+	"from_bytes_ok":           {Name: "from_bytes_ok", Category: "builtin", MethodName: "from_bytes_ok", ReturnType: "bool", Params: "bytes:array", Doc: "Verifies a to_bytes image (length, count, tags, ranges) without rebuilding it"},
+	"input":                   {Name: "input", Category: "builtin", MethodName: "input", ReturnType: "string", Params: "prompt:string", Doc: "Reads input from stdin"},
+	"sleep":                   {Name: "sleep", Category: "builtin", MethodName: "sleep", ReturnType: "void", Params: "milliseconds:int", Doc: "Pauses execution"},
+	"exit":                    {Name: "exit", Category: "builtin", MethodName: "exit", ReturnType: "void", Params: "code:int", Doc: "Exits with code"},
+	"rand":                    {Name: "rand", Category: "builtin", MethodName: "rand", ReturnType: "int", Params: "", Doc: "Returns random integer"},
+	"rand_range":              {Name: "rand_range", Category: "builtin", MethodName: "rand_range", ReturnType: "int", Params: "min:int, max:int", Doc: "Returns random integer in range (inclusive)"},
+	"randi":                   {Name: "randi", Category: "builtin", MethodName: "randi", ReturnType: "int", Params: "lo:int, hi:int", Doc: "Random integer in [lo, hi] (inclusive)"},
+	"randf":                   {Name: "randf", Category: "builtin", MethodName: "randf", ReturnType: "float", Params: "lo:float, hi:float", Doc: "Random float in [lo, hi]"},
 	// The math builtins.
 	"abs":   {Name: "abs", Category: "builtin", MethodName: "abs", ReturnType: "float", Params: "x:float", Doc: "The absolute value"},
 	"min":   {Name: "min", Category: "builtin", MethodName: "min", ReturnType: "float", Params: "a:float, b:float", Doc: "The smaller of two numbers"},
@@ -651,6 +718,7 @@ AhoyArray* ahoy_stats_mode(AhoyArray* xs) {
 	"fs_list":      {Name: "fs_list", Category: "builtin", MethodName: "fs_list", ReturnType: "array[string]", Params: "dir:string", Doc: "Sorted entry names of a directory (directories first); empty when unreadable"},
 	"fs_mtime":     {Name: "fs_mtime", Category: "builtin", MethodName: "fs_mtime", ReturnType: "int", Params: "path:string", Doc: "Modification time (seconds since epoch); 0 when unknown"},
 	"fs_read_text": {Name: "fs_read_text", Category: "builtin", MethodName: "fs_read_text", ReturnType: "string", Params: "path:string", Doc: "Reads a whole text file; '' when missing or unreadable (never null)"},
+	"str_hash":     {Name: "str_hash", Category: "builtin", MethodName: "str_hash", ReturnType: "int", Params: "s:string", Doc: "FNV-1a string hash, masked positive (0..2^31-1); stable across runs, for hash tables and change signatures"},
 	// Binary file I/O: byte arrays in, byte arrays out. The array is a
 	// fresh heap allocation (caller-owned like fs_list); missing files
 	// yield an empty array / false.
@@ -672,6 +740,18 @@ AhoyArray* ahoy_stats_mode(AhoyArray* xs) {
 	"ptr_set_i32": {Name: "ptr_set_i32", Category: "builtin", MethodName: "ptr_set_i32", ReturnType: "void", Params: "p:intptr_t, i:int, v:int", Doc: "Write a 4-byte int lane through a raw pointer"},
 	"ptr_f32_at":  {Name: "ptr_f32_at", Category: "builtin", MethodName: "ptr_f32_at", ReturnType: "float", Params: "p:intptr_t, i:int", Doc: "Read a float lane through a raw pointer"},
 	"ptr_set_f32": {Name: "ptr_set_f32", Category: "builtin", MethodName: "ptr_set_f32", ReturnType: "void", Params: "p:intptr_t, i:int, v:float", Doc: "Write a float lane through a raw pointer"},
+	"ptr_i16_at":  {Name: "ptr_i16_at", Category: "builtin", MethodName: "ptr_i16_at", ReturnType: "int", Params: "p:intptr_t, i:int", Doc: "Read a 2-byte short lane through a raw pointer"},
+	"ptr_set_i16": {Name: "ptr_set_i16", Category: "builtin", MethodName: "ptr_set_i16", ReturnType: "void", Params: "p:intptr_t, i:int, v:int", Doc: "Write a 2-byte short lane through a raw pointer"},
+	"ptr_u16_at":  {Name: "ptr_u16_at", Category: "builtin", MethodName: "ptr_u16_at", ReturnType: "int", Params: "p:intptr_t, i:int", Doc: "Read a 2-byte unsigned short lane through a raw pointer"},
+	"ptr_set_u16": {Name: "ptr_set_u16", Category: "builtin", MethodName: "ptr_set_u16", ReturnType: "void", Params: "p:intptr_t, i:int, v:int", Doc: "Write a 2-byte unsigned short lane through a raw pointer"},
+	"ptr_u32_at":  {Name: "ptr_u32_at", Category: "builtin", MethodName: "ptr_u32_at", ReturnType: "u32", Params: "p:intptr_t, i:int", Doc: "Read a 4-byte unsigned int lane through a raw pointer"},
+	"ptr_set_u32": {Name: "ptr_set_u32", Category: "builtin", MethodName: "ptr_set_u32", ReturnType: "void", Params: "p:intptr_t, i:int, v:int", Doc: "Write a 4-byte unsigned int lane through a raw pointer"},
+	"ptr_i64_at":  {Name: "ptr_i64_at", Category: "builtin", MethodName: "ptr_i64_at", ReturnType: "i64", Params: "p:intptr_t, i:int", Doc: "Read an 8-byte long long lane through a raw pointer"},
+	"ptr_set_i64": {Name: "ptr_set_i64", Category: "builtin", MethodName: "ptr_set_i64", ReturnType: "void", Params: "p:intptr_t, i:int, v:i64", Doc: "Write an 8-byte long long lane through a raw pointer"},
+	"ptr_u64_at":  {Name: "ptr_u64_at", Category: "builtin", MethodName: "ptr_u64_at", ReturnType: "u64", Params: "p:intptr_t, i:int", Doc: "Read an 8-byte unsigned long long lane through a raw pointer"},
+	"ptr_set_u64": {Name: "ptr_set_u64", Category: "builtin", MethodName: "ptr_set_u64", ReturnType: "void", Params: "p:intptr_t, i:int, v:u64", Doc: "Write an 8-byte unsigned long long lane through a raw pointer"},
+	"ptr_f64_at":  {Name: "ptr_f64_at", Category: "builtin", MethodName: "ptr_f64_at", ReturnType: "float", Params: "p:intptr_t, i:int", Doc: "Read a double lane through a raw pointer"},
+	"ptr_set_f64": {Name: "ptr_set_f64", Category: "builtin", MethodName: "ptr_set_f64", ReturnType: "void", Params: "p:intptr_t, i:int, v:float", Doc: "Write a double lane through a raw pointer"},
 	"ptr_str_at":  {Name: "ptr_str_at", Category: "builtin", MethodName: "ptr_str_at", ReturnType: "string", Params: "p:intptr_t, i:int", Doc: "Read a char* from a char** table (borrowed, never freed)"},
 	"env_get":     {Name: "env_get", Category: "builtin", MethodName: "env_get", ReturnType: "string", Params: "name:string", Doc: "Environment variable value, or '' when unset"},
 	// Command line. The generated C main() copies its argc/argv into two
@@ -710,6 +790,8 @@ AhoyArray* ahoy_stats_mode(AhoyArray* xs) {
 	"arena_mark":       {Name: "arena_mark", Category: "builtin", MethodName: "arena_mark", ReturnType: "int", Params: "h:int", Doc: "Captures an arena position as a small integer mark for scope-style rewinds"},
 	"arena_rewind":     {Name: "arena_rewind", Category: "builtin", MethodName: "arena_rewind", ReturnType: "void", Params: "h:int, mark:int", Doc: "Rewinds arena h to a mark taken earlier; invalid marks are ignored"},
 	"arena_high_water": {Name: "arena_high_water", Category: "builtin", MethodName: "arena_high_water", ReturnType: "int", Params: "h:int", Doc: "Peak live bytes held by arena h across resets (for compiler memory diagnostics)"},
+	"scene_alloc":      {Name: "scene_alloc", Category: "builtin", MethodName: "scene_alloc", ReturnType: "intptr_t", Params: "size:int", Doc: "Bump-allocates from the scene arena (dies at scene switch / program end; never free)"},
+	"scene_calloc":     {Name: "scene_calloc", Category: "builtin", MethodName: "scene_calloc", ReturnType: "intptr_t", Params: "n:int, size:int", Doc: "Zeroed bump allocation from the scene arena"},
 	// Growable text builders (the ahoy_sb_* pattern, in the language runtime).
 	// Handles are small integers; sb_text returns the builder's live buffer,
 	// so copy it ("" + sb_text(...)) when it must outlive the next append.
@@ -925,4 +1007,26 @@ func GenerateStdlibAhoyFile() string {
 	}
 
 	return output
+}
+
+// Checked arithmetic builtins (15.6). Registered from the shared width
+// metadata so the legacy codegen, stdlibReturnType, and the checker's
+// builtin-name table stay in sync.
+func init() {
+	for _, op := range checkedOps {
+		BuiltinFuncs["checked_"+op] = StdlibFunc{
+			Name: "checked_" + op, Category: "builtin", MethodName: "checked_" + op,
+			ReturnType: "int", Params: "a:int, b:int",
+			Doc: "Checked integer " + op + "; traps on overflow or division by zero regardless of -checked-arith",
+		}
+		BuiltinFuncs["checked_"+op+"_int"] = BuiltinFuncs["checked_"+op]
+		for _, w := range checkedWidths {
+			name := "checked_" + op + "_" + w.name
+			BuiltinFuncs[name] = StdlibFunc{
+				Name: name, Category: "builtin", MethodName: name,
+				ReturnType: w.name, Params: "a:" + w.name + ", b:" + w.name,
+				Doc: "Checked " + w.name + " " + op + "; traps on overflow or division by zero regardless of -checked-arith",
+			}
+		}
+	}
 }

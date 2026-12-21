@@ -587,13 +587,25 @@ func (c *checker) isCallable(name string) bool {
 	return false
 }
 
+// resolveAliasType unfolds Ahoy `alias Name: T` chains (bounded).
+func (c *checker) resolveAliasType(t string) string {
+	for i := 0; i < 16; i++ {
+		base, ok := c.p.typeAliases[t]
+		if !ok || base == "" || base == t {
+			return t
+		}
+		t = base
+	}
+	return t
+}
+
 // isFunctionTypedVariable reports whether a local or global variable holds a
 // function value, e.g. `f: fn|int|->int = &double_it`.
 func (c *checker) isFunctionTypedVariable(name string) bool {
-	if IsFunctionType(c.lookupType(name)) {
+	if IsFunctionType(c.resolveAliasType(c.lookupType(name))) {
 		return true
 	}
-	if t, ok := c.p.variableTypes[name]; ok && IsFunctionType(t) {
+	if t, ok := c.p.variableTypes[name]; ok && IsFunctionType(c.resolveAliasType(t)) {
 		return true
 	}
 	return false
@@ -954,7 +966,7 @@ func (c *checker) checkTopLevel(node *ASTNode) {
 }
 
 func (c *checker) checkFunction(node *ASTNode) {
-	if len(node.Children) < 2 {
+	if len(node.Children) < 2 || node.IsForeign() {
 		return
 	}
 	if node.Method != nil {
@@ -1312,7 +1324,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 		if n, ok, ov := constantIntEval(childAt(node, 0)); ok {
 			lo, hi := constantIntRange(declType)
 			// A u64 literal above MaxInt64 is a valid uint64 bit pattern.
-			u64Literal := declType == "u64" && childAt(node, 0).Type == NODE_NUMBER
+			u64Literal := (declType == "u64" || declType == "size_t" || declType == "uintptr_t" || declType == "uint64_t") && childAt(node, 0).Type == NODE_NUMBER
 			if (ov && !u64Literal) || n < lo || n > hi {
 				c.errorAt(node, "Constant expression for '%s' overflows %s — use a wider type or split the calculation", node.Value, declType)
 			}
@@ -2538,11 +2550,34 @@ func (c *checker) reportUndefined(node *ASTNode, name string) {
 func (c *checker) checkCall(node *ASTNode) {
 	name := node.Value
 	if !c.isCallable(name) {
+		// Alias cast (`mybyte(1)`): a type conversion, not a call to a
+		// missing function. Check the operands and move on. Enum casts
+		// (`Mode(x)`) are conversions too.
+		if _, isAlias := c.p.typeAliases[name]; isAlias {
+			for _, ch := range node.Children {
+				c.checkExpr(ch)
+			}
+			return
+		}
+		if _, isEnum := c.p.enums[name]; isEnum {
+			for _, ch := range node.Children {
+				c.checkExpr(ch)
+			}
+			return
+		}
 		msg := fmt.Sprintf("Function '%s' is not defined", name)
 		if suggestion := c.suggest(name); suggestion != "" {
 			msg += fmt.Sprintf("; did you mean '%s'?", suggestion)
 		}
 		c.errorAt(node, "%s", msg)
+		return
+	}
+	// sizeof(T) / sizeof(expr): the argument is a type or an unevaluated
+	// expression; it is never a value to type-check or capture.
+	if name == "sizeof" {
+		if len(node.Children) != 1 {
+			c.errorAt(node, "sizeof takes exactly one argument: sizeof(Type) or sizeof(value)")
+		}
 		return
 	}
 	// Distinct-type conversion: exactly one argument compatible with the
@@ -2773,6 +2808,22 @@ func (c *checker) checkArguments(node *ASTNode, name string, args []*ASTNode) {
 			continue
 		}
 
+		// A generic parameter (T, array[T], dict[K,V], Box[T], fn|T|->U) is
+		// checked at the concrete call specialization; the monomorphizer
+		// unifies the container shape and rejects incompatible tuples.
+		if sigVars := sig.FunctionNode.GenericParams(); len(sigVars) > 0 {
+			generic := false
+			for _, gv := range sigVars {
+				if typeNameMentionsWord(pt, gv) {
+					generic = true
+					break
+				}
+			}
+			if generic {
+				continue
+			}
+		}
+
 		_, paramDistinct := c.p.distinctTypes[pt]
 		actual := c.argActualType(arg)
 
@@ -2805,6 +2856,32 @@ func (c *checker) checkArguments(node *ASTNode, name string, args []*ASTNode) {
 	}
 }
 
+// typeNameMentionsWord reports whether a type spelling contains name as a
+// whole identifier (so T matches array[T] but not Timeout).
+func typeNameMentionsWord(t, name string) bool {
+	for i := 0; i < len(t); {
+		c := t[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			j := i + 1
+			for j < len(t) {
+				d := t[j]
+				if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') || d == '_' {
+					j++
+					continue
+				}
+				break
+			}
+			if t[i:j] == name {
+				return true
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return false
+}
+
 func checkableArgType(t string) bool {
 	switch strings.TrimSpace(t) {
 	case "", "unknown", "any", "generic", "infer", "void", "null":
@@ -2819,6 +2896,13 @@ func checkableArgType(t string) bool {
 // versa — use float(x) or int(x). Unknown and pointer types stay permissive
 // because C interop relies on implicit casts there.
 func argumentTypesCompatible(p *Parser, expected, actual string, arg *ASTNode) bool {
+	// raw_string is the backtick-literal spelling of string at runtime.
+	if expected == "raw_string" {
+		expected = "string"
+	}
+	if actual == "raw_string" {
+		actual = "string"
+	}
 	// Strict numeric arguments (Go/Rust/Swift style): an integer never
 	// silently becomes a float and vice versa at a call site. Assignments keep
 	// their legacy int->float rule; callers must spell conversions explicitly

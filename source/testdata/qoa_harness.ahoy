@@ -1,0 +1,36 @@
+
+@ main || do
+  channels: int = 2
+  samplerate: int = 44100
+  frames: int = 5000
+  pcm: i16 * = malloc((((frames * channels)) * sizeof(i16)))
+  loop i:0 to ((frames * channels)) do
+    ptr_set_i16(pcm, i, i16((((i * 37) % 6000) - 3000) + ((i % 13) * 100)))
+  $
+  desc: qoa_desc = qoa_desc{}
+  desc.channels = u32(channels)
+  desc.samplerate = u32(samplerate)
+  desc.samples = u32(frames)
+  out_len: u32 = u32(0)
+  enc: intptr_t = qoa_encode(pcm, &desc, &out_len)
+  s: intptr_t = 0
+  loop i:0 to int(out_len) do
+    s += int(ptr_u8_at(enc, i))
+  $
+  print(out_len)
+  print(s)
+  ddesc: qoa_desc = qoa_desc{}
+  dec: i16 * = qoa_decode(enc, int(out_len), &ddesc)
+  ds: intptr_t = 0
+  err: intptr_t = 0
+  loop i:0 to ((frames * channels)) do
+    ds += int(ptr_i16_at(dec, i))
+    e: int = (int(ptr_i16_at(dec, i)) - int(ptr_i16_at(pcm, i)))
+    if (e < 0) then err += (0 - e) else err += e $
+  $
+  print(ddesc.channels)
+  print(ddesc.samplerate)
+  print(ds)
+  print(err)
+  print(ptr_i16_at(dec, 100))
+$

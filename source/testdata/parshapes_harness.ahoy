@@ -1,0 +1,39 @@
+
+@ dump |label:string, m:par_shapes_mesh *| do
+  vs: intptr_t = 0
+  ns: intptr_t = 0
+  isum: intptr_t = 0
+  loop i:0 to ((m.npoints * 3)) do
+    vs += int((ptr_f32_at(m.points, i) * f32(100000.0)))
+  $
+  if (m.normals is not null) then
+    loop i:0 to ((m.npoints * 3)) do
+      ns += int((ptr_f32_at(m.normals, i) * f32(100000.0)))
+    $
+  $
+  loop i:0 to ((m.ntriangles * 3)) do
+    isum += (int(ptr_u16_at(m.triangles, i)) * ((i % 7) + 1))
+  $
+  print(label)
+  print(m.npoints)
+  print(m.ntriangles)
+  print(vs)
+  print(ns)
+  print(isum)
+  uvsum: float = 0.0
+  if (m.tcoords is not null) then uvsum = (float(ptr_f32_at(m.tcoords, 0)) + float(ptr_f32_at(m.tcoords, 1))) $
+  print(uvsum)
+  par_shapes_free_mesh(m)
+$
+
+@ main || do
+  dump("sphere", par_shapes_create_parametric_sphere(24, 16))
+  dump("cylinder", par_shapes_create_cylinder(20, 5))
+  dump("torus", par_shapes_create_torus(20, 10, f32(0.8)))
+  dump("subdiv", par_shapes_create_subdivided_sphere(2))
+  dump("plane", par_shapes_create_plane(8, 6))
+  m: par_shapes_mesh * = par_shapes_create_parametric_sphere(12, 8)
+  par_shapes_scale(m, f32(2.0), f32(3.0), f32(4.0))
+  par_shapes_translate(m, f32(1.0), f32(-2.0), f32(0.5))
+  dump("transformed", m)
+$

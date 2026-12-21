@@ -420,6 +420,13 @@ func looksLikeCStatement(line string) bool {
 	if strings.HasPrefix(line, "}") || strings.HasPrefix(line, "{") {
 		return true
 	}
+	// Block-comment text (` * builders (scene saving uses them);` inside a
+	// /* ... */ header banner) carries parens and semicolons but is never a
+	// declaration; without this guard the converter/checker invent phantom
+	// functions out of comment prose.
+	if strings.HasPrefix(line, "/*") || strings.HasPrefix(line, "*") {
+		return true
+	}
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
 		return true
@@ -543,6 +550,7 @@ func parseRLAPIFunction(line string, lineNum int, filePath string, info *CHeader
 		Name:       funcName,
 		ReturnType: returnType,
 		Parameters: params,
+		Variadic:   strings.Contains(paramStr, "..."),
 		Line:       lineNum,
 		File:       filePath,
 	}
@@ -646,6 +654,7 @@ func parseMacroFunction(line string, lineNum int, filePath string, info *CHeader
 		Name:       funcName,
 		ReturnType: returnType,
 		Parameters: params,
+		Variadic:   strings.Contains(paramStr, "..."),
 		Line:       lineNum,
 		File:       filePath,
 	}
@@ -690,7 +699,9 @@ func parseParameters(paramStr string) []CParameter {
 	parts := strings.Split(paramStr, ",")
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
-		if part == "" {
+		if part == "" || part == "..." {
+			// `...` is C varargs, recorded on CFunction.Variadic by the
+			// caller; it is not a named parameter.
 			continue
 		}
 
@@ -716,6 +727,13 @@ func parseParameters(paramStr string) []CParameter {
 			}
 		}
 
+		// Array suffix belongs to the type (`char buf[256]`): keep the bare
+		// name so signature/convert emitters see a usable identifier.
+		if idx := strings.Index(paramName, "["); idx > 0 {
+			paramType = strings.TrimSpace(paramType) + " " + paramName[idx:]
+			paramName = paramName[:idx]
+		}
+
 		params = append(params, CParameter{
 			Name: paramName,
 			Type: paramType,
@@ -727,7 +745,7 @@ func parseParameters(paramStr string) []CParameter {
 
 // parseDefine parses #define constants
 func parseDefine(line string, lineNum int, filePath string, info *CHeaderInfo) {
-	if strings.Contains(line, "RAYLIB_VERSION") || strings.Contains(line, "__declspec") {
+	if strings.Contains(line, "__declspec") {
 		return
 	}
 
@@ -737,9 +755,22 @@ func parseDefine(line string, lineNum int, filePath string, info *CHeaderInfo) {
 	}
 
 	name := parts[1]
+	if strings.Contains(name, "(") {
+		// Function-like macro (#define F(x) ...): not a constant, and the
+		// header converter reports it instead of guessing.
+		return
+	}
 	value := strings.Join(parts[2:], " ")
+	if !strings.HasPrefix(value, "\"") {
+		if idx := strings.Index(value, "//"); idx != -1 {
+			value = strings.TrimSpace(value[:idx])
+		}
+	}
+	if value == "" {
+		return
+	}
 
-	if strings.Contains(value, "CLITERAL(Color)") || strings.Contains(value, "Color{") {
+	if isSimpleDefineValue(value) || strings.Contains(value, "CLITERAL(Color)") || strings.Contains(value, "Color{") {
 		info.Defines[name] = &CDefine{
 			Name:  name,
 			Value: value,
@@ -747,6 +778,251 @@ func parseDefine(line string, lineNum int, filePath string, info *CHeaderInfo) {
 			File:  filePath,
 		}
 	}
+}
+
+// isSimpleDefineValue reports whether a #define body is a lone literal the
+// converter can re-emit as an Ahoy constant: integer (any base, optional
+// sign/parens), float, char literal, or one string literal.
+func isSimpleDefineValue(v string) bool {
+	v = strings.TrimSpace(v)
+	for len(v) >= 2 && v[0] == '(' && v[len(v)-1] == ')' {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
+	if v == "" {
+		return false
+	}
+	if (v[0] == '-' || v[0] == '+') && len(v) > 1 {
+		v = v[1:]
+	}
+	if len(v) >= 3 && v[0] == '\'' && v[len(v)-1] == '\'' {
+		return true
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' && !strings.Contains(v[1:len(v)-1], "\"") {
+		return true
+	}
+	if _, err := strconv.ParseInt(v, 0, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseUint(v, 0, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseFloat(v, 64); err == nil {
+		return true
+	}
+	// Integer suffixes (10UL, 0xFFu); `f` is only a float suffix, never
+	// stripped from hex digits.
+	num := strings.TrimRight(v, "uUlL")
+	if _, err := strconv.ParseInt(num, 0, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseUint(num, 0, 64); err == nil {
+		return true
+	}
+	return false
+}
+
+// evalCConstInt evaluates a small integer constant expression from an enum
+// member (`1 << 4`, `A | B`, `-1`, `'a'`, an earlier member name). It is a
+// deliberately tiny evaluator for header scanning, not a C expression
+// engine: anything it cannot prove returns ok=false and the member keeps
+// sequential numbering in the emitter (with a TODO note).
+func evalCConstInt(expr string, values map[string]int) (int64, bool) {
+	pos := 0
+	ws := func() {
+		for pos < len(expr) && (expr[pos] == ' ' || expr[pos] == '\t') {
+			pos++
+		}
+	}
+	var parseOr func() (int64, bool)
+	var parseUnary func() (int64, bool)
+	parseUnary = func() (int64, bool) {
+		ws()
+		if pos < len(expr) && expr[pos] == '-' {
+			pos++
+			v, ok := parseUnary()
+			return -v, ok
+		}
+		if pos < len(expr) && expr[pos] == '+' {
+			pos++
+			return parseUnary()
+		}
+		if pos < len(expr) && expr[pos] == '~' {
+			pos++
+			v, ok := parseUnary()
+			return ^v, ok
+		}
+		if pos < len(expr) && expr[pos] == '(' {
+			pos++
+			v, ok := parseOr()
+			ws()
+			if pos < len(expr) && expr[pos] == ')' {
+				pos++
+			} else {
+				return 0, false
+			}
+			return v, ok
+		}
+		ws()
+		if pos < len(expr) && expr[pos] == '\'' {
+			end := strings.IndexByte(expr[pos+1:], '\'')
+			if end < 0 {
+				return 0, false
+			}
+			tok := expr[pos : pos+2+end]
+			pos += 2 + end
+			if len(tok) == 3 {
+				return int64(tok[1]), true
+			}
+			switch tok {
+			case `'\n'`:
+				return int64('\n'), true
+			case `'\t'`:
+				return int64('\t'), true
+			case `'\0'`:
+				return 0, true
+			case `'\\'`:
+				return int64('\\'), true
+			}
+			return 0, false
+		}
+		start := pos
+		for pos < len(expr) && (isIdentCharByte(expr[pos])) {
+			pos++
+		}
+		if start == pos {
+			return 0, false
+		}
+		tok := strings.TrimRight(expr[start:pos], "uUlL")
+		if v, err := strconv.ParseInt(tok, 0, 64); err == nil {
+			return v, true
+		}
+		if v, ok := values[tok]; ok {
+			return int64(v), true
+		}
+		return 0, false
+	}
+	parseMul := func() (int64, bool) {
+		v, ok := parseUnary()
+		for ok {
+			ws()
+			if pos >= len(expr) {
+				break
+			}
+			switch expr[pos] {
+			case '*':
+				pos++
+				r, rok := parseUnary()
+				v, ok = v*r, rok
+			case '/':
+				pos++
+				r, rok := parseUnary()
+				if r == 0 {
+					return 0, false
+				}
+				v, ok = v/r, rok
+			case '%':
+				pos++
+				r, rok := parseUnary()
+				if r == 0 {
+					return 0, false
+				}
+				v, ok = v%r, rok
+			default:
+				return v, ok
+			}
+		}
+		return v, ok
+	}
+	parseAdd := func() (int64, bool) {
+		v, ok := parseMul()
+		for ok {
+			ws()
+			if pos >= len(expr) {
+				break
+			}
+			if expr[pos] == '+' {
+				pos++
+				r, rok := parseMul()
+				v, ok = v+r, rok
+			} else if expr[pos] == '-' {
+				pos++
+				r, rok := parseMul()
+				v, ok = v-r, rok
+			} else {
+				break
+			}
+		}
+		return v, ok
+	}
+	parseShift := func() (int64, bool) {
+		v, ok := parseAdd()
+		for ok {
+			ws()
+			if pos+1 < len(expr) && expr[pos] == '<' && expr[pos+1] == '<' {
+				pos += 2
+				r, rok := parseAdd()
+				v, ok = v<<uint(r), rok
+			} else if pos+1 < len(expr) && expr[pos] == '>' && expr[pos+1] == '>' {
+				pos += 2
+				r, rok := parseAdd()
+				v, ok = v>>uint(r), rok
+			} else {
+				break
+			}
+		}
+		return v, ok
+	}
+	parseAnd := func() (int64, bool) {
+		v, ok := parseShift()
+		for ok {
+			ws()
+			if pos < len(expr) && expr[pos] == '&' && (pos+1 >= len(expr) || expr[pos+1] != '&') {
+				pos++
+				r, rok := parseShift()
+				v, ok = v&r, rok
+			} else {
+				break
+			}
+		}
+		return v, ok
+	}
+	parseXor := func() (int64, bool) {
+		v, ok := parseAnd()
+		for ok {
+			ws()
+			if pos < len(expr) && expr[pos] == '^' {
+				pos++
+				r, rok := parseAnd()
+				v, ok = v^r, rok
+			} else {
+				break
+			}
+		}
+		return v, ok
+	}
+	parseOr = func() (int64, bool) {
+		v, ok := parseXor()
+		for ok {
+			ws()
+			if pos < len(expr) && expr[pos] == '|' && (pos+1 >= len(expr) || expr[pos+1] != '|') {
+				pos++
+				r, rok := parseXor()
+				v, ok = v|r, rok
+			} else {
+				break
+			}
+		}
+		ws()
+		if pos != len(expr) {
+			return 0, false
+		}
+		return v, ok
+	}
+	return parseOr()
+}
+
+func isIdentCharByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // parseStruct parses typedef struct definitions
@@ -891,10 +1167,57 @@ func parseStructField(line string, fields *[]CStructField) {
 	line = strings.TrimSpace(line)
 	line = strings.TrimSuffix(line, ";")
 
-	parts := strings.Fields(line)
-	if len(parts) >= 2 {
-		fieldType := strings.Join(parts[:len(parts)-1], " ")
-		fieldName := parts[len(parts)-1]
+	// Split comma-separated declarators (`float m0, m1, m2`): the type
+	// applies to every name. Paren depth is respected so function-
+	// pointer fields keep their parameter commas.
+	var decls []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				decls = append(decls, strings.TrimSpace(line[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	decls = append(decls, strings.TrimSpace(line[start:]))
+
+	baseType := ""
+	for di, decl := range decls {
+		parts := strings.Fields(decl)
+		if len(parts) == 0 {
+			continue
+		}
+		// Function-pointer declarator `void (*cb)(int)`: the name sits
+		// inside parens; fall back to the whole decl as the type with
+		// the parenthesized name extracted.
+		if di == 0 && len(parts) < 2 {
+			continue
+		}
+		var fieldType, fieldName string
+		if di == 0 {
+			fieldType = strings.Join(parts[:len(parts)-1], " ")
+			fieldName = parts[len(parts)-1]
+			baseType = fieldType
+		} else {
+			// Subsequent declarators are bare names (stars attach to
+			// the name: `float m0, *m1`).
+			fieldName = parts[len(parts)-1]
+			if len(parts) > 1 {
+				// `unsigned int a, b` written with the type repeated is
+				// not valid C; treat leading words as part of the type
+				// only when they cannot be a name (keep it simple).
+				fieldType = baseType
+			} else {
+				fieldType = baseType
+			}
+		}
 		// Leading stars belong to the type (`char **paths` or `char *paths`):
 		// without this the field registers as `**paths` and member typing
 		// (char** indexing, dirent/stat reads) cannot resolve it.
@@ -914,7 +1237,9 @@ func parseStructField(line string, fields *[]CStructField) {
 			fieldName = fieldName[:idx]
 			fieldType = strings.TrimSpace(fieldType) + arrSuffix
 		}
-
+		if fieldName == "" {
+			continue
+		}
 		*fields = append(*fields, CStructField{
 			Name: fieldName,
 			Type: fieldType,
@@ -929,6 +1254,39 @@ func parseEnum(lines []string, startIdx int, filePath string, info *CHeaderInfo)
 	valueLines := make(map[string]int)
 	currentValue := 0
 
+	// One-line enums (`typedef enum bool { false = 0, true = 1 } bool;`):
+	// members and closing brace share the opening line. Consume them
+	// here instead of overrunning into following declarations.
+	if startIdx < len(lines) {
+		opening := lines[startIdx]
+		if braceIdx := strings.Index(opening, "{"); braceIdx >= 0 {
+			rest := opening[braceIdx+1:]
+			if closeIdx := strings.Index(rest, "}"); closeIdx >= 0 {
+				for _, member := range strings.Split(rest[:closeIdx], ",") {
+					member = strings.TrimSpace(member)
+					if member != "" {
+						parseEnumValue(member, &values, &valueLines, &currentValue, startIdx+1)
+					}
+				}
+				tail := strings.TrimSpace(rest[closeIdx+1:])
+				tail = strings.TrimSuffix(tail, ";")
+				if fields := strings.Fields(tail); len(fields) > 0 {
+					enumName = fields[0]
+				}
+				if enumName != "" {
+					info.Enums[enumName] = &CEnum{
+						Name:       enumName,
+						Values:     values,
+						ValueLines: valueLines,
+						Line:       startIdx + 1,
+						File:       filePath,
+					}
+				}
+				return
+			}
+		}
+	}
+
 	for i := startIdx + 1; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 
@@ -940,7 +1298,7 @@ func parseEnum(lines []string, startIdx int, filePath string, info *CHeaderInfo)
 			break
 		}
 
-		if line != "" && !strings.HasPrefix(line, "//") {
+		if line != "" && !strings.HasPrefix(line, "//") && !strings.HasPrefix(line, "#") {
 			parseEnumValue(line, &values, &valueLines, &currentValue, i+1)
 		}
 	}
@@ -956,6 +1314,11 @@ func parseEnum(lines []string, startIdx int, filePath string, info *CHeaderInfo)
 	}
 }
 
+// cEnumUnknownValue poisons enum sequencing after an unprovable member:
+// the sequencer must not invent values for members after one it cannot
+// evaluate (the emitter reports them as TODO instead).
+const cEnumUnknownValue = 2147483647
+
 // parseEnumValue parses an enum value line
 func parseEnumValue(line string, values *map[string]int, valueLines *map[string]int, currentValue *int, lineNum int) {
 	if idx := strings.Index(line, "//"); idx != -1 {
@@ -964,7 +1327,7 @@ func parseEnumValue(line string, values *map[string]int, valueLines *map[string]
 	line = strings.TrimSpace(line)
 	line = strings.TrimSuffix(line, ",")
 
-	parts := strings.Split(line, "=")
+	parts := strings.SplitN(line, "=", 2)
 	name := strings.TrimSpace(parts[0])
 
 	if name != "" {
@@ -972,14 +1335,22 @@ func parseEnumValue(line string, values *map[string]int, valueLines *map[string]
 
 		if len(parts) > 1 {
 			valueStr := strings.TrimSpace(parts[1])
-			// Try parsing as int (supports both decimal and hex with 0x prefix)
-			if val, err := strconv.ParseInt(valueStr, 0, 64); err == nil {
+			// Constant-fold simple expressions (`1 << 4`, `A | B`, `'a'`);
+			// unprovable values keep sequential numbering downstream.
+			if val, ok := evalCConstInt(valueStr, *values); ok {
 				(*values)[name] = int(val)
 				*currentValue = int(val) + 1
+			} else {
+				// Unprovable: poison the sequencer so following members do
+				// not get invented values (cEnumUnknownValue); a later
+				// explicit value clears it again.
+				*currentValue = cEnumUnknownValue
 			}
 		} else {
-			(*values)[name] = *currentValue
-			*currentValue++
+			if *currentValue != cEnumUnknownValue {
+				(*values)[name] = *currentValue
+				*currentValue++
+			}
 		}
 	}
 }
@@ -1216,11 +1587,17 @@ func parseTypedefAlias(line string, lineNum int, filePath string, info *CHeaderI
 	line = strings.TrimSuffix(line, ";")
 	line = strings.TrimSpace(line)
 
-	// Split into base type and alias name
+	// Split into base type and alias name. The base may be multi-word
+	// (`typedef unsigned int SampleFlags;`); the alias is the last field,
+	// with any leading pointer stars moved back onto the base type.
 	parts := strings.Fields(line)
-	if len(parts) == 2 {
-		baseType := parts[0]
-		aliasName := parts[1]
+	if len(parts) >= 2 {
+		baseType := strings.Join(parts[:len(parts)-1], " ")
+		aliasName := parts[len(parts)-1]
+		for strings.HasPrefix(aliasName, "*") {
+			aliasName = strings.TrimPrefix(aliasName, "*")
+			baseType = strings.TrimSpace(baseType + "*")
+		}
 
 		// Store the alias -> typedef info with line and file
 		if info.Typedefs != nil {

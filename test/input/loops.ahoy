@@ -87,7 +87,7 @@ expected.push("Value: 7")
 expected.push("Value: 8")
 expected.push("Value: 9")
 
-? Loop forever with explicit counter: loop i:0 do (bare loop i: was removed).
+? Loop forever with explicit counter: loop i:0 while true do.
 
 ? Alternative syntax (also works)
 loop i:0 while i < 5 do

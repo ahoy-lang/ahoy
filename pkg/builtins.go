@@ -27,6 +27,13 @@ func init() {
 		"ahoy_wait",
 		// concurrency introspection: outstanding count, group snapshot
 		"ahoy_task_count", "ahoy_tasks",
+		// user-level synchronization primitives
+		"mutex_new", "mutex_lock", "mutex_unlock", "mutex_trylock", "mutex_free",
+		"atomic_new", "atomic_load", "atomic_store", "atomic_add", "atomic_sub",
+		"atomic_exchange", "atomic_compare_exchange", "atomic_free",
+		"channel_new", "channel_send", "channel_try_send", "channel_recv",
+		"channel_try_recv", "channel_last", "channel_close", "channel_len",
+		"channel_is_closed", "channel_free",
 		// fixed-width integer casts: i64(x), u32(x), ...
 		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
 		// job system
@@ -45,6 +52,8 @@ func init() {
 		"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
 		"fs_read_text", "fs_read_bytes", "fs_write_bytes",
 		"bytes_to_string", "string_to_bytes",
+		// FNV-1a string hash (masked positive); promoted from bell glue.h
+		"str_hash",
 		"exec_capture", "shell_quote", "clipboard_set",
 		"env_get",
 		// command line: argc() and argv(i) read the real C main() arguments
@@ -58,7 +67,10 @@ func init() {
 		"compiler_arena", "arena_new", "arena_alloc", "arena_calloc",
 		"arena_realloc", "arena_reset", "arena_destroy",
 		"arena_mark", "arena_rewind", "arena_high_water",
+		"scene_alloc", "scene_calloc",
 		"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
+		"ptr_i16_at", "ptr_set_i16", "ptr_u16_at", "ptr_set_u16", "ptr_u32_at", "ptr_set_u32",
+		"ptr_i64_at", "ptr_set_i64", "ptr_u64_at", "ptr_set_u64", "ptr_f64_at", "ptr_set_f64",
 		"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
 		"sb_new", "sb_add", "sb_add_int", "sb_add_float",
 		"sb_text", "sb_length", "sb_clear", "sb_free", "sb_save",
@@ -85,6 +97,16 @@ func init() {
 		builtinMethodNames[name] = true
 	}
 
+	// Explicit checked-arithmetic builtins (15.6): checked_add for int plus
+	// checked_<op>_<width> for i8/u8/i16/u16/i32/u32/i64/u64.
+	for _, op := range []string{"add", "sub", "mul", "div", "mod"} {
+		for _, suffix := range []string{"", "_int", "_i8", "_u8", "_i16", "_u16", "_i32", "_u32", "_i64", "_u64"} {
+			name := "checked_" + op + suffix
+			builtinCallNames[name] = true
+			builtinMethodNames[name] = true
+		}
+	}
+
 	// Job pool methods: p.submit(fn, arg), p.wait(job), p.stop()
 	for _, name := range []string{"submit", "wait", "stop"} {
 		builtinMethodNames[name] = true
@@ -106,6 +128,9 @@ func init() {
 		// byte-level UTF-8-safe editing (Tier-3 Feature 2)
 		"byte_at", "byte_len", "byte_slice", "prefix",
 		"insert_at", "delete_range", "utf8_len",
+		"codepoint_len", "codepoint_at", "codepoint_slice",
+		"grapheme_len", "grapheme_at", "grapheme_slice", "graphemes",
+		"reverse_graphemes", "is_valid_utf8", "upper_unicode", "lower_unicode",
 	} {
 		builtinMethodNames[name] = true
 		builtinCallNames[name] = true
@@ -118,6 +143,11 @@ func init() {
 		"format",    // safe dynamic formatter (snprintf probe + malloc)
 		"from_code", // UTF-8 encode of a codepoint (Tier-3 Feature 2)
 		"malloc",    // C
+		"strdup",    // C (glibc/POSIX; converter preserve spelling)
+		"strndup",   // C
+		"realloc",   // C (converter preserve-mode spelling)
+		"calloc",    // C (converter preserve-mode spelling)
+		"sizeof",    // type/expression size in bytes (converter + systems code)
 		"char",      // cast
 		"string",    // cast
 		"map",       // collection pipeline
@@ -138,6 +168,43 @@ func init() {
 		"type",                  // value.type property
 		"dump_struct",           // debug helper
 		"ahoy_scene_arena_swap", // runtime: double-buffer scene arena swap
+	} {
+		builtinCallNames[name] = true
+		builtinMethodNames[name] = true
+	}
+
+	// Standard C library passthroughs: the checker accepts the call and
+	// the code generator emits it by name; prototypes come from the
+	// system headers the program imports (the C header parser cannot
+	// reliably extract them from glibc headers). This is also what the
+	// C converter relies on for preserve-mode output. Only names with
+	// no Ahoy stdlib meaning belong here.
+	for _, name := range []string{
+		// string.h / memory
+		"strlen", "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strncmp",
+		"strchr", "strrchr", "strstr", "strtok", "strspn", "strcspn", "strpbrk",
+		"memcpy", "memmove", "memset", "memcmp", "memchr",
+		// stdio.h
+		"fopen", "fclose", "fread", "fwrite", "fseek", "ftell", "rewind",
+		"feof", "ferror", "perror", "getchar", "putchar", "fgetc", "fputc",
+		"fgets", "fputs", "puts", "fprintf", "printf", "snprintf", "vfprintf", "vsnprintf", "vprintf", "fflush",
+		"getc", "putc", "ungetc", "gets", "scanf", "fscanf", "sscanf",
+		"remove", "rename", "tmpfile",
+		// stdlib.h
+		"abort", "atoi", "atol", "atoll", "atof", "strtol", "strtoul", "strtoll",
+		"strtoull", "strtod", "qsort", "bsearch", "rand", "srand", "abs", "labs",
+		"exit", "atexit", "getenv", "system", "div", "ldiv",
+		// math.h
+		"pow", "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+		"sinh", "cosh", "tanh", "exp", "log", "log10", "log2", "floor", "ceil",
+		"fabs", "fmod", "rint", "round", "trunc", "hypot", "fmax", "fmin",
+		// assert.h (glibc's assert macro expansion calls this; the
+		// prototype comes from the assert.h codegen always includes)
+		"__assert_fail",
+		// time.h / ctype.h
+		"time", "clock", "difftime", "mktime", "strftime", "gmtime", "localtime",
+		"ctime", "asctime", "isalpha", "isdigit", "isspace", "isalnum", "isupper",
+		"islower", "toupper", "tolower", "isprint", "iscntrl", "ispunct", "isxdigit",
 	} {
 		builtinCallNames[name] = true
 		builtinMethodNames[name] = true

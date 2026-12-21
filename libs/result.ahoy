@@ -1,0 +1,57 @@
+? Option/Result helpers for Ahoy's `(value, error)` convention.
+?
+? Ahoy deliberately has no exception machinery and no generic Result struct:
+? a fallible function returns `(T, error)` and null is the only ok-error
+? value (see docs/ERROR_HANDLING.md). This module is the uniform user-facing
+? surface over that convention:
+?
+?   Result:  value, err := load(path); if result_err(err) then ... $
+?            use(result_or(value, fallback, err))
+?   Option:  a nullable value is Some when it is not null and None when it is
+?            null; option_is_some / option_is_none / option_or classify and
+?            unwrap it without inventing a wrapper allocation.
+?
+? `result_expect` and `option_expect` print a uniform diagnostic and return a
+? bool (or the value) instead of aborting, so they compose with test helpers
+? and tools that choose their own failure policy.
+
+@ result_ok |err:error| bool do
+  return err is null
+$
+
+@ result_err |err:error| bool do
+  return err is not null
+$
+
+@ result_or[T] |value:T, fallback:T, err:error| T do
+  if err then return fallback $
+  return value
+$
+
+@ result_expect |err:error, context:string| bool do
+  if err then
+    print("FAIL ", context, ": ", err)
+    return false
+  $
+  return true
+$
+
+@ option_is_some[T] |value:T| bool do
+  return value is not null
+$
+
+@ option_is_none[T] |value:T| bool do
+  return value is null
+$
+
+@ option_or[T] |value:T, fallback:T| T do
+  if value is null then return fallback $
+  return value
+$
+
+@ option_expect[T] |value:T, context:string| T do
+  if value is null then
+    print("FAIL ", context, ": none")
+  $
+  return value
+$

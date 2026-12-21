@@ -1661,7 +1661,7 @@ $
 			t.Fatalf("generated C contains non-C11 construct %q:\n%s", forbidden, c)
 		}
 	}
-	want := "E: \nE1: 1\nD: \nT: \nTL: !\n"
+	want := "E: 0\nE1: 1\nD: \nT: \nTL: !\n"
 	if got := compileAndRun(t, c); got != want {
 		t.Fatalf("missing-key output mismatch: got %q, want %q", got, want)
 	}

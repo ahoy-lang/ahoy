@@ -72,6 +72,44 @@ func (p *Parser) tryParseStringSlice(target *ASTNode, line int) (*ASTNode, bool)
 	}), true
 }
 
+// isAhoyTypeName reports whether name denotes a type the parser already
+// knows: builtins, declared structs/enums/sums/aliases/distincts, or a
+// type from an imported C header. Used to disambiguate sizeof(T).
+func (p *Parser) isAhoyTypeName(name string) bool {
+	switch name {
+	case "int", "float", "f32", "string", "char", "bool", "error", "void",
+		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
+		"size_t", "ssize_t", "intptr_t", "uintptr_t", "ptrdiff_t", "any", "generic":
+		return true
+	}
+	if _, ok := p.structs[name]; ok {
+		return true
+	}
+	if _, ok := p.typeAliases[name]; ok {
+		return true
+	}
+	if _, ok := p.distinctTypes[name]; ok {
+		return true
+	}
+	if _, ok := p.enums[name]; ok {
+		return true
+	}
+	if p.sums != nil {
+		if _, ok := p.sums[name]; ok {
+			return true
+		}
+	}
+	if p.cHeaderGlobal != nil {
+		if _, ok := cHeaderStructDefs(p.cHeaderGlobal)[name]; ok {
+			return true
+		}
+		if _, ok := p.cHeaderGlobal.Typedefs[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Parser) parsePrimaryExpression() *ASTNode {
 	// A lambda used as a value: (x:int): x * 2, (a, b): a + b. It has to be
 	// recognised before the parenthesized-expression case below.
@@ -201,6 +239,60 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 	case TOKEN_IDENTIFIER:
 		token := p.current()
 		p.advance()
+
+		// sizeof(T) / sizeof(expr): C-compat size operator the C converter
+		// emits for allocation sizes. A type argument becomes a NODE_TYPE
+		// child (never evaluated); anything else parses as an ordinary
+		// (unevaluated) expression argument.
+		if token.Value == "sizeof" && p.current().Type == TOKEN_LPAREN {
+			p.advance() // consume (
+			var typeName string
+			switch p.current().Type {
+			case TOKEN_INT_TYPE:
+				typeName = "int"
+			case TOKEN_FLOAT_TYPE:
+				typeName = "float"
+			case TOKEN_STRING_TYPE:
+				typeName = "string"
+			case TOKEN_CHAR_TYPE:
+				typeName = "char"
+			case TOKEN_BOOL_TYPE:
+				typeName = "bool"
+			}
+			if typeName != "" {
+				p.advance() // consume the type keyword
+			} else if p.current().Type == TOKEN_IDENTIFIER && p.isAhoyTypeName(p.current().Value) {
+				typeName = p.current().Value
+				p.advance() // consume the type name
+			}
+			if typeName != "" {
+				// `u8**` lexes as POWER; spaced/mixed stars alternate
+				// MULTIPLY and POWER tokens — drain both.
+				for p.current().Type == TOKEN_MULTIPLY || p.current().Type == TOKEN_POWER {
+					if p.current().Type == TOKEN_POWER {
+						typeName += "**"
+					} else {
+						typeName += "*"
+					}
+					p.advance()
+				}
+				p.expect(TOKEN_RPAREN)
+				return p.newNode(ASTNode{
+					Type:     NODE_CALL,
+					Value:    "sizeof",
+					Children: []*ASTNode{p.newNode(ASTNode{Type: NODE_TYPE, DataType: typeName, Value: typeName, Line: token.Line})},
+					Line:     token.Line,
+				})
+			}
+			arg := p.parseExpression()
+			p.expect(TOKEN_RPAREN)
+			return p.newNode(ASTNode{
+				Type:     NODE_CALL,
+				Value:    "sizeof",
+				Children: []*ASTNode{arg},
+				Line:     token.Line,
+			})
+		}
 
 		// Check for array/dict access identifier[index] — `[]` is the unified
 		// index operator. Arrays (`arr[i]`) and dicts (`d["k"]`, `d[var]`,
@@ -380,7 +472,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// Lookahead to determine if this is a comparison or dict access
 			nextToken := p.peek(1)
 			peek2 := p.peek(2)
-			isLikelyComparison := false
+			// Default to comparison: only the deprecated dict-access
+			// shapes below (`d<"key">`, `d<var>`, `<key: ...>`) opt out.
+			// Anything else after `<` — `(`, `-`, `not`, a call — starts
+			// the right operand of a comparison (`row < (h >> 1)` was
+			// misparsed as dict access, and the `>>` then closed it).
+			isLikelyComparison := true
 
 			{
 				// Check for patterns that suggest comparison:

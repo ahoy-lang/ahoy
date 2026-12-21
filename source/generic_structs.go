@@ -458,9 +458,6 @@ func (gen *CodeGenerator) checkGenericFunctionShapes(ast *ahoy.ASTNode) {
 				if p != nil && p.DefaultValue != nil {
 					genericSpecializationError("generic function '%s' has a default parameter '%s'; default arguments are not supported in generic specializations yet", ast.Value, p.Value)
 				}
-				if len(declared) > 0 && p != nil && p.DataType != "" && !strings.HasPrefix(p.DataType, "generic") {
-					genericSpecializationError("generic function '%s' mixes generic and typed parameters (%s: %s); this is not supported yet", ast.Value, p.Value, p.DataType)
-				}
 			}
 		}
 	}

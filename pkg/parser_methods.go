@@ -29,7 +29,13 @@ func (p *Parser) parseMethodDeclaration() *ASTNode {
 	// Go-style pointer receiver: @ (self Counter*) inc || void:
 	// The method table still keys on the base type; the flag tells call
 	// sites and the contract wrapper to pass a pointer.
+	// parseComplexReturnType now consumes pointer suffixes itself, so
+	// strip any trailing stars from the type and re-derive the flag.
 	pointer := false
+	for len(recvType) > 0 && recvType[len(recvType)-1] == '*' {
+		pointer = true
+		recvType = recvType[:len(recvType)-1]
+	}
 	for p.current().Type == TOKEN_MULTIPLY {
 		pointer = true
 		p.advance()

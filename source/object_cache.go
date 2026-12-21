@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -22,12 +23,58 @@ type objectCacheReport struct {
 	Compiled []string
 }
 
-func objectCacheDir(program, backend, key string) string {
+func objectCacheBaseDir(program, backend string) string {
 	base, err := os.UserCacheDir()
 	if err != nil || base == "" {
 		base = os.TempDir()
 	}
-	return filepath.Join(base, "ahoy", "build", "objects", program, backend, key)
+	return filepath.Join(base, "ahoy", "build", "objects", program, backend)
+}
+
+func objectCacheDir(program, backend, key string) string {
+	return filepath.Join(objectCacheBaseDir(program, backend), key)
+}
+
+// pruneObjectCache bounds the per-program/backend object cache. Each build's
+// current TUs are protected (keepKeys); beyond them one previous build's worth
+// of objects is retained (so a quick revert still hits) and older entries are
+// removed. Without this every source edit left another unit.o behind forever.
+func pruneObjectCache(program, backend string, keepKeys []string) {
+	base := objectCacheBaseDir(program, backend)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	keep := make(map[string]bool, len(keepKeys))
+	for _, k := range keepKeys {
+		keep[k] = true
+	}
+	type objectEntry struct {
+		name    string
+		modTime int64
+	}
+	var old []objectEntry
+	for _, entry := range entries {
+		if !entry.IsDir() || keep[entry.Name()] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		old = append(old, objectEntry{name: entry.Name(), modTime: info.ModTime().UnixNano()})
+	}
+	keepOther := len(keepKeys)
+	if keepOther < 8 {
+		keepOther = 8
+	}
+	if len(old) <= keepOther {
+		return
+	}
+	sort.Slice(old, func(i, j int) bool { return old[i].modTime < old[j].modTime })
+	for i := 0; i < len(old)-keepOther; i++ {
+		_ = os.RemoveAll(filepath.Join(base, old[i].name))
+	}
 }
 
 func objectCacheKey(program, backend, compiler string, flags, defines []string, content string) string {
@@ -79,12 +126,14 @@ func compileObjectsIncrementally(compiler string, baseArgs, extraArgs []string, 
 	}
 	compileFlags = withDefines(compileFlags)
 	objects := make([]string, 0, len(cSources))
+	usedKeys := make([]string, 0, len(cSources))
 	for _, source := range cSources {
 		content, err := os.ReadFile(source)
 		if err != nil {
 			return false, report, err
 		}
 		key := objectCacheKey(program, backend, compiler, compileFlags, defines, string(content))
+		usedKeys = append(usedKeys, key)
 		dir := objectCacheDir(program, backend, key)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return false, report, err
@@ -111,5 +160,6 @@ func compileObjectsIncrementally(compiler string, baseArgs, extraArgs []string, 
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return true, report, fmt.Errorf("linking: %w\n%s", err, out)
 	}
+	pruneObjectCache(program, backend, usedKeys)
 	return true, report, nil
 }

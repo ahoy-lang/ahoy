@@ -1,0 +1,8 @@
+program runner_directives_test
+? expect: hello runner
+? expect-not: forbidden string
+? expect-line: exact line
+@ main || do
+  print("hello runner")
+  print("exact line")
+$

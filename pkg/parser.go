@@ -83,8 +83,11 @@ const (
 )
 
 type ASTNode struct {
-	Type         NodeType
-	Value        string
+	Type  NodeType
+	Value string
+	// FormatSpec is an f-string interpolation's trailing `:spec` (for example
+	// ".2f" or ">8"). It is serialized with the node so cached ASTs keep it.
+	FormatSpec   string
 	Children     []*ASTNode
 	DataType     string
 	Line         int
@@ -140,6 +143,22 @@ type ASTNodeExtra struct {
 	ElseBody           *ASTNode
 	GroupedScalar      bool // Grouped local declaration filled names from one scalar initializer
 	Private            bool // file-level `private` marker (namespace visibility)
+	Foreign            bool // `extern` function declaration: signature only, C definition elsewhere
+}
+
+// IsForeign reports whether this function node is an `extern` declaration
+// (signature only; the definition lives in C and codegen emits just a
+// prototype).
+func (n *ASTNode) IsForeign() bool {
+	return n != nil && n.extra != nil && n.extra.Foreign
+}
+
+// SetForeign marks a function node as an extern declaration.
+func (n *ASTNode) SetForeign(v bool) {
+	if n == nil {
+		return
+	}
+	n.ensureExtra().Foreign = v
 }
 
 // IsPrivateMember reports whether a declaration was marked `private`.
@@ -522,6 +541,7 @@ type CFunction struct {
 	Name       string
 	ReturnType string
 	Parameters []CParameter
+	Variadic   bool   // signature ends in `...` (C varargs; emitted as docs/TODO, never callable varargs in Ahoy)
 	Line       int    // Line number in header file
 	File       string // Path to the header file
 }
@@ -1072,8 +1092,13 @@ func (p *Parser) validateNoGlobalFunctionCalls(node *ASTNode) {
 	// Check if this node is a function call
 	if node.Type == NODE_CALL {
 		funcName := node.Value
+		// Casts are not calls: `table: array[u8] = [u8(1), u8(2)]` is a
+		// perfectly good global initializer. (Children are still
+		// recursed into below so a real call nested in a cast flags.)
+		_, isAliasCast := p.typeAliases[funcName]
+		isCast := isCastName(funcName) || isAliasCast
 		// Allow C functions from headers (they're in cHeaders or cHeaderGlobal)
-		isCFunction := false
+		isCFunction := isCast
 		if p.cHeaderGlobal != nil {
 			if _, exists := p.cHeaderGlobal.Functions[funcName]; exists {
 				isCFunction = true
@@ -1400,6 +1425,15 @@ func (p *Parser) inferType(node *ASTNode) string {
 			return funcName
 		}
 
+		// A float cast-call (`f32(0.0)`): the result has the cast
+		// type. Without this, nested array literals of f32 elements
+		// inferred a leaf-less `array[array[...]]` type. (Integer
+		// casts keep the historical "unknown" — checker call-arg
+		// compatibility for i64->intptr_t etc. relies on it.)
+		if funcName == "f32" || funcName == "float" {
+			return funcName
+		}
+
 		// A struct allocator: ahoy_alloc_NodeVis() -> NodeVis*
 		if structName := AllocStructName(funcName); structName != "" {
 			if _, ok := p.structs[structName]; ok {
@@ -1431,10 +1465,19 @@ func (p *Parser) inferType(node *ASTNode) string {
 					// Infer the actual return types
 					inferredTypes := p.inferReturnTypesFromFunction(funcSig, []string{})
 					if len(inferredTypes) > 0 {
-						return inferredTypes[0]
+						returnType = inferredTypes[0]
 					}
 				}
-
+				// Named generics with composite returns (`array[T]`, `Box[T]`)
+				// specialize the spelling from the call arguments so callers
+				// see array[int], not the symbolic template.
+				if fn := funcSig.FunctionNode; fn != nil {
+					if strings.ContainsAny(returnType, "[]<") {
+						if concrete := p.genericCallReturnType(fn, node, returnType); concrete != "" {
+							return concrete
+						}
+					}
+				}
 				return returnType
 			}
 		}
@@ -1520,6 +1563,12 @@ func isLiteralNode(n *ASTNode) bool {
 }
 
 func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualNode ...*ASTNode) bool {
+	if expectedType == "raw_string" {
+		expectedType = "string"
+	}
+	if actualType == "raw_string" {
+		actualType = "string"
+	}
 	if expectedType == "unknown" || actualType == "unknown" {
 		return true // Can't check unknown types
 	}
@@ -1549,9 +1598,15 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 		return actualType == expectedType
 	}
 
-	// Check if expectedType is a type alias - resolve it
-	if aliasedType, isAlias := p.typeAliases[expectedType]; isAlias {
-		return p.checkTypeCompatibility(aliasedType, actualType)
+	// Type aliases are transparent in both directions: an alias is the
+	// same type as its base, so `x: u8 = aliasValue` must be accepted just
+	// as `x: Alias = u8Value` is. (Previously only the expected side was
+	// resolved, so the second direction failed — the C converter's
+	// typedef-heavy output tripped over this constantly.)
+	resolvedE := p.resolveTypeAlias(expectedType)
+	resolvedA := p.resolveTypeAlias(actualType)
+	if resolvedE != expectedType || resolvedA != actualType {
+		return p.checkTypeCompatibility(resolvedE, resolvedA, actualNode...)
 	}
 
 	// error is a string with intent (null==ok). It flows with string/char* both ways.
@@ -1566,10 +1621,28 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 	}
 	// A C function that returns char* hands back the same thing a string is:
 	// glue headers (bell/engine/glue.h) return char* paths and names, and
-	// assigning one to a string variable is not a type error.
-	if (expectedType == "string" && (actualType == "char*" || actualType == "const char*")) ||
-		(actualType == "string" && (expectedType == "char*" || expectedType == "const char*")) {
+	// assigning one to a string variable is not a type error. Byte
+	// pointers (u8*/i8*) are the same C type family — converted code
+	// routes char* returns through u8* temps to avoid return-escape
+	// strdup promotion, and those must type as string returns.
+	isBytePtr := func(t string) bool {
+		switch strings.ReplaceAll(t, " ", "") {
+		case "char*", "constchar*", "u8*", "unsignedchar*", "i8*", "signedchar*":
+			return true
+		}
+		return false
+	}
+	if (expectedType == "string" && isBytePtr(actualType)) ||
+		(actualType == "string" && isBytePtr(expectedType)) {
 		return true
+	}
+
+	// Nested collections compare element-wise so struct: spellings
+	// at any depth agree (`array[array[struct:Item]]` from literal
+	// inference vs `array[array[Item]]` annotated).
+	if (strings.HasPrefix(expectedType, "array[") || strings.HasPrefix(expectedType, "dict[") || strings.HasPrefix(expectedType, "dict<")) &&
+		(strings.HasPrefix(actualType, "array[") || strings.HasPrefix(actualType, "dict[") || strings.HasPrefix(actualType, "dict<")) {
+		return p.collectionTypeMatches(expectedType, actualType)
 	}
 
 	// Generic struct annotations (`Box[int]`) accept the generic constructor
@@ -1613,10 +1686,73 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 	if strings.HasPrefix(expectedType, "struct:") || strings.HasPrefix(actualType, "struct:") {
 		expectedBase := strings.TrimPrefix(expectedType, "struct:")
 		actualBase := strings.TrimPrefix(actualType, "struct:")
-		return expectedBase == actualBase
+		return normPtrSpacing(expectedBase) == normPtrSpacing(actualBase)
 	}
 
-	return expectedType == actualType
+	// Pointer <-> pointer-sized integer: C casts freely between them,
+	// and converted code routinely holds malloc results in intptr_t
+	// slots (there is no cast spelling for pointer types in Ahoy).
+	isPtrType := func(t string) bool { return strings.HasSuffix(strings.TrimSpace(t), "*") }
+	isPtrSizedInt := func(t string) bool {
+		switch strings.TrimSpace(t) {
+		case "intptr_t", "uintptr_t", "size_t", "ssize_t", "ptrdiff_t", "i64", "u64":
+			return true
+		}
+		return false
+	}
+	if (isPtrType(expectedType) && isPtrSizedInt(actualType)) ||
+		(isPtrSizedInt(expectedType) && isPtrType(actualType)) {
+		return true
+	}
+	// An array value decaying into a pointer-sized slot (C array
+	// parameters decayed to intptr_t in converted signatures): the
+	// AhoyArray* itself is the pointer. Member accesses already
+	// inferred this way; locals spell array[...] explicitly.
+	if isPtrSizedInt(expectedType) && strings.HasPrefix(actualType, "array[") {
+		return true
+	}
+	// Mirror: a pointer-sized slot holding a decayed array shell
+	// flowing into an array-typed local (converted temp binds for
+	// `(*row)[i]` stores on decayed-array params, whose values
+	// ride intptr_t but address slot arrays).
+	if isPtrSizedInt(actualType) && strings.HasPrefix(expectedType, "array[") {
+		return true
+	}
+
+	// A raw C function pointer may initialize a function-typed value:
+	// dlsym/rlGetProcAddress-style results held in intptr_t or a T* slot
+	// (converted C casts them straight to the callback type). Codegen
+	// wraps the raw pointer in an AhoyFn behind a signature adapter
+	// thunk, so calls through the value keep the declared signature.
+	// (The reverse direction — a function value flowing into an
+	// intptr_t slot — stays rejected: an AhoyFn's code pointer is a
+	// thunk, not the wrapped function's address.)
+	if IsFunctionType(expectedType) && !IsFunctionType(actualType) &&
+		(isPtrSizedInt(actualType) || isPtrType(actualType)) {
+		return true
+	}
+
+	// Mirror: a function value may be stored in a pointer-sized slot
+	// (C casts function pointers to void*/uintptr_t for dispatch
+	// tables). Codegen emits the raw symbol address for named
+	// functions; a function *variable* degrades to its code pointer
+	// (.fn), which is a thunk/adapter — callable only when the value
+	// came from a raw wrap, so round-trips through variables are the
+	// caller's known hazard, not a silent guarantee.
+	if IsFunctionType(actualType) && !IsFunctionType(expectedType) &&
+		(isPtrSizedInt(expectedType) || isPtrType(expectedType)) {
+		return true
+	}
+	return normPtrSpacing(expectedType) == normPtrSpacing(actualType)
+}
+
+// normPtrSpacing removes the space before pointer stars so `u8*` and
+// `u8 *` — both spellings the formatter/converter produce — compare
+// equal. (resolveTypeAlias preserves the input's spacing style, so an
+// aliased pointer and its base spelling could otherwise differ only
+// by that space.)
+func normPtrSpacing(t string) string {
+	return strings.ReplaceAll(t, " *", "*")
 }
 
 // splitCollectionType splits a collection type annotation into its base kind and
@@ -1663,10 +1799,35 @@ func splitTypeArgs(args string) []string {
 // agree, and element/key/value types are compared when the value carries them.
 // A literal with no element information (empty or mixed, e.g. "array") is
 // accepted: the annotation is what pins its element type down.
+// stripStructTypePrefixes removes `struct:` presentation prefixes
+// at the head of a type spelling and immediately inside collection
+// brackets (`array[struct:Item]`, `dict[struct:K, V]`,
+// `fn|struct:Item|->int`). Literal inference spells struct types
+// `struct:Item` at every nesting depth; annotations spell them
+// bare. The prefix is presentation, not identity.
+func stripStructTypePrefixes(t string) string {
+	t = strings.TrimPrefix(t, "struct:")
+	t = strings.ReplaceAll(t, "[struct:", "[")
+	t = strings.ReplaceAll(t, ",struct:", ",")
+	return t
+}
+
 func (p *Parser) collectionTypeMatches(expectedType, actualType string) bool {
 	if actualType == "unknown" {
 		return true
 	}
+	// A pointer-sized slot holding a decayed array shell may bind
+	// to an array-typed local (converted temp binds for
+	// decayed-array params ride intptr_t shells).
+	switch strings.TrimSpace(actualType) {
+	case "intptr_t", "uintptr_t", "size_t", "ssize_t", "ptrdiff_t", "i64", "u64":
+		if strings.HasPrefix(expectedType, "array[") {
+			return true
+		}
+	}
+
+	expectedType = stripStructTypePrefixes(expectedType)
+	actualType = stripStructTypePrefixes(actualType)
 
 	expectedBase, expectedArgs := splitCollectionType(expectedType)
 	actualBase, actualArgs := splitCollectionType(actualType)
@@ -2205,4 +2366,154 @@ func (p *Parser) orderTypeDeclarations(program *ASTNode) {
 // lives in pkg/function_types.go but keeps the parser free of codegen deps).
 func ahoyIsFunctionType(t string) bool {
 	return t == "fn" || strings.HasPrefix(t, "fn|")
+}
+
+// typeSpellMentionsWord reports whether a type spelling contains name as a
+// whole identifier. Kept local to the parser package so generic return
+// substitution does not depend on codegen helpers.
+func typeSpellMentionsWord(t, name string) bool {
+	for i := 0; i < len(t); {
+		c := t[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			j := i + 1
+			for j < len(t) {
+				d := t[j]
+				if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') || d == '_' {
+					j++
+					continue
+				}
+				break
+			}
+			if t[i:j] == name {
+				return true
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return false
+}
+
+func bindGenericTypeSpelling(template, actual string, vars map[string]bool, subst map[string]string) {
+	template = strings.TrimSpace(strings.TrimPrefix(template, "own "))
+	actual = strings.TrimSpace(strings.TrimPrefix(actual, "own "))
+	if template == "" || actual == "" {
+		return
+	}
+	if vars[template] {
+		if _, ok := subst[template]; !ok {
+			subst[template] = actual
+		}
+		return
+	}
+	if !typeSpellMentionsWord(template, func() string {
+		for v := range vars {
+			if typeSpellMentionsWord(template, v) {
+				return v
+			}
+		}
+		return "\x00"
+	}()) {
+		return
+	}
+	open := strings.IndexAny(template, "[<")
+	if open <= 0 {
+		return
+	}
+	closeCh := byte(']')
+	if template[open] == '<' {
+		closeCh = '>'
+	}
+	if template[len(template)-1] != closeCh {
+		return
+	}
+	actualBase := strings.TrimPrefix(actual, "struct:")
+	aopen := strings.IndexAny(actualBase, "[<")
+	if aopen <= 0 || actualBase[len(actualBase)-1] != closeCh {
+		return
+	}
+	if !strings.HasPrefix(actualBase, template[:open]) {
+		return
+	}
+	_, targs := splitGenericTypeSpelling("x[" + template[open+1:len(template)-1] + "]")
+	_, aargs := splitGenericTypeSpelling("x[" + actualBase[aopen+1:len(actualBase)-1] + "]")
+	if len(targs) != len(aargs) {
+		return
+	}
+	for i := range targs {
+		bindGenericTypeSpelling(targs[i], aargs[i], vars, subst)
+	}
+}
+
+func replaceTypeSpellingWords(t string, subst map[string]string) string {
+	if len(subst) == 0 {
+		return t
+	}
+	var b strings.Builder
+	for i := 0; i < len(t); {
+		c := t[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			j := i + 1
+			for j < len(t) {
+				d := t[j]
+				if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') || d == '_' {
+					j++
+					continue
+				}
+				break
+			}
+			if r, ok := subst[t[i:j]]; ok {
+				b.WriteString(r)
+			} else {
+				b.WriteString(t[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+// genericCallReturnType substitutes named generic variables in a composite
+// return spelling from the actual argument types at this call site.
+func (p *Parser) genericCallReturnType(fn *ASTNode, call *ASTNode, returnType string) string {
+	if fn == nil || call == nil || len(fn.Children) == 0 {
+		return ""
+	}
+	vars := fn.GenericParams()
+	if len(vars) == 0 {
+		return ""
+	}
+	varsSet := map[string]bool{}
+	for _, v := range vars {
+		varsSet[v] = true
+	}
+	subst := map[string]string{}
+	params := fn.Children[0].Children
+	for i, param := range params {
+		if i >= len(call.Children) {
+			break
+		}
+		template := param.DataType
+		if param.GenericVar != "" {
+			template = param.GenericVar
+		} else if template == "generic" || template == "own generic" {
+			continue
+		}
+		actual := p.inferType(call.Children[i])
+		bindGenericTypeSpelling(template, actual, varsSet, subst)
+	}
+	// A direct generic return was normalized to "generic"; recover its var
+	// from the function node or the return type's declared spelling.
+	if len(subst) == 0 {
+		return ""
+	}
+	out := replaceTypeSpellingWords(returnType, subst)
+	if out == returnType {
+		return ""
+	}
+	return out
 }

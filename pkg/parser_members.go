@@ -839,13 +839,49 @@ func (p *Parser) recordKnownParams(params *ASTNode) {
 	}
 }
 
-// resolveTypeAlias resolves a type alias to its underlying type
+// resolveTypeAlias expands user aliases (`alias byte2: u8`) wherever they
+// appear in a type spelling: bare, behind `struct:`, in pointer, array[...],
+// dict[..] positions. Unknown and builtin names pass through unchanged.
+// Bounded so a cyclic alias table cannot loop.
 func (p *Parser) resolveTypeAlias(typeName string) string {
-	// Recursively resolve aliases
-	if aliasedType, exists := p.typeAliases[typeName]; exists {
-		return p.resolveTypeAlias(aliasedType)
+	t := typeName
+	for iter := 0; iter < 32; iter++ {
+		trimmed := strings.TrimSpace(t)
+		if base, isAlias := p.typeAliases[trimmed]; isAlias {
+			t = base
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "struct:"); ok {
+			if inner := p.resolveTypeAlias(rest); inner != rest {
+				return "struct:" + inner
+			}
+			return t
+		}
+		if strings.HasSuffix(trimmed, "*") {
+			elem := strings.TrimSpace(strings.TrimSuffix(trimmed, "*"))
+			if inner := p.resolveTypeAlias(elem); inner != elem {
+				return inner + " *"
+			}
+			return t
+		}
+		if base, args := splitCollectionType(trimmed); (base == "array" || base == "dict" || base == "view") && args != "" {
+			parts := splitTypeArgs(args)
+			changed := false
+			for i, part := range parts {
+				part = strings.TrimSpace(part)
+				if resolved := p.resolveTypeAlias(part); resolved != part {
+					parts[i] = resolved
+					changed = true
+				}
+			}
+			if changed {
+				return base + "[" + strings.Join(parts, ",") + "]"
+			}
+			return t
+		}
+		return t
 	}
-	return typeName
+	return t
 }
 
 // validateTupleAssignment validates that tuple assignment types match
@@ -1352,47 +1388,41 @@ func (p *Parser) parseComplexReturnType() string {
 	// name), so only `view[` in type position is consumed here.
 	if baseType == "view" && p.current().Type == TOKEN_LBRACKET {
 		p.advance() // consume [
-		elementType := p.parseDottedTypeName()
+		elementType := p.parsePointerSuffix(p.parseDottedTypeName())
 		p.expect(TOKEN_RBRACKET)
-		return fmt.Sprintf("view[%s]", elementType)
+		return p.parsePointerSuffix(fmt.Sprintf("view[%s]", elementType))
 	}
 
-	// Check for array[type] syntax - supports nested arrays like array[array[int]]
+	// Check for array[type] syntax - supports nested arrays and function
+	// element types: array[array[int]], array[fn|int|->int], array[Box[T]].
 	if baseType == "array" && p.current().Type == TOKEN_LBRACKET {
 		p.advance() // consume [
-		// Check if element type is also an array (nested)
-		if p.current().Value == "array" && p.peek(1).Type == TOKEN_LBRACKET {
-			// Recursively parse nested array type
-			elementType := p.parseComplexReturnType()
-			p.expect(TOKEN_RBRACKET)
-			return fmt.Sprintf("array[%s]", elementType)
-		}
-		elementType := p.parseDottedTypeName()
+		elementType := p.parseComplexReturnType()
 		p.expect(TOKEN_RBRACKET)
-		return fmt.Sprintf("array[%s]", elementType)
+		return p.parsePointerSuffix(fmt.Sprintf("array[%s]", elementType))
 	}
 
 	// Check for buffer[f32] syntax (flat POD buffer; f32 only for now).
 	if baseType == "buffer" && p.current().Type == TOKEN_LBRACKET {
 		p.advance() // consume [
-		elementType := p.parseDottedTypeName()
+		elementType := p.parsePointerSuffix(p.parseDottedTypeName())
 		p.expect(TOKEN_RBRACKET)
-		return fmt.Sprintf("buffer[%s]", elementType)
+		return p.parsePointerSuffix(fmt.Sprintf("buffer[%s]", elementType))
 	}
 
 	// Check for dict<key,value> or dict[key,value] syntax
 	if baseType == "dict" && (p.current().Type == TOKEN_LANGLE || p.current().Type == TOKEN_LBRACKET) {
 		bracketType := p.current().Type
 		p.advance() // consume < or [
-		keyType := p.parseDottedTypeName()
+		keyType := p.parseComplexReturnType()
 		p.expect(TOKEN_COMMA)
-		valueType := p.parseDottedTypeName()
+		valueType := p.parseComplexReturnType()
 		if bracketType == TOKEN_LANGLE {
 			p.expect(TOKEN_RANGLE)
-			return fmt.Sprintf("dict<%s,%s>", keyType, valueType)
+			return p.parsePointerSuffix(fmt.Sprintf("dict<%s,%s>", keyType, valueType))
 		} else {
 			p.expect(TOKEN_RBRACKET)
-			return fmt.Sprintf("dict[%s,%s]", keyType, valueType)
+			return p.parsePointerSuffix(fmt.Sprintf("dict[%s,%s]", keyType, valueType))
 		}
 	}
 
@@ -1400,10 +1430,14 @@ func (p *Parser) parseComplexReturnType() string {
 	// monomorphized by the code generator; the parser only records the
 	// concrete spelling.
 	if p.current().Type == TOKEN_LBRACKET {
-		return p.parseGenericTypeSuffix(baseType)
+		return p.parsePointerSuffix(p.parseGenericTypeSuffix(baseType))
 	}
 
-	return baseType
+	// Pointer suffix (`int*`, `Node *`): tokens ignore spacing, so this
+	// accepts both spellings. Without it a pointer-typed parameter or
+	// return truncated the signature at the `*` (the C converter emits
+	// C-shaped `T *` types; the formatter also spaces them).
+	return p.parsePointerSuffix(baseType)
 }
 
 // parseGenericParamList parses `[T, U: int|float]` after a function or struct
