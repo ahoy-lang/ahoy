@@ -3210,8 +3210,18 @@ func (gen *CodeGenerator) emitGlobalInits() {
 		gen.output.WriteString(name)
 		gen.output.WriteString(" = ")
 		gen.currentTypeContext = gen.variables[name]
-		gen.generateNode(g.Children[0])
+		val := g.Children[0]
+		gen.generateNode(val)
 		gen.output.WriteString(";\n")
+		// Global string-array literals own heap slots from birth, exactly
+		// like local/static ones: element stores free the old slot.
+		if val != nil && val.Type == ahoy.NODE_ARRAY_LITERAL {
+			elem, isArr := gen.stringArrayElem(name)
+			if isArr && isStringLikeType(elem) {
+				gen.promoteOwnedStringArrayLiteral(name, val)
+				gen.heapArrayOwnsStrings[name] = true
+			}
+		}
 		gen.currentTypeContext = savedCtx
 		gen.indent--
 		gen.writeIndent()
@@ -5302,6 +5312,16 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	gen.deferredStatements = []deferredStmt{}
 	gen.heapAllocatedVars = make(map[string]bool)
 	gen.heapArrayOwnsStrings = make(map[string]bool)
+	// Global array[string] values own heap elements by declaration (their
+	// literal initializers are duplicated in emitGlobalInits, and pushes
+	// into them duplicate borrowed sources). Re-seed after the reset so
+	// every function sees the same ownership contract as typed params.
+	for name, vt := range gen.variables {
+		elem := strings.TrimSuffix(strings.TrimPrefix(vt, "array["), "]")
+		if strings.HasPrefix(vt, "array[") && strings.HasSuffix(vt, "]") && isStringLikeType(elem) {
+			gen.heapArrayOwnsStrings[name] = true
+		}
+	}
 	gen.heapVarScopes = make(map[string]int)
 	gen.heapVarTypes = make(map[string]string)
 	gen.scopeDepth = 0
@@ -7470,17 +7490,28 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			// and push promotion becomes a no-op for these arrays. Without
 			// this, literal statics are freed as heap (crash) or never freed
 			// (leak). Skipped for arena-routed literals (rewind reclaims).
-			if gen.currentFunction != "" && valueNode.Type == ahoy.NODE_ARRAY_LITERAL && !gen.lastArrayLiteralArena && !node.IsStatic {
-				hasStrings := false
-				for _, el := range valueNode.Children {
-					if t := gen.inferType(el); t == "string" || t == "char*" {
-						hasStrings = true
-						break
+			if gen.currentFunction != "" && valueNode.Type == ahoy.NODE_ARRAY_LITERAL && !gen.lastArrayLiteralArena {
+				if node.IsStatic {
+					// Persistent static string arrays own heap slots too
+					// (emitGuardedStaticDeclaration duplicated the literal
+					// elements inside the init guard). Marking ownership here
+					// makes later pushes duplicate borrowed values instead of
+					// storing static pointers that element stores would free.
+					if _, isStrArr := gen.stringArrayElem(node.Value); isStrArr {
+						gen.heapArrayOwnsStrings[node.Value] = true
 					}
-				}
-				if hasStrings {
-					gen.heapArrayOwnsStrings[node.Value] = true
-					gen.promoteOwnedStringArrayLiteral(node.Value, valueNode)
+				} else {
+					hasStrings := false
+					for _, el := range valueNode.Children {
+						if t := gen.inferType(el); t == "string" || t == "char*" {
+							hasStrings = true
+							break
+						}
+					}
+					if hasStrings {
+						gen.heapArrayOwnsStrings[node.Value] = true
+						gen.promoteOwnedStringArrayLiteral(node.Value, valueNode)
+					}
 				}
 			}
 			// Strings need allocation-site precision: aliases and borrowed
@@ -11648,8 +11679,26 @@ func (gen *CodeGenerator) emitGuardedStaticDeclaration(node *ahoy.ASTNode, cType
 	gen.output.WriteString("    ")
 	gen.output.WriteString(name)
 	gen.output.WriteString(" = ")
+	// Persistent static state must never live in the frame arena, even
+	// when arena routing is enabled (an empty `[]` literal otherwise
+	// counts as all-primitive and is allocated in __ahoy_frame_arena).
+	savedArena := gen.arenaRouting
+	gen.arenaRouting = false
 	gen.generateNode(value)
-	gen.output.WriteString(";\n}\n")
+	gen.arenaRouting = savedArena
+	gen.output.WriteString(";\n")
+	// Static string-array literals are persistent mutable state. Their
+	// elements must own heap copies from birth, exactly like local array
+	// literals: callers may type into them (ui_field_insert_char) or
+	// overwrite slots, and the overwrite frees the old element. Leaving
+	// the initializer pointing at static string literals crashed with
+	// "munmap_chunk(): invalid pointer" on the first edit.
+	if _, isStrArr := gen.stringArrayElem(name); isStrArr {
+		if value != nil && value.Type == ahoy.NODE_ARRAY_LITERAL {
+			gen.promoteOwnedStringArrayLiteral(name, value)
+		}
+	}
+	gen.output.WriteString("}\n")
 }
 
 // enterScope increments scope depth for tracking nested allocations

@@ -150,3 +150,48 @@ $
 		t.Fatal("byte/string helpers not emitted")
 	}
 }
+
+// Persistent string state arrays (function-static and package-global) are
+// mutable: their literal elements must be heap copies from birth, and pushes
+// of borrowed strings must duplicate. Regression: typing into the editor's
+// "filter properties" field freed the static "" initializer
+// (munmap_chunk(): invalid pointer).
+func TestStringStateArraysOwnHeapSlots(t *testing.T) {
+	src := `program p
+
+g: array[string] = [""]
+gempty: array[string] = []
+
+@ state || array[string] do
+	static a: array[string] = [""]
+	return a
+$
+
+@ pushed || array[string] do
+	static b: array[string] = []
+	b.push("x")
+	return b
+$
+
+@ main || do
+	g.push("g")
+	gempty.push("e")
+	s: state()
+	p: pushed()
+	print(g[0], gempty[0], s[0], p[0])
+$
+`
+	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
+	out := GenerateCWithFilename(ast, "test.ahoy")
+	for _, want := range []string{
+		`g->data[0] = (intptr_t)strdup((char*)(intptr_t)g->data[0]);`,
+		`a->data[0] = (intptr_t)strdup((char*)(intptr_t)a->data[0]);`,
+		`ahoy_array_push(g, (intptr_t)strdup("g"), AHOY_TYPE_STRING);`,
+		`ahoy_array_push(gempty, (intptr_t)strdup("e"), AHOY_TYPE_STRING);`,
+		`ahoy_array_push(b, (intptr_t)strdup("x"), AHOY_TYPE_STRING);`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("generated C missing %q", want)
+		}
+	}
+}

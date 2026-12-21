@@ -242,3 +242,52 @@ $
 		t.Fatalf("expected both reads to be caller:\n%s", out)
 	}
 }
+
+// TestPersistentStringArrayEdits: static and global array[string] literals
+// own heap slots, so string-method element stores may free the old value.
+// Regression: editor "filter properties" state (static [""]) crashed with
+// "munmap_chunk(): invalid pointer" on the first typed character.
+func TestPersistentStringArrayEdits(t *testing.T) {
+	out, err := compileSource(t, `
+g: array[string] = [""]
+gempty: array[string] = []
+
+@ state || array[string] do
+	static a: array[string] = [""]
+	return a
+$
+
+@ pushed || array[string] do
+	static b: array[string] = []
+	b.push("x")
+	return b
+$
+
+@ insert |text: array[string], ch: int| void do
+	text[0] = text[0].insert_at(0, ch)
+	text[0] = text[0].insert_at(text[0].byte_len(), ch)
+$
+
+@ main || do
+	s: array[string] = state()
+	insert(s, 65)
+	print(s[0])
+	p: array[string] = pushed()
+	insert(p, 66)
+	print(p[0])
+	insert(g, 67)
+	print(g[0])
+	gempty.push("x")
+	insert(gempty, 68)
+	print(gempty[0])
+$
+`, "-show_leaks", "-r")
+	if err != nil {
+		t.Fatalf("expected success, got %v\n%s", err, out)
+	}
+	for _, want := range []string{"\nAA\n", "\nBxB\n", "\nCC\n", "\nDxD\n"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in output:\n%s", want, out)
+		}
+	}
+}
