@@ -319,7 +319,7 @@ func TestGuideCommandE2E(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("ahoy guide failed (%d):\n%s", code, out)
 	}
-	llms, err := os.ReadFile(filepath.Join("..", "..", "llms.txt"))
+	llms, err := os.ReadFile(filepath.Join("..", "llms.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}

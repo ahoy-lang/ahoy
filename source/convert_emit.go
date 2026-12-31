@@ -3886,7 +3886,7 @@ func (c *fullConverter) emitFunction(fn *clangNode) string {
 	if functionUsesIntrinsics(body) {
 		c.skip("simd-body", fn.Name, fn, "body uses SIMD intrinsics/vector types with no Ahoy spelling; stubbed returning zero")
 		b.WriteString("\t? TODO SIMD/intrinsic body skipped by converter (see report)\n")
-		if sig != nil && sig.ret != "" && sig.ret != "void" {
+		if !c.isMain && sig != nil && sig.ret != "" && sig.ret != "void" {
 			b.WriteString("\treturn " + c.zeroLiteralForType(sig.ret) + "\n")
 		}
 		b.WriteString("$\n")
@@ -3916,7 +3916,7 @@ func (c *fullConverter) emitFunction(fn *clangNode) string {
 		}
 		c.skip(kind, fn.Name, fn, reason)
 		b.WriteString("\t? TODO " + kind + " body stubbed by converter (see report)\n")
-		if sig != nil && sig.ret != "" && sig.ret != "void" {
+		if !c.isMain && sig != nil && sig.ret != "" && sig.ret != "void" {
 			b.WriteString("\treturn " + c.zeroLiteralForType(sig.ret) + "\n")
 		}
 		b.WriteString("$\n")

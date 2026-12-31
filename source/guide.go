@@ -10,7 +10,7 @@ import (
 
 // guideFS carries the prose reference docs so an installed compiler is
 // self-describing: `ahoy guide` works without a checkout. The copies under
-// source/guide are checked against ahoy/docs and the root llms.txt by
+// source/guide are checked against ahoy/docs and the repo llms.txt by
 // guide_sync_test.go.
 //
 //go:embed guide

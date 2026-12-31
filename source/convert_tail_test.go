@@ -2542,7 +2542,7 @@ static struct Item gitems[2][2] = {{{10,100},{20,200}},{{30,300},{40,400}}};
 int main(void) {
 	struct Item items[2][2] = {{{10,100},{20,200}},{{30,300},{40,400}}};
 	struct Item flat[2] = {{10,100},{20,200}};
-	struct Item spare[2][2];
+	struct Item spare[2][2] = {0};
 	printf("%d %d %d %d %d\n", items[0][1].key, items[1][0].val, flat[1].val, gitems[1][1].key, spare[0][0].key);
 	return 0;
 }

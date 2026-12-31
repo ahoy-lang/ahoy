@@ -20,7 +20,7 @@ func TestGuideEmbeddedDocsMatchRepository(t *testing.T) {
 		}
 		var canonical string
 		if topic.File == "llms.txt" {
-			canonical = filepath.Join("..", "..", "llms.txt")
+			canonical = filepath.Join("..", "llms.txt")
 		} else {
 			canonical = filepath.Join("..", "docs", topic.File)
 		}

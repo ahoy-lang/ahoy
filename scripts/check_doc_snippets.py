@@ -28,8 +28,8 @@ DEFAULT_FILES = [
     os.path.join(AHOY_DIR, "docs", "STYLE_GUIDE.md"),
     os.path.join(AHOY_DIR, "docs", "ERROR_HANDLING.md"),
     os.path.join(AHOY_DIR, "docs", "BUILTINS.md"),
+    os.path.join(AHOY_DIR, "llms.txt"),
     os.path.join(ROOT, "AGENTS.md"),
-    os.path.join(ROOT, "llms.txt"),
     os.path.join(ROOT, "atoy", "AGENTS.md"),
 ]
 

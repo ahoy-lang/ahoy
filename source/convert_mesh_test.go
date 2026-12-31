@@ -199,7 +199,7 @@ int main(void) {
 	origCPath := filepath.Join(dir, "orig.cpp")
 	os.WriteFile(origCPath, []byte(origSrc), 0644)
 	origExe := filepath.Join(dir, "orig")
-	if out, err := exec.Command(cxx, "-w", "-O2", "-DMESHOPTIMIZER_NO_WRAPPERS", "-DMESHOPTIMIZER_NO_SIMD", "-I", tdDir, "-o", origExe, origCPath, lowered, "-lm").CombinedOutput(); err != nil {
+	if out, err := exec.Command(cxx, "-w", "-O2", "-ffp-contract=off", "-DMESHOPTIMIZER_NO_WRAPPERS", "-DMESHOPTIMIZER_NO_SIMD", "-I", tdDir, "-o", origExe, origCPath, lowered, "-lm").CombinedOutput(); err != nil {
 		t.Fatalf("orig compile: %v\n%s", err, out)
 	}
 	wantOut, _ := exec.Command(origExe).CombinedOutput()
