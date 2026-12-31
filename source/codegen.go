@@ -3699,6 +3699,13 @@ func (gen *CodeGenerator) inferParameterTypesFromCalls(node *ahoy.ASTNode) {
 									// Don't override with generic/any/int/char* (char* is a fallback when type is unknown)
 									if inferredType != "generic" && inferredType != "any" && inferredType != "int" && inferredType != "char*" {
 										param.DataType = inferredType
+										// Signatures were scanned before inference; keep the
+										// call-site parameter type table in sync so calls do
+										// not cast a concrete pointer through intptr_t.
+										if ptypes, ok := gen.functionParamTypes[funcName]; ok && i < len(ptypes) {
+											ptypes[i] = inferredType
+											gen.functionParamTypes[funcName] = ptypes
+										}
 									}
 								}
 							}
@@ -13839,7 +13846,11 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 				gen.varCounter++
 				var init string
 				if helper != "" {
-					init = helper + "(" + gen.bufferedNode(arg) + ")"
+					if arg.Type == ahoy.NODE_IDENTIFIER && gen.isEnumType(arg.Value) && helper == "print_"+arg.Value {
+						init = helper + "()"
+					} else {
+						init = helper + "(" + gen.bufferedNode(arg) + ")"
+					}
 				} else {
 					init = gen.bufferedNode(arg)
 				}
