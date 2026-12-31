@@ -89,7 +89,7 @@ A language designed for games.
 - **Opt-in CPU profiler**: `-profile` builds with gcc `-pg` and prints a gprof top breakdown after the run; normal builds pay nothing
 - **LSP Support**: Real-time linting and validation
 - **Single-Line Statements**: Use `;` to combine statements
-- **`ahoy` Keyword**: Print shorthand (`ahoy("hi")`) and task spawn (`ahoy fn(args)`) with implicit wait groups
+- **`ahoy` keyword**: starts a task (`ahoy f(args)`) with implicit wait groups. Output uses `print(...)` (there is no print alias).
 - ** $ to close block scopes
 
 
@@ -128,10 +128,36 @@ x86-64 CPU.
 ### Releases
 
 Tags use `dev-YYYY-MM` with letter suffixes for same-month fixes
-(`dev-2026-11a`, `dev-2026-11b`). `dev-2026-12` is the current release and
+(`dev-2026-11a`, `dev-2026-11b`). `dev-2027-01` is the current release and
 ships `ahoy` binaries for Linux, Windows and macOS (amd64 and arm64). On
 Windows, the embedded tcc is not bundled yet: put `tcc`, `gcc` (MinGW) or
 `clang` on `PATH`. macOS uses the system `cc`/`clang` toolchain.
+
+## Coding agents (LLM / AI)
+
+Short, runnable commands for agents (see `../AGENTS.md` and `../llms.txt` for
+the compact repo guide):
+
+```bash
+ahoy check src/ --json        # one JSON report (schema 1): diagnostics, ranges, codes, fixes
+ahoy check -                  # lint source from stdin
+ahoy -f - -r                  # compile/run source from stdin
+ahoy -f main.ahoy -lint -diagnostics-json
+ahoy test -json               # run *_test.ahoy; see docs/TESTING.md for directives/flags
+ahoy test path -seed 7        # rerun one seed of a `? seeds: N` test
+ahoy guide errors             # offline docs: `ahoy guide --list` shows topics
+ahoy fmt --check src/         # format check (exit 1 on drift); 'ahoy fmt -' formats stdin
+ahoy fix src/                 # apply safe fixes attached to diagnostics
+ahoy doc string.split --json  # symbol lookup: stdlib + current program
+ahoy new mygame               # starter project (ahoy.toml, main.ahoy, main_test.ahoy)
+ahoy-lsp --validate f.ahoy --json   # same checks as the editor diagnostics
+ahoy-lsp --mcp                # MCP tools: check/format/doc/test/hover/definition/references/rename
+```
+
+Canonical spellings (aliases were removed): `print(...)` (never `ahoy(...)`),
+`length(x)` / `x.length()` (not `len`), `.dupe()` (not `.dup`), and
+`#if NAME then ... $` for compile-time flags (not `when`). Every diagnostic
+carries a stable code (`AH1020`, ...) and, where safe, a machine-applicable fix.
 
 ## Language Syntax
 
@@ -165,14 +191,17 @@ error. See [docs/CONSTANTS.md](docs/CONSTANTS.md).
 Local variables of the same type can share one declaration:
 
 ```ahoy
-? scalar base: every name starts at 0.0
-(wx, wy, wz): float = 0.0
+@ main || do
+    ? scalar base: every name starts at 0.0
+    (wx, wy, wz): float = 0.0
 
-? per-name values
-(a = 1, b = 2, c = 3): int
+    ? per-name values
+    (a = 1, b = 2, c = 3): int
 
-? base plus overrides: p and q are 3, r is 2
-(p, q, r = 2): int = 3
+    ? base plus overrides: p and q are 3, r is 2
+    (p, q, r = 2): int = 3
+    print(a, p)
+$
 ```
 
 Every name must end up initialized: use a scalar base, a value per name, or
@@ -185,14 +214,14 @@ Grouped declarations never unpack multiple return values. Use tuple
 declaration for that:
 
 ```ahoy
-one, two: two_values()        ? unpack two returns
+one, two := two_values()      ? unpack multiple returns
 ```
 
 Reassignment is unchanged:
 
 ```ahoy
-rx, rz, rl = 1.0, 0.0, 1.0
-fx, fy, fz = fx / fl, fy / fl, fz / fl
+rx, rz, rl := 1.0, 0.0, 1.0
+fx, fy, fz := 1.0, 2.0, 3.0
 ```
 
 ### Assignment Operators
@@ -226,7 +255,7 @@ counter = counter + 1    ? Reassignment
 counter = 10      ? Reassignment
 
 ? Multiple assignment with walrus
-result, error := parse_int("42")
+result, err := parse_int("42")
 x, y, z := 1, 2, 3
 x, y := y, x                    ? swap two variables
 
@@ -248,17 +277,17 @@ a:int, b:string := parse_int("42")
 
 ```ahoy
 ? Using ahoy keyword (shorthand)
-ahoy ("Hello, World!")
+print("Hello, World!")
 
 ? F-strings with interpolation (NEW!)
 name: "Alice"
 age: 30
-ahoy (f"Hello {name}, you are {age} years old!")
+print(f"Hello {name}, you are {age} years old!")
 
 ? Format expressions in f-strings
 x: 10
 y: 20
-ahoy (f"The sum of {x} and {y} is {x + y}")
+print(f"The sum of {x} and {y} is {x + y}")
 ```
 
 ### Operators
@@ -266,11 +295,11 @@ ahoy (f"The sum of {x} and {y} is {x + y}")
 **Arithmetic** (symbols only):
 ```ahoy
 result: a + b
-result: a - b
-result: a * b
-result: a / b
-result: a % b
-result: a ** b      ? power
+result = a - b
+result = a * b
+result = a / b
+result = a % b
+result = a ** b      ? power
 ```
 
 **Bitwise** (`&`, `|`, `~`, `!`, `<<`, `>>`; unary `&` is address-of,
@@ -288,6 +317,7 @@ packed: r << 16 | g << 8 | b  ? colour packing
 ```
 
 **Comparison** (symbols only):
+<!-- doc-check: skip -->
 ```ahoy
 if x > y then       ? greater than
 if x < y then       ? less than
@@ -296,6 +326,7 @@ if x is not y then  ? inequality
 ```
 
 **Match lists** (one subject, many values):
+<!-- doc-check: skip -->
 ```ahoy
 ? x is A, B, C means x is A or x is B or x is C
 if kind is NodeKind.rect, NodeKind.shape2d, NodeKind.button2d then
@@ -318,11 +349,12 @@ max: x > y ?? x : y
 **Boolean**:
 ```ahoy
 result: flag and not other
-result: this or that
+result = this or that
 ```
 
 ### Control Flow
 
+<!-- doc-check: skip -->
 ```ahoy
 ? If statements
 if condition then
@@ -352,11 +384,11 @@ if v < 8.0 then v = 8.0 $
 ? Switch statements
 switch value:
     on 1:
-        ahoy("One")
+        print("One")
     on 2:
-        ahoy("Two")
+        print("Two")
     _:
-        ahoy("Other")
+        print("Other")
 $
 
 ? Loops (halt = break, next = continue)
@@ -367,7 +399,7 @@ loop i:0 to 10 do
     if i is 8 then
         halt  ? Stop at 8
     $
-    ahoy(f"i = {i}")
+    print(f"i = {i}")
 $
 
 ? Loops till condition met
@@ -378,13 +410,13 @@ $
 ? Loop over array
 numbers: [1, 2, 3, 4, 5]
 loop num in numbers do
-    ahoy(f"Number: {num}")
+    print(f"Number: {num}")
 $
 
 ? Loop over dict
 data: {"x": 10, "y": 20}
 loop key, value in data do
-    ahoy(f"{key} = {value}")
+    print(f"{key} = {value}")
 $
 ```
 
@@ -412,9 +444,10 @@ $
     return 1.0, 2.0, 3.0
 $
 
-@ log |message:string| void do          ? No return value
-    ahoy (message)
+@ show |message:string| void do         ? No return value
+    print(message)
 $
+```
 
 ### Shared-type parameter groups
 
@@ -471,16 +504,16 @@ $
 ```
 
 @ log2 |message:string| do              ? Implicit void
-    ahoy (message)
+    print(message)
 $
 
-? A call is not allowed as an argument to another call: name the result first
-count: len(items)
-ahoy (f"items: {count}")
+? Calls can be nested; bind intermediate results when it reads better
+count: length(items)
+print(f"items: {count}")
 
 ? Inequality is written 'is not'. 'not is' is rejected.
 if name is not "" then
-    ahoy ("has a name")
+    print("has a name")
 $
 ```
 
@@ -518,11 +551,12 @@ as values need typed parameters.
 An imported C API that takes a callback typedef can be handed an Ahoy function
 directly:
 
+<!-- doc-check: skip -->
 ```ahoy
 import "/path/to/raylib.h"
 
 @ my_log |level:int, text:string| void do
-    ahoy (f"log: {text}")
+    print(f"log: {text}")
 $
 
 ? raylib.h declares: typedef void (*TraceLogCallback)(int, const char*, va_list);
@@ -539,7 +573,7 @@ function pointer, so it can be called directly and passed to C APIs:
 $
 
 loader: LoadFileTextCallback = &my_load
-text: loader|"file.txt"|              ? a direct call through the pointer
+text: loader("file.txt")              ? a direct call through the pointer
 set_load_file_text_callback(loader)    ? or hand the value to a C API
 ```
 
@@ -630,8 +664,8 @@ A spawn inside a nested block or loop body also joins at the end of that
 block, before its locals are freed (this is what makes loop-local output
 arrays safe).
 
-`ahoy("text")`, `ahoy ("text")` and `ahoy (variable)` still print.
-`ahoy name(...)` and `ahoy(name(...))` spawn.
+`print(...)` is the only print spelling: `print("text")`, `print(f"...")`, `print(variable)`.
+`ahoy f(args)` starts a task (`ahoy (f(args))` also spawns).
 
 #### Why this is race-free without mutexes
 
@@ -787,6 +821,7 @@ the attempt count, and returns whether every chunk eventually succeeded:
 @ chunk |start:int, end:int| bool do
     ok: fetch_range(start, end)
     return ok
+$
 
 @ main || do
     p: jobs(4)
@@ -887,6 +922,7 @@ after `wait` or after its drain handler has run.
 
 ### Assert Statements (NEW!)
 
+<!-- doc-check: skip -->
 ```ahoy
 ? Basic assertions
 assert x > 0
@@ -901,11 +937,11 @@ $
 
 ? Validation pipeline
 @ validate_user |user:dict| do
-    assert "name" in user
-    assert "email" in user
-    assert len(user["name"]) > 0
-    assert "@" in user["email"]
-    ahoy ("User valid!")
+    assert user.has("name")
+    assert user.has("email")
+    assert length(user["name"]) > 0
+    assert user["email"].contains("@")
+    print("User valid!")
 $
 ```
 
@@ -914,31 +950,31 @@ $
 ```ahoy
 ? Basic defer (executes at function exit)
 @ greet |name:string| do
-    defer ahoy ("Goodbye!")
-    ahoy (f"Hello, {name}!")
-    ahoy ("Nice to meet you")
+    defer print("Goodbye!")
+    print(f"Hello, {name}!")
+    print("Nice to meet you")
 ? Output: Hello, Alice! / Nice to meet you / Goodbye!
 $
 
 ? Resource cleanup
 @ process_file |filename:string| do
-    ahoy (f"Opening {filename}")
-    defer ahoy (f"Closing {filename}")
+    print(f"Opening {filename}")
+    defer print(f"Closing {filename}")
     ? ... file operations ...
     ? File automatically "closed" when function exits
 $
 
 ? Multiple defers (LIFO - Last In First Out)
 @ demo || do
-    defer ahoy ("Third (executes first)")
-    defer ahoy ("Second")
-    defer ahoy ("First (executes last)")
-    ahoy ("Main function")
+    defer print("Third (executes first)")
+    defer print("Second")
+    defer print("First (executes last)")
+    print("Main function")
 $
 
 ? Defer with return values
 @ calculate |x:int, y:int| int do
-    defer ahoy ("Calculation completed")
+    defer print("Calculation completed")
     result: x * y
     return result
 $
@@ -960,7 +996,7 @@ items:array= [1, 2, 3, 4, 5]
 
 ? Iteration
 loop num in numbers do
-    ahoy (f"Number: {num}")
+    print(f"Number: {num}")
 $
 ```
 
@@ -1023,7 +1059,7 @@ valid: Style = Style{name: "button"}   ? border colour defaults to 1,1,1,1
 ? invalid: Style = Style{}            ? error: missing required field name
 
 ? Access nested properties
-point.x: 15.0
+point.x = 15.0
 print(point.x)
 
 ? Built-in structs (Raylib compatible)
@@ -1132,24 +1168,26 @@ q: p.move(3.0, 4.0)
 ```
 
 Rules: the receiver type must be a struct, enum, builtin or compound
-builtin shape (`array[Node]` works, so scene-style `nodes.set_pos|id, …|`
+builtin shape (`array[Node]` works, so scene-style `nodes.set_pos(id, …)`
 is expressible); the call resolves against struct callback fields first,
 then user methods, then builtins, and an unknown method on a type with
 methods is a compile error. Value receivers behave like value parameters:
-return the new value (`n = n.moved|dx, dy|`); only handle receivers
+return the new value (`n = n.moved(dx, dy)`); only handle receivers
 (arrays, pools) mutate in place. See `docs/METHODS.md`.
 
 ### Complete Example
 
 ```ahoy
-program example
-
 ? Constants with types
 MAX_RETRIES::int= 3
 API_URL::string= "https://api.example.com"
 TIMEOUT::float= 30.0
 
 ? Function with default arguments, types, assert, and defer
+@ try_process |data:dict, timeout:float| bool do
+    return true
+$
+
 @ process_data |data:dict, timeout:float=TIMEOUT, retries:int=MAX_RETRIES| bool do
     ? Precondition validation
     assert data is not null
@@ -1157,8 +1195,8 @@ TIMEOUT::float= 30.0
     assert retries > 0
     
     ? Setup with guaranteed cleanup
-    ahoy (f"Processing data with timeout={timeout}, retries={retries}")
-    defer ahoy ("Processing completed")
+    print(f"Processing data with timeout={timeout}, retries={retries}")
+    defer print("Processing completed")
     
     ? Type-annotated variables
     attempt:int= 0
@@ -1166,13 +1204,13 @@ TIMEOUT::float= 30.0
     
     ? Processing loop
     loop i:1 to retries do
-        defer ahoy (f"Attempt {i} finished")
+        defer print(f"Attempt {i} finished")
         
-        attempt: attempt + 1
-        result: try_process(data, timeout)
+        attempt = attempt + 1
+        result: bool = try_process(data, timeout)
         
         if result is true then
-            success: true
+            success = true
             halt
         $
     $
@@ -1193,23 +1231,23 @@ config:dict= <
 
 ? Call with defaults
 result: process_data(config)
-ahoy (f"Result: {result}")
+print(f"Result: {result}")
 
 ? Call with custom timeout
 result2: process_data(config, 45.0)
-ahoy (f"Result2: {result2}")
+print(f"Result2: {result2}")
 
 ? Array operations
 numbers:array= [1, 2, 3, 4, 5]
 loop num in numbers do
     square: num * num
-    ahoy (f"{num}² = {square}")
+    print(f"{num}² = {square}")
 $
 
 ? Ternary operator
 max_retries: 5
 mode: max_retries > 3 ?? "aggressive" : "normal"
-ahoy (f"Mode: {mode}")
+print(f"Mode: {mode}")
 ```
 
 ## Advanced Features
@@ -1246,8 +1284,8 @@ real enum, so `switch` exhaustiveness applies to it:
 
 ```ahoy
 sum Message:
-    TEXT|text: string|
-    DATA|data: array[int], count: int|
+    TEXT(text: string)
+    DATA(data: array[int], count: int)
     QUIT
 $
 
@@ -1255,7 +1293,7 @@ m: Message = Message.TEXT("hello")
 n: variant_count(Message)   ? 3
 ```
 
-Payloads are declared with definition syntax (`TEXT|text: string|`) and
+Payloads are declared with definition syntax (`TEXT(text: string)`) and
 constructed with call syntax (`Message.TEXT("hello")`). Construction is sealed:
 a direct `Message{...}` literal or a `m.kind = ...` write is an error. Arrays of
 sums support `push`, indexing and `pop` into a sum. Sum-tag switches must be
@@ -1366,7 +1404,7 @@ small: i8 = i8(-120)
 ```
 
 They work as declaration types, as function parameter and return types, and as
-casts (`i64(x)`, and the pipe form `i64|x|`). Printing uses the full width: an
+casts (`i64(x)`). Printing uses the full width: an
 `i64` prints through `%lld`, never through `%d` (which would truncate it to
 32 bits).
 
@@ -1394,15 +1432,15 @@ program my_game
 
 @ game_loop || do
     ? This function is available to main.ahoy because same program name
-    ahoy ("Game running!")
+    print("Game running!")
 $
 ```
 
 **Important Rules:**
 - All files with the same `program` declaration in the same folder are compiled together
 - The `main` function is the entry point
-- Global variables are NOT allowed in program files - declare them in the `main` function
-- Constants (`::`) ARE allowed in global scope
+- Top-level variables are package globals: declared once at file scope and shared by every function in the program
+- Constants (`::`) are allowed in global scope too
 - A file without a `program` declaration is a script: its top-level statements are the entry point. A file may have top-level executable statements **or** `@ main`, not both. Top-level declarations (constants and variables) are fine alongside `@ main`; the compiler reports an error if both entry forms are present instead of silently dropping one.
 
 ### Namespaces (Multi-file Modules)
@@ -1462,7 +1500,7 @@ $
 - Nested namespaces use a dotted path: `namespace outer.inner` declares
   members reachable as `outer.inner.member`.
 - Members are public by default. `private` before a declaration
-  (`private @ helper || ... $`, `private struct Secret:`) limits it to its own
+  (`private @ helper() ... $`, `private struct Secret:`) limits it to its own
   namespace (nested namespaces under it can still see it); references from
   elsewhere are rejected with a diagnostic.
 - A namespace name is reserved inside the program - do not also use it as a
@@ -1472,6 +1510,7 @@ $
 
 You can import C header files directly to use C functions and types:
 
+<!-- doc-check: skip -->
 ```ahoy
 ? Import a C header file
 import "/home/user/Documents/raylib/src/raylib.h"
@@ -1487,54 +1526,72 @@ The compiler automatically:
 
 ### Built-in Functions
 
-| Function | Description | Example |
+| Function(Description) Example |
 |----------|-------------|---------|
-| `print(...)` | Print to stdout | `print("Hello")` |
-| `ahoy(...)` | Alias for print | `ahoy("World")` |
-| `ahoy f(...)` | Spawn a task with an implicit wait group | `ahoy load(a)` |
+| `print(...)` | Print to stdout(`print("Hello")`)
+| `ahoy f(...)` | Spawn a task with an implicit wait group(`ahoy load(a)`)
 | `r: ahoy f(...)` | Spawn and store f's single return value | `n: ahoy square(7)` |
-| `ahoy_wait()` | Join this function's spawned tasks early | `ahoy_wait()` |
-| `ahoy_wait(ms)` | Bounded join; aborts listing tasks still running | `ahoy_wait(250)` |
+| `ahoy_wait()` | Join this function's spawned tasks early(`ahoy_wait()`)
+| `ahoy_wait(ms)` | Bounded join; aborts listing tasks still running(`ahoy_wait(250)`)
 | `ahoy_task_count()` | Outstanding tasks in the current group | `n: ahoy_task_count()` |
 | `ahoy_tasks()` | Snapshot of the current group (debugging) | `t: ahoy_tasks()` |
-| `len(x)` | Get length of array, dict, or string | `len(my_array)` |
-| `length(x)` | Alias for len | `length(my_dict)` |
-| `int(x)` | Convert to integer | `int("42")` |
-| `float(x)` | Convert to float | `float("3.14")` |
-| `string(x)` | Convert to string | `string(42)` |
-| `sin(x)` `cos(x)` `tan(x)` | Trig in radians | `sin(0.5)` |
+| `length(x)` | Get length of array, dict, or string(`length(my_array)`)
+| `int(x)` | Convert to integer(`int("42")`)
+| `float(x)` | Convert to float(`float("3.14")`)
+| `string(x)` | Convert to string(`string(42)`)
+| `sin(x)` `cos(x)` `tan(x)` | Trig in radians(`sin(0.5)`)
 | `asin(x)` `acos(x)` `atan(x)` `atan2(y, x)` | Inverse trig (asin/acos clamp to [-1, 1]) | `atan2(1.0, 1.0)` |
-| `ln(x)` `exp(x)` | Natural log (0 when x <= 0), e^x | `ln(2.71828)` |
+| `ln(x)` `exp(x)` | Natural log (0 when x <= 0), e^x(`ln(2.71828)`)
 | `fmod(x, y)` | Float remainder (0 when y is 0) | `fmod(7.5, 2.0)` |
-| `time_now()` | Seconds since program start | `time_now()` |
+| `time_now()` | Seconds since program start(`time_now()`)
 | `rand()` | Random integer (whole libc range) | `rand()` |
-| `rand_range(lo, hi)` | Random integer, both ends inclusive | `rand_range(1, 6)` |
+| `rand_range(lo, hi)` | Random integer, both ends inclusive(`rand_range(1, 6)`)
 | `randi(lo, hi)` | Random integer, both ends inclusive (typed int bounds) | `randi(1, 6)` |
 | `randf(lo, hi)` | Random float in `[lo, hi]` (typed float bounds) | `randf(0.0, 1.0)` |
 
 Fallible builtins (`read_json`, `write_json`) return `(value, error)`
 with `null` for ok — the `(T, err)` convention in `docs/ERROR_HANDLING.md`.
 Array methods beyond `push`/`pop`/`sort` (`slice`, `index_of`, `reduce`,
-`insert`, `join`, `clear`, `dup`, ...) are in `docs/BUILTINS.md`.
+`insert`, `join`, `clear`, `dupe`, ...) are in `docs/BUILTINS.md`.
 
 ### LSP Features
 
-The Ahoy LSP provides real-time diagnostics:
+The Ahoy LSP uses the compiler's checker as the single source of truth, so
+`ahoy check`, `ahoy-lsp --validate --json` and editor diagnostics agree.
 
-- **Type Checking**: Validates type annotations
-- **Argument Validation**: Checks function call argument counts
-- **Undefined Function Detection**: Warns about missing functions
-- **Return Type Validation**: Ensures functions return correct types
-- **Const Reassignment**: Prevents modifying constants
-- **Enum Validation**: Checks for duplicate enum values
+- **Diagnostics**: push and pull (`textDocument/diagnostic`), workspace
+  diagnostics, stable codes, structured fixes and code actions
+- **Completion**: context-aware + snippets (function/if/loop/switch/struct) +
+  `import "..."` path completion; resolve supported
+- **Navigation**: definition/declaration/type definition, references, call
+  hierarchy, document/workspace symbols
+- **Hover / signature help**, rename, semantic tokens (full/range/delta)
+- **Formatting**: whole document, range and on-type (`$`); `ahoy fmt --check`
+- **Inlay hints**: block-end labels, inferred declaration types, call parameter
+  names
+- **Agent bridge**: `ahoy-lsp --mcp` exposes check/format/doc/test and
+  hover/definition/references/rename as MCP tools over stdio
 
 ## CLI Reference
 
 ```text
+ahoy <command> [args]                 # run `ahoy --help` for the full list
 ./ahoy-bin -f <file.ahoy> [options]
 
+Commands:
+  check [paths] [--json] [--strict]   Lint a file, directory, or ahoy.toml project
+                                      (--strict enables warnings and fails on them)
+  test [paths] [-run RE] [-json]      Run *_test.ahoy tests (? expect*, ? seeds:, ? skip:, ? tag:)
+  guide [topic] [--list]              Print the language reference offline (llms.txt by default)
+  fmt [paths] [-check] [-]            Format files in place / check / stdin -> stdout
+  fix [paths] [--dry-run]             Apply safe automatic fixes
+  doc <symbol> [--json] [--list]      Look up stdlib/program symbols
+  new <dir>                           Create a starter project
+  repl | dap | keygen | sign-lock     REPL, debug adapter, lockfile signing
+  version | help                      Version and help
+
 Options:
-  -f <file>        Input .ahoy source file (required)
+  -f <file>        Input .ahoy source file (required; `-f -` reads stdin)
   -r               Run the compiled program
   -lint            Run in lint-only mode (check for errors)
   -D NAME          Define NAME for `#if NAME then` blocks (repeatable, comma-separated)
@@ -1556,7 +1613,10 @@ Options:
   -no-crash-lines  Drop volatile crash-location stores (keeps bounds checks and #line diagnostics)
   -show_leaks      Enable memory leak detection with AddressSanitizer
   -debug-info      DWARF debug build for gdb/lldb with source #line mappings
+  -strict          Enable strict lint warnings (unused variables, unreachable code, view safety, ...); default off
   -quiet           Suppress warnings (errors still fail); Atoy runs use this for clean output
+  -diagnostics-json  Machine-readable diagnostics array (use with -lint)
+  -Werror          Enable strict lint warnings and treat them as errors (exit 1 when any are reported)
   -target <t>      Cross-compile target: linux, windows, web, macos, or all
   -hotreload       Hot code reloading: keeps window open, reloads on file changes (development only)
   -coldreload      Cold reload: auto-recompile and restart on file changes (development only)
@@ -1594,42 +1654,42 @@ $
 
 ### Syntax Summary
 
-| Feature | Syntax | Example |
+| Feature(Syntax) Example |
 |---------|--------|---------|
 | Variable | `name: value` | `x: 42` |
 | Variable (typed) | `name:type= value` | `age:int= 29` |
-| Fixed-width int | `i8`..`i64`, `u8`..`u64` | `x: i64 = 3000000000` |
-| Hex/binary/octal | `0x..`, `0b..`, `0o..` | `mask: 0xFF`, `flags: 0b1010`, `perm: 0o755` |
-| Cast | `type(value)` | `i64(3)`, `f32(1.5)` |
+| Fixed-width int(`i8`..`i64`, `u8`..`u64`) `x: i64 = 3000000000` |
+| Hex/binary/octal(`0x..`, `0b..`, `0o..`) `mask: 0xFF`, `flags: 0b1010`, `perm: 0o755` |
+| Cast(`type(value)`) `i64(3)`, `f32(1.5)` |
 | Constant | `NAME:: value` | `MAX:: 100` |
 | Constant (typed) | `NAME::type= value` | `MAX::int= 100` |
 | Grouped constants | `(A, B = 2)::type= value` | `(MAX, MIN = 0)::int= 100` |
-| Function | `@ name \|params\| type do` | `@ add \|a:int, b:int\| int do` |
+| Function(`@ name \)params\| type do` | `@ add \|a:int, b:int\| int do` |
 | Default arg | `param:type=default` | `timeout:float=30.0` |
-| Array | `[item1, item2, ...]` | `[1, 2, 3]` |
+| Array(`[item1, item2, ...]`) `[1, 2, 3]` |
 | Dict | `<key: value, ...>` | `<name: "Alice", age: 30>` |
 | Object | `{"key": value, ...}` | `{"x": 10, "y": 20}` |
-| F-String | `f"text {expr} text"` | `f"Sum is {x + y}"` |
-| Bitwise | `&`, `\|`, `~`, `!`, `<<`, `>>` | `flags & MASK is 0` |
+| F-String(`f"text {expr} text"`) `f"Sum is {x + y}"` |
+| Bitwise(`&`, `\)`, `~`, `!`, `<<`, `>>` | `flags & MASK is 0` |
 | Ternary | `cond ?? true : false` | `max: a > b ?? a : b` |
-| Assert | `assert condition` | `assert x > 0` |
-| Defer | `defer statement` | `defer cleanup()` |
+| Assert(`assert condition`) `assert x > 0` |
+| Defer(`defer statement`) `defer cleanup()` |
 | Loop | `loop var:start to end do` | `loop i:0 to 10 do` |
 | Loop (array) | `loop item in array do` | `loop x in nums do` |
 | Loop (dict) | `loop key, val in dict do` | `loop k, v in data do` |
-| Break | `halt` | `if done then halt $` |
-| Continue | `next` | `if skipped then next $` |
-| Guard | `guard C else B $` (`B` must diverge) | `guard id >= 0 else return $` |
+| Break(`halt`) `if done then halt $` |
+| Continue(`next`) `if skipped then next $` |
+| Guard(`guard C else B $` (`B` must diverge)) `guard id >= 0 else return $` |
 | Switch | `switch x:` + `on` per case + `$` | `switch x:` / `on 1:` / `_: ...` / `$` |
 | Switch range | `on lo to hi:` (inclusive) | `on 1 to 5:` |
-| Match list | `x is A, B` / `x is not A, B` | `if k is 1, 2, 3 then` |
-| Method | `@ (recv T) name \|…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point do` / `p.move(1.0)` |
-| Associated | `@ T.name \|…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point do` / `Point.make(1.0, 2.0)` |
+| Match list(`x is A, B` / `x is not A, B`) `if k is 1, 2, 3 then` |
+| Method(`@ (recv T) name \)…\|` + `recv.name(…)` | `@ (p Point) move \|dx\| Point do` / `p.move(1.0)` |
+| Associated(`@ T.name \)…\|` + `T.name(…)` | `@ Point.make \|x, y\| Point do` / `Point.make(1.0, 2.0)` |
 | Switch value | `out: T = switch x: ...` | `out: string = switch day: on 1: "Mon" _: "?" $` |
 | Contract | `contract Name:` + method signatures | `contract Renderer:` / `draw_rect \|x:float\| void` / `$` |
-| Contract method | `@ (recv Type) name \|…\|` | `@ (g GlRenderer) draw_rect \|x\| void do ... $` |
-| Contract value | `Contract.from(value)` | `r: Renderer = Renderer.from(gl)` |
-| View | `view[T]` + `xs.view(lo, hi)` | `v: view[int] = xs.view(1, 4)` / `v[0]` |
+| Contract method(`@ (recv Type) name \)…\|` | `@ (g GlRenderer) draw_rect \|x\| void do ... $` |
+| Contract value(`Contract.from(value)`) `r: Renderer = Renderer.from(gl)` |
+| View(`view[T]` + `xs.view(lo, hi)`) `v: view[int] = xs.view(1, 4)` / `v[0]` |
 | SoA | `struct:soa Name:` + `.new()/.push/.length` | `struct:soa Particle:` / `x: float` / `$` |
 
 Bitwise operators use symbols, not words: `&` (and), `|` (or), `~` (xor), `!` (not), `<<` and `>>`. Unlike C, they bind **tighter than comparisons**, so `flags & MASK is 0` means `(flags & MASK) is 0` rather than C's backwards `flags & (MASK is 0)`. Boolean operands are rejected, so the old C mistake cannot compile. Unary `&` is still address-of and `^` is still pointer dereference; their position decides which meaning applies.
@@ -1661,7 +1721,7 @@ ahoy-lang/
 - ✅ Python-like whitespace syntax
 - ✅ Type inference with `:`
 - ✅ Optional type annotations with `:type=`
-- ✅ Pipe syntax `func|args|` for calls
+- ✅ Parenthesized calls, including nested calls `f(g(x))`
 - ✅ Symbol operators (`+`, `-`, `*`, `/`, `%`, `**`); the word forms were removed
 - ✅ F-strings with `f"...{expr}..."`
 - ✅ Ternary operator `condition ?? true : false`
@@ -1669,7 +1729,7 @@ ahoy-lang/
 - ✅ Objects with `{...}` syntax
 - ✅ Dictionaries with `<key: value>` syntax
 - ✅ Enums and pattern matching
-- ✅ `ahoy` print shorthand
+- ✅ `print(...)` for output (single canonical spelling)
 - ✅ Single-line statements with `;`
 
 ### Modern Features (NEW!)
@@ -1806,7 +1866,7 @@ out-of-memory. Array/buffer/view/column/dict lengths, capacities and indices
 are pointer-sized in the emitted C (`size_t` / `intptr_t`), so collections are
 no longer capped at 2³¹ elements. The language's `int` stays 32-bit because it
 maps 1:1 to C `int` at FFI boundaries; use `i64`/`u64`/`intptr_t` for wide
-values. `arr.length`, `len(arr)` and C types such as `size_t` are typed as wide
+values. `arr.length`, `length(arr)` and C types such as `size_t` are typed as wide
 integers, so storing one in an `int` is a compile error — write `int(x.length)`
 when the narrowing is intentional; widening the other way is implicit.
 Constant expressions that overflow the target integer type are rejected at
@@ -1843,7 +1903,7 @@ artifacts.
 - Dictionaries use `<>` for key-value pairs
 - Comments use `?`
 - Keywords: `halt` (break), `next` (continue)
-- Function syntax: `name |params| returnType:`
+- Function syntax: `@ name(params) ret do ... $`
 - Default args must come after required params
 - Defer executes in LIFO order (Last-In-First-Out)
 - Assertions halt execution if false

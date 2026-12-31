@@ -4,7 +4,7 @@ Ahoy's numeric integer family is `int` (32-bit), `i8`, `u8`, `i16`, `u16`,
 `i32`, `u32`, `i64`, `u64`, plus pointer-sized `intptr_t`/`size_t` on the
 FFI side. `int` keeps C ABI compatibility; fixed-width types map directly to
 `int8_t` … `uint64_t` in generated C. Use `i64(x)`, `u32(x)` (or the pipe
-form `i64|x|` if you prefer) to convert explicitly.
+form `i64(x)` if you prefer) to convert explicitly.
 
 ## Defaults (no flag)
 

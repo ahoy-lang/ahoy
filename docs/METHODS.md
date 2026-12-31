@@ -1,9 +1,9 @@
 # Methods
 
 User-defined methods use Go-style receivers. A method is an ordinary function
-whose first parameter is the receiver; `recv.m|args|` calls the mangled
+whose first parameter is the receiver; `recv.m(args)` calls the mangled
 `Type_m` function with the receiver prepended. Associated functions
-(`@ T.name`, no receiver) are called as `Type.name|args|`.
+(`@ T.name`, no receiver) are called as `Type.name(args)`.
 
 ```ahoy
 struct Point:
@@ -28,9 +28,9 @@ $
     return p.x + p.y
 $
 
-p: Point.make|1.0, 2.0|
-q: p.move|3.0, 4.0|
-s: q.sum||
+p: Point.make(1.0, 2.0)
+q: p.move(3.0, 4.0)
+s: q.sum()
 ```
 
 ## Rules
@@ -56,11 +56,11 @@ s: q.sum||
 
 Methods add no new semantics: a value receiver is a by-value parameter.
 
-- Struct values: return the new value (`n = n.moved|dx, dy|`, then
+- Struct values: return the new value (`n = n.moved(dx, dy)`, then
   `nodes[id] = n`). A `void` method cannot mutate the caller's copy.
 - Handles (arrays, pools, …) mutate in place:
-  `nodes.set_pos|id, 100.0, 200.0|` works because the array is shared.
-- Array elements resolve through the element type, so `boxes[0].move|…|`
+  `nodes.set_pos(id, 100.0, 200.0)` works because the array is shared.
+- Array elements resolve through the element type, so `boxes[0].move(…)`
   validates when `boxes` is `array[Box]`.
 
 ## Limits

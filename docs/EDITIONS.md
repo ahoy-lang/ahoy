@@ -8,7 +8,7 @@ expects without tying them to compiler versions. Edition tags use the same
 
 | Edition | Status | Notes |
 |---|---|---|
-| `legacy` | Supported | Pre-edition behavior; all old syntax accepted. |
+| `legacy` | Supported | Pre-edition behavior for features still present; removed spellings (pipe calls, `when`, `ahoy(...)` print, `len(`, `.dup()`) are rejected in every edition. |
 | `2026-11` | Default | First edition. Same syntax as `legacy`, but edition checks and migration warnings can be introduced under a stable name. |
 
 The compiler accepts:
@@ -51,11 +51,13 @@ No feature is removed from all editions without a major release announcement.
 These are *not* deprecated by `2026-11`; they are tracked here because they
 currently have competing spellings or implicit behavior:
 
-- `.dup()` versus the preferred `.dupe()`;
 - untyped `array` / `dict` annotations versus element-typed forms;
 - implicit numeric widening in function arguments;
-- named-argument binding rules;
-- `ahoy` used both as print shorthand and task spawn.
+- named-argument binding rules.
+
+Removed aliases (canonical right side): `ahoy(...)` → `print(...)`, `len` →
+`length`, `.dup()` → `.dupe()`, `when` → `#if`.
+
 
 Each change will land with a concrete migration path and a new dated edition,
 not a silent behavior change in an existing one.

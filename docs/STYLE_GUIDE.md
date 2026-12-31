@@ -35,7 +35,7 @@ return a different value is a dispatch in disguise and reads backwards:
 @ kind_icon_name |kind:int| string do
     guard kind is not NodeKind.sprite else return "icon_sprite" $
     guard kind is not NodeKind.label else return "icon_label" $
-    ...
+    ? ...
     return "icon_node"
 $
 ```
@@ -50,7 +50,7 @@ values via `is not`). Prefer:
         on NodeKind.sprite, NodeKind.sprite3d: "icon_sprite"
         on NodeKind.label: "icon_label"
         on NodeKind.rect: "icon_rect"
-        ...
+        ? ...
         _: "icon_node"
     $
 $
@@ -79,8 +79,8 @@ so prefer them over a guard or if chain when you only need a yes/no answer:
 
 ```ahoy
 @ is_text_file |name:string| bool do
-    lname: name.lower||
-    return lname is ".txt", ".md", ".sh", ".json", ".ahoy", ...
+    lname: name.lower()
+    return lname is ".txt", ".md", ".sh", ".json", ".ahoy"
 $
 ```
 
@@ -95,8 +95,8 @@ loop i:0 to names.length do
         guard nm is not "output" else next $
         guard nm is not ".git" else next $
         guard nm is not ".scratch" else next $
-        work.push|full|
-        depths.push|dep - 1|
+        work.push(full)
+        depths.push(dep - 1)
     $
 $
 ```
@@ -111,7 +111,7 @@ whole line fits. The canonical widths are:
 The formatter does this automatically:
 
 ```ahoy
-if x is 10 then print|"yes"| $
+if x is 10 then print("yes") $
 loop i:0 to 3 do print(i) $
 ```
 
@@ -141,6 +141,7 @@ ahoy -f game.ahoy -format -format-width 120 -format-loop-width 100 -format-switc
 - Group adjacent parameters that share a type:
   ```ahoy
   @ node_textbox |(name, text): string, (w, h): float| Node do
+  $
   ```
   The formatter does this automatically, including struct fields:
   ```ahoy
@@ -152,9 +153,11 @@ ahoy -f game.ahoy -format -format-width 120 -format-loop-width 100 -format-switc
   A group default may be scalar (broadcast), per-name, or a scalar base with
   per-name overrides:
   ```ahoy
-  (follow_ox, follow_oy, follow_oz): float = 0.0
-  (x = 10, y = 20): int
-  (a, b, c = 2): int = 3
+  struct Follow:
+      (follow_ox, follow_oy, follow_oz): float = 0.0
+      (x = 10, y = 20): int
+      (a, b, c = 2): int = 3
+  $
   ```
 
   The formatter chooses the most compact canonical form: equal defaults use
@@ -168,7 +171,10 @@ ahoy -f game.ahoy -format -format-width 120 -format-loop-width 100 -format-switc
 - Use a grouped declaration when several locals share a type and a flat,
   repeated or overridden initial value:
   ```ahoy
-  (wx, wy, wz, ws = 1.0): float = 0.0
+  @ main || do
+      (wx, wy, wz, ws = 1.0): float = 0.0
+      print(wx)
+  $
   ```
 - Do not group computed values or matrix-like rows; keep those one per line so
   the expression and its name stay together.

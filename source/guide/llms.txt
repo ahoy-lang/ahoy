@@ -1,0 +1,171 @@
+# Ahoy language — compact reference for LLM coding agents
+
+Ahoy compiles to C (embedded TCC for debug, gcc/clang -O3 release). Source
+files use `.ahoy`, 0-based indexing, `$` closes every block, indentation is
+cosmetic (run `ahoy fmt`). Comments: `? line` and `/? block ?/`.
+
+## Commands
+
+    ahoy check [paths] --json     # schema 1: summary + diagnostics{file,range,severity,code,message,fix}
+    ahoy check -                  # lint stdin
+    ahoy -f - -r                  # compile/run stdin
+    ahoy check --strict           # enable strict lint warnings; warnings fail too
+    ahoy -f main.ahoy -lint -diagnostics-json
+    ahoy -f main.ahoy -r          # compile + run (TCC debug)
+    ahoy test [paths] -json       # *_test.ahoy; directives ? expect:, ? expect-not:, ? expect-line:,
+                                  #   ? expect-exit: N, ? timeout-ms: N, ? seeds: N, ? skip:, ? tag:
+                                  #   flags -run RE -seed N -seeds N -tag A,B -skip-tag A,B -jobs N
+                                  #   tests build with TEST defined and -checked-arith
+    ahoy fmt . | ahoy fmt --check . | ahoy fmt -     # format / check / stdin->stdout
+    ahoy fix . [--dry-run]        # apply safe diagnostic fixes
+    ahoy doc <name|Type.method> [--json] [--list] [--search TERM]
+    ahoy guide [topic] [--list]   # offline reference: llms.txt (default), quickstart, errors, testing, ...
+    ahoy new <dir>                # ahoy.toml + main.ahoy + main_test.ahoy
+    ahoy-lsp --validate file.ahoy --json   # same diagnostics as the editor
+    ahoy-lsp --mcp                # MCP tools: ahoy_check, ahoy_format, ahoy_doc, ahoy_test,
+                                  #   ahoy_hover, ahoy_definition, ahoy_references, ahoy_rename
+
+## Program shape
+
+    program name              ? optional; all files with the same program name merge
+    import "raylib.h"         ? C header (PascalCase functions become snake_case)
+    import "../engine"        ? directory or .ahoy file import
+    namespace combat          ? optional file-level namespace; call combat.hit(...)
+
+    MAX:: int = 10            ? constant (SCREAMING_SNAKE_CASE)
+    struct Point:
+        x: float = 0.0
+        y: float
+    $
+
+    @ add |a:int, b:int| int do
+        return a + b
+    $
+
+    @ main || do
+        print(add(2, 3))
+    $
+
+- Function header: `@ name |params| ret do ... $`. Zero parameters still write
+  `||`. Defaults: `timeout:float=30.0`; multiple returns: `| ... | int, string`.
+- Methods: `@ (p Point) move |dx:float| Point do ... $` called `p.move(1.0)`.
+  Associated: `@ Point.make |x, y| Point do ... $` called `Point.make(1, 2)`.
+- Lambdas: `(x:int) do x + 1`; function values/references: `&name`,
+  type `fn|int|->int`, struct fields can hold callbacks, contracts are vtables.
+- Generics: omit parameter types and/or write `@ id[T] |x:T| T do ... $`
+  (monomorphized per concrete call).
+
+## Variables and types
+
+    x: 42                 ? declare, inferred int
+    s: string = "hi"      ? declare typed
+    x = 43                ? reassign (must already exist)
+    a, b := two_values()  ? unpack multiple returns / tuple declare
+    (wx, wy, wz): float = 0.0   ? grouped declaration
+
+Types: `int` (32-bit), `i8 i16 i32 i64`, `u8 u16 u32 u64`, `float` (f64),
+`f32`, `bool`, `char`, `string`, `array` / `array[T]`, `dict` /
+`dict<K,V>`, `view[T]`, `buffer[f32]` / `buffer[int]`, `struct`, `fn|...|->T`,
+`null`, `void`, `any`, `error`. Casts look like calls: `int(x)`, `i64(x)`,
+`f32(x)`, `string(x)`.
+
+## Control flow
+
+    if cond then
+        ...
+    elif other then
+        ...
+    else
+        ...
+    $
+
+    guard cond else return $        ? early exit; else must return/halt/next
+    if k is 1, 2, 3 then ... $      ? membership list, `is not` for none
+
+    loop i:0 to n step 2 do ... $   ? counted range (0..n-1); step -1 counts down
+    loop x in xs do ... $           ? array elements
+    loop k, v in d do ... $         ? dict entries
+    loop while cond do ... $        ? while loop
+    loop until cond do ... $        ? do-until
+    halt                            ? break
+    next                            ? continue
+
+    switch value:
+        on 1, 2: ...
+        on 10 to 20: ...
+        _: ...
+    $                               ? switch is also an expression; enums/sums are exhaustively checked
+
+    out: string = switch day: on 1: "Mon" _: "?" $
+
+    #if FLAG then ... elif OTHER then ... else ... $   ? compile-time; -D FLAG defines flags
+    assert cond                     ? runtime check
+    defer cleanup()                 ? LIFO at scope exit
+    unsafe: ... $                   ? free/FFI escape hatch
+
+## Strings, arrays, dicts
+
+- f-strings: `f"x={x} y={a + b}"`, format spec `f"{x:.2f}"`.
+- Escape `\"`, `\n` in `"..."`; backtick raw strings; char `'a'`.
+- Array literal `[1, 2, 3]`; index `xs[i] = v`; `xs.push(v)`, `.pop()`,
+  `.length` / `.length()`, `.sort()`, `.reverse()`, `.slice(lo, hi)`,
+  `.insert(i, v)`, `.remove(i)`, `.join(",")`, `.has(v)`, `.dupe()`, `.clear()`.
+  Methods returning `self` (push/sort/...) mutate in place; do not bind the
+  result to a second name (double-free warning).
+- Dict literal `<"k": v, "n": 2>` (typed: `d: dict<string,int> = <"k": 1>`);
+  access `d["k"]`, assign `d["k"] = 2`; `.has(k)`, `.get(k, default)`,
+  `.keys()`, `.values()`, `.size`, `.remove(k)`, `.clear()`.
+- Struct literal `Point{x: 1.0, y: 2.0}`; fields `p.x`; object literal
+  `{name: "Alice", age: 30}` (dict-backed).
+- `view[T]`: non-owning window `xs.view(lo, hi)`, index `v[i]`, `.length`.
+- `struct:packed` = inline contiguous fields; `struct:soa` = flat columns with
+  `.new()`, `.push(...)`, `.length()`, `.clear()`, `.destroy()`.
+- `sum Name:` declares tagged variants with payloads and exhaustive switches.
+
+## Memory, errors
+
+- Scope-owned values free at scope exit (`defer` for cleanup). Returning,
+  storing into a longer-lived container, or capturing in an escaping closure
+  leaks soundly; call arguments borrow. Copy explicitly with `.dupe()` before
+  storing a borrowed string/container you need to outlive its source. Never
+  call `free(x)` on an auto-freed name outside `unsafe:`.
+- No exceptions. Fallible functions return `(value, error)`; `null` error means
+  ok: `lines, err := os.open_file(path); guard err is null else return $`.
+- `view[T]` is a non-owning window. Do not push/pop/reallocate the array or
+  SoA container while a view of it is still read, and keep the source alive
+  for a returned view; `ahoy check` warns on both patterns.
+
+## Built-in functions (see `ahoy doc <name>` for all)
+
+`print(...)`, `length(x)`, `int/float/string/f32/i8..u64` casts, math (`abs min
+max clamp lerp floor ceil round sqrt pow sin cos tan ln exp fmod`),
+`time_now()`, `rand()/rand_range()/randi()/randf()`, `read_json`/`write_json`
+(fallible), `str(x)`/`typeof(x)`, filesystem `fs_*`, paths `path_*`, `argv(i)`,
+arenas `arena_*`, tasks `ahoy f(args)`, `ahoy_wait()`, jobs `jobs()`, channels
+`channel_*`, atomics `atomic_*`, mutexes `mutex_*`, debug `dbg(x)` (returns x,
+logs `file:line: expr = value` to stderr; off in `-release`) and `test_seed()`
+(the `AHOY_TEST_SEED` value). A failed `assert` prints the expression, location
+and, for simple comparisons, both operand values.
+
+## Common mistakes → fix (diagnostic codes)
+
+- `==` / `!=` → `is` / `is not` (AH1001/AH1002)
+- `&&` / `||` → `and` / `or` (AH1003; `&`/`|` are bitwise)
+- `for x in xs do` → `loop x in xs do` (AH1013); `while c do` → `loop while c do`
+- `def f(...)` / `fn name(...)` → `@ name |params| ret do ... $` (AH1013)
+- `if c { ... }` → `if c then ... $` (AH1012); `else if` → `elif` (AH1011)
+- `@ main do` → `@ main || do` (AH1010)
+- `# comment` / `// comment` → `? comment` (AH1005/AH1004)
+- `when FLAG then` → `#if FLAG then` (AH1014)
+- `ahoy("x")` → `print("x")`; `len(x)` → `length(x)`; `x.dup()` → `x.dupe()`
+- `p.z` unknown field, wrong argument type/count, `x: int = "str"` are errors
+  (AH1023/AH1025/AH1020) — fix before compiling.
+
+## Get help
+
+- Offline topics: `ahoy guide` (llms.txt), `ahoy guide --list`.
+- Full docs: `ahoy/docs/QUICKSTART.md`, `ahoy/docs/TESTING.md`,
+  `ahoy/docs/STYLE_GUIDE.md`, `ahoy/docs/ERROR_HANDLING.md`, `ahoy/docs/BUILTINS.md`.
+- Symbol lookup from the terminal: `ahoy doc <symbol>` or `ahoy doc --json`.
+- The compiler and LSP share one checker: `ahoy check --json` and
+  `ahoy-lsp --validate --json` return identical diagnostics/codes/fixes.

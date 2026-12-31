@@ -12,10 +12,10 @@ checker reads; a function name ending in `_try` is just a style choice.
 
 ```ahoy
 @ load_text |path:string| string, error do
-    if not fs_exists|path| then
+    if not fs_exists(path) then
         return "", "missing file"
     $
-    body: fs_read_text|path|
+    body: fs_read_text(path)
     if body is "" then
         return "", "unreadable file"
     $
@@ -74,7 +74,7 @@ loop line in lines do
 $
 ```
 
-`os.open_file|path|` reads the whole text file into fresh lines and closes it
+`os.open_file(path)` reads the whole text file into fresh lines and closes it
 before returning, so there is no file handle to leak or `defer` to write.
 CRLF endings are normalised, and a trailing newline does not add an empty
 line. On failure `lines` is empty and `err` is a message.
@@ -118,6 +118,7 @@ rejects `return value, ""` from a function whose second result is `error`.
 `libs/result.ahoy` wraps the convention without hiding it — there is still no
 wrapper allocation and the value/error pair is exactly the function result:
 
+<!-- doc-check: skip -->
 ```ahoy
 import "libs/result.ahoy"
 

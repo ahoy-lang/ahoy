@@ -19,7 +19,7 @@ The compiler inserts the `free` calls; you do not write them.
 ```ahoy
 @ main || do
     items: array[int] = [1, 2, 3]   ? malloc'd here
-    print|items|                      ? still alive
+    print(items)                      ? still alive
 $                                     ? freed here, at the end of main
 ```
 
@@ -42,7 +42,7 @@ the names whose storage *escapes* the scope, so those are not freed:
 * a name **mentioned by a pending `defer`** - the deferral runs at scope
   exit, so the name has to stay alive until then.
 
-Freeing is skipped for a name that was freed by hand (`free|x|`), already
+Freeing is skipped for a name that was freed by hand (`free(x)`), already
 auto-freed, or is marked as escaping. The compiler errs towards leaking: a
 leak is a wasted allocation, a dangling pointer is a crash.
 
@@ -76,7 +76,7 @@ function that only reads it must still free at scope exit.
    already taken dangle. Use plain string arrays and a small struct for
    numeric data, or keep the strings out of the array.
 5. **Returning a temporary is safe only through a local.** `return
-   xs[0].strip||` used to be a use-after-free: the return-path cleanup
+   xs[0].strip()` used to be a use-after-free: the return-path cleanup
    freed the container before the return expression read it. The compiler
    now stashes the value first (see `test/input/return_temp.ahoy`), but
    assigning to a local first is still the clearest thing to write.
@@ -116,11 +116,11 @@ copy has to be written back by hand.
 
 ## Safety v1 (2026-11-14): unsafe, dupe, own, (val, err)
 
-* `free|x|` is only allowed inside `unsafe: ... $`. Outside it is a checker error.
+* `free(x)` is only allowed inside `unsafe: ... $`. Outside it is a checker error.
   Autofree owns scope memory; `unsafe` marks deliberate releases (Foreign/C-owned,
   early discard). See `source/explicit_free_test.go`, `test/input/unsafe_free.ahoy`.
 * Containers move on `b: a`. Use-after-move warns; use `b: a.dupe()` to keep a copy.
-  `dup` is deprecated spelling of `dupe` (same shallow copy). See `test/input/move_dupe.ahoy`.
+  `.dup()` was removed; use `.dupe()` (same shallow copy). See `test/input/move_dupe.ahoy`.
 * Args borrow by default. Storing a borrowed param without `.dupe()` warns (codegen
   already dups soundly); declare `own T` to take ownership. See `test/input/own_borrow.ahoy`.
 * Fallible functions return `(value, error)` with `null` on ok; the `error` type
@@ -138,8 +138,7 @@ copy has to be written back by hand.
 
 Move and borrow warnings are silenced: codegen auto-dupes soundly at store
 sites, so missing `.dupe()` is never an error and never warns. `.dupe()` stays
-allowed for explicitness but is not required. `dup` is deprecated spelling of
-`dupe` (still warns to rename).
+allowed for explicitness but is not required. `.dup()` was removed; use `.dupe()`.
 
 ## When to .dupe() (simple rule — optional)
 
@@ -150,7 +149,7 @@ plain code just works:
 * `b: a` shares ownership safely (codegen leaks soundly rather than dangling).
   Use `b: a.dupe()` only when you explicitly want two independent copies.
 * Scalars (`int/float/bool`) are copied; they never needed `.dupe()`.
-* `dup` is deprecated spelling of `dupe`.
+* `.dup()` was removed; use `.dupe()`.
 * `unsafe:` holds deliberate `free()` (one block can hold several frees):
   `unsafe: free(a)` or
   ```
@@ -160,4 +159,4 @@ plain code just works:
   $
   ```
 * `error` is a string with intent (`null` == ok). Use `err: error` for clarity:
-  `body, err := load_try|"x"|`, `guard err is null else return $`.
+  `body, err := load_try("x")`, `guard err is null else return $`.

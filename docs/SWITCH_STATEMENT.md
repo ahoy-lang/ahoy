@@ -8,9 +8,9 @@ A switch compares one value against a list of cases. Every case starts with
 @ main || void do
   day: 2
   switch day:
-    on 1: print|"Mon"|
-    on 2: print|"Tue"|
-    _: print|"Other"|
+    on 1: print("Mon")
+    on 2: print("Tue")
+    _: print("Other")
   $
 $
 ```
@@ -20,32 +20,32 @@ $
 ```ahoy
 ? Single values (numbers, strings, enum members)
 switch grade:
-  on 'A': print|"Excellent"|
-  on Direction.UP: print|"Going up"|
-  on .UP: print|"Going up"|
-  _: print|"Other"|
+  on 'A': print("Excellent")
+  on Direction.UP: print("Going up")
+  on .UP: print("Going up")
+  _: print("Other")
 $
 
 ? Multiple values on one case (comma-separated)
 switch grade:
-  on 'A', 'B': print|"Good"|
-  on 'C': print|"OK"|
-  _: print|"Poor"|
+  on 'A', 'B': print("Good")
+  on 'C': print("OK")
+  _: print("Poor")
 $
 
 ? Ranges with `to` (inclusive on both ends, first match wins)
 switch x:
-  on 1 to 5: print|"Small"|
-  on 6 to 10: print|"Medium"|
-  on 42: print|"Answer"|
-  _: print|"Other"|
+  on 1 to 5: print("Small")
+  on 6 to 10: print("Medium")
+  on 42: print("Answer")
+  _: print("Other")
 $
 
 ? String ranges compare lexicographically
 switch c:
-  on 'a' to 'z': print|"lower"|
-  on 'A' to 'Z': print|"upper"|
-  _: print|"other"|
+  on 'a' to 'z': print("lower")
+  on 'A' to 'Z': print("upper")
+  _: print("other")
 $
 ```
 
@@ -88,7 +88,7 @@ $
 ## Notes
 
 - Close every switch with `$`, even a one-line switch:
-  `switch x: on 1: print|"one"| _: print|"other"| $`
+  `switch x: on 1: print("one") _: print("other") $`
 - `case` is not an Ahoy keyword: every switch label starts with `on`, and
   the compiler points that out when it sees `case`.
 - There is no fallthrough: every case ends after its body.
@@ -114,8 +114,8 @@ there):
 ```ahoy
 TINT_RED: 1
 switch c:
-  on TINT_RED: print|"red"|
-  _: print|"other"|
+  on TINT_RED: print("red")
+  _: print("other")
 $
 ```
 
@@ -243,7 +243,7 @@ Indentation is cosmetic: only `$` closes a block. A statement dedented
 below the block body still runs as part of it, and the compiler warns:
 
 ```text
-warning: Statement is dedented below the 'if' block body but still belongs to it (only '$' closes a block); indent it to column 4 or move it after '$'
+warning: indentation is cosmetic in Ahoy (only '$' closes a block): this statement is dedented but still belongs to the 'if' block; run `ahoy fmt` or move it after '$'
 ```
 
 Applies to `$` blocks and `switch` case bodies alike.

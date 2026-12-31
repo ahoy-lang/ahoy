@@ -19,7 +19,7 @@ closure, plus names mentioned by a pending `defer`.
 parameter into longer-lived state must duplicate at its own funnel
 (`node_make` dups node names; see MEMORY_OWNERSHIP.md "Retaining
 boundaries").
-1.4 Manual `free|x|` on a scope-owned name the compiler also frees is
+1.4 Manual `free(x)` on a scope-owned name the compiler also frees is
 a double-free; on an escaping name it is a use-after-free. Prefer to
 never free by hand.
 
@@ -42,7 +42,7 @@ keep the boxed layout above.
 2.2 Growth may move the block. A pointer or reference into an array
 does **not** survive a push. Ids, not pointers, are stable.
 2.3 `buffer[f32]` is the exception: one contiguous `float32` block,
-no tags, no per-element allocation. `grow|buf, n|` returns a **new**
+no tags, no per-element allocation. `grow(buf, n)` returns a **new**
 buffer with the first elements copied. Seeded here for the future
 `buffer[T]` generalization, which keeps the layout and fixes the
 growth story (in-place grow, stable reads).
@@ -58,7 +58,7 @@ hoist the container to the enclosing scope.
 rebuilt by pop/push cycles: popping frees strings that copies already
 taken still alias. Prefer plain string arrays + small numeric structs.
 3.3 Returning a temporary is safe only through a local. `return
-xs[0].strip||` used to free-then-read; the compiler now stashes first
+xs[0].strip()` used to free-then-read; the compiler now stashes first
 (`test/input/return_temp.ahoy`), but naming the local is still the
 clearest form.
 
@@ -108,8 +108,8 @@ general rule would be all false positives there.
 - No stable references into growing arrays (item 5, lanes shipped):
   `buffer[f32]` and `buffer[int]` are contiguous flat storage with
   per-lane loads/stores (int32 exact past 2^24, where float storage
-  corrupted). Constructors carry the lane (`buffer|n|`,
-  `buffer_int|n|`); mixing lanes is a checker error; `grow` preserves
+  corrupted). Constructors carry the lane (`buffer(n)`,
+  `buffer_int(n)`); mixing lanes is a checker error; `grow` preserves
   its source. `to_bytes`/`from_bytes` carry a lane tag and reject
   cross-lane loads. What remains is wider element types (`u8` etc.)
   and stable references into growing arrays.

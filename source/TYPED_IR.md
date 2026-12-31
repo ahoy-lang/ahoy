@@ -184,10 +184,20 @@ The initial backend supports self-contained scalar programs:
   string+numeric concatenation, partial object literals, and truthiness
   conditions (`if count then`) are supported.
 - `when NAME then ... $ else ... $` blocks honor `-D` defines and lower their
-  `else` branch when the name is absent; `assert cond` lowers to C11 `assert`;
-  grouped declarations, `a, b := f()` and `a, b := x, y` tuples, and
-  integer/string switch expressions are supported. Container fields of struct
-  literals get fresh empty containers instead of NULL, matching legacy.
+  `else` branch when the name is absent; grouped declarations, `a, b := f()`
+  and `a, b := x, y` tuples, and integer/string switch expressions are
+  supported. Container fields of struct literals get fresh empty containers
+  instead of NULL, matching legacy.
+- Runtime diagnostics match the legacy backend: `assert cond` reports the
+  Ahoy expression, `file:line in function` and (for simple comparisons) both
+  operand values (`left:`/`right:`) through an Ahoy-native helper (no C
+  `assert.h`); `dbg(expr)` returns its value and logs
+  `file:line: expr = value` to stderr (silent with `-release`);
+  `test_seed()` reads `AHOY_TEST_SEED`; and `-checked-arith` instruments
+  `+ - * / %` on `int`/`i8..u64` through width-aware helpers that report the
+  location and operands. Checked-arithmetic mode also stops the optimizer from
+  folding integer arithmetic so constant overflow traps like the legacy
+  backend, and assert comparisons keep their operands through optimization.
 - The emitter defines `AHOY_MAIN_TU` before engine headers so their state
   globals and helper definitions are emitted, supplies stdlib shims
   (`fs_*`, `path_*`, `sb_*`, `clock_*`, `clamp`, `format`, ...), pool allocators

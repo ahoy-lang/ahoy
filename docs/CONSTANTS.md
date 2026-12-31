@@ -11,6 +11,7 @@ TIMEOUT:: 30          ? type inferred
 Constant names use `SCREAMING_SNAKE_CASE`. A lowercase name after `::` is an
 error, because Ahoy uses casing to tell constants from ordinary variables:
 
+<!-- doc-check: skip -->
 ```ahoy
 my_const::int= 102    ? error: must be SCREAMING_SNAKE_CASE
 MY_CONST::int= 102    ? ok

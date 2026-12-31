@@ -261,6 +261,13 @@ sub: view[int] = v.view(1, 2)    ? [30], O(1)
   outlive it. When a view is created from a heap local, the compiler marks that
   local escaping, so autofree leaks it rather than freeing it under the view.
   The view itself is a value struct and is never freed.
+- **Checked warnings:** with `-strict` (or `ahoy check --strict`), `ahoy`/the
+  LSP warns when the root is mutated (`push`, `pop`, `insert`, `remove`,
+  `clear`, `sort`, ...) while a view of it is still read later, and when a
+  function returns a view of a local or parameter. Warnings are opt-in
+  (`check --strict` and `-Werror` fail on them); the check is intraprocedural,
+  so aliases, FFI and containers mutated through a callee remain the
+  programmer's responsibility.
 - Do not `push`/`pop`/reallocate the root while a view is alive. The view points
   at the root array, so index reads see the new length, but a caller holding a
   stale logical range is their responsibility.
@@ -336,8 +343,8 @@ contract Flock:
     step |b: Boid, dt: float| void
 $
 
+? ...
 struct GpuFlock:
-    ...
 $
 
 @ (g GpuFlock) step |b: Boid, dt: float| void do
