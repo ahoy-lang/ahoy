@@ -785,7 +785,7 @@ $
 			t.Fatalf("generated C contains non-C11 construct %q:\n%s", forbidden, c)
 		}
 	}
-	want := "group: 1 outstanding, failed=0 cancelled=0\n  queued  'slow' (spawned at test.ahoy:8)\ngroup: 0 outstanding, failed=0 cancelled=0\n"
+	want := "group: 1 outstanding, failed=0 cancelled=0\n  queued  'slow' (spawned at test.ahoy:9)\ngroup: 0 outstanding, failed=0 cancelled=0\n"
 	if got := compileAndRun(t, c); got != want {
 		t.Fatalf("task report mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
