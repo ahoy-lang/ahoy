@@ -758,6 +758,7 @@ $
 func TestTaskGroupReport(t *testing.T) {
 	src := `program tasksreport
 @ slow |xs:array[int]| void:
+	sleep(1)
 	xs[0] = 7
 $
 
