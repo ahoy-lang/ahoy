@@ -1726,6 +1726,10 @@ func main() {
 	if maybeRunSubcommand(os.Args[1:]) {
 		return
 	}
+	// `ahoy -f -`: compile/lint source from stdin via a temp file + subprocess.
+	if handled, code := maybeRunStdinCompile(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	// Define CLI flags
 	fileFlag := flag.String("f", "", "Input .ahoy source file")
 	runFlag := flag.Bool("r", false, "Run the compiled C program after compilation")
@@ -1763,9 +1767,10 @@ func main() {
 	inlineSlotFlag := flag.Bool("inline-array-slot", true, "Inline bounds check for simple array accesses")
 	fstringLegacyFlag := flag.Bool("fstring-legacy", false, "Use legacy static f-string buffers")
 	noSemanticsFlag := flag.Bool("no_semantics", false, "Skip semantic validation (type errors, undeclared names, duplicate definitions)")
-	strictFlag := flag.Bool("strict", true, "Extra dev-time warnings for bug classes that segfault (array-type contradictions, literal division by zero)")
+	strictFlag := flag.Bool("strict", false, "Enable strict lint warnings (unused variables, unreachable code, array-type contradictions, division by zero, view safety)")
 	quietFlag := flag.Bool("quiet", false, "Suppress warnings (errors still fail); for clean Atoy runs")
 	diagnosticsJSONFlag := flag.Bool("diagnostics-json", false, "Emit compiler diagnostics as JSON (use with -lint for a machine-readable result)")
+	werrorFlag := flag.Bool("Werror", false, "Enable strict lint warnings and treat warnings as errors (exit 1 when any warning is reported)")
 	fastFlag := flag.Bool("fast", false, "Disable runtime array bounds checks (opt-in: only for programs proven in-bounds; violations become silent memory bugs)")
 	checkedArithFlag := flag.Bool("checked-arith", false, "Trap int overflow and division by zero at runtime (debug safety option)")
 	noCrashLinesFlag := flag.Bool("no-crash-lines", false, "Disable volatile crash-location stores (keeps bounds checks and #line diagnostics)")
@@ -1811,9 +1816,12 @@ func main() {
 		os.Stdout = os.Stderr
 	}
 
-	ahoy.StrictLint = *strictFlag
+	// Advisory lint warnings are opt-in: -strict turns them on, and -Werror
+	// implies it because otherwise there would be no warnings to fail on.
+	ahoy.StrictLint = *strictFlag || *werrorFlag
 	noBoundsChecks = *fastFlag
 	checkedArithmetic = *checkedArithFlag
+	releaseCodegen = *releaseFlag
 	raceDetector = *raceFlag
 	profileProgram = *profileFlag
 	debugInfo = *debugInfoFlag
@@ -2068,6 +2076,7 @@ func main() {
 	}
 
 	var lintTokens []ahoy.Token
+	var lintLexicalErrors []ahoy.ParseError
 	var lintContent string
 	if *formatFlag || *lintFlag {
 		// Format every file in the program/package (or a whole directory)
@@ -2122,12 +2131,24 @@ func main() {
 
 		// Tokenize for the lint pass below.
 		lintContent = string(content)
-		lintTokens = ahoy.Tokenize(lintContent)
+		lintTokens, lintLexicalErrors = ahoy.TokenizeWithDiagnostics(lintContent)
+		for i := range lintLexicalErrors {
+			if lintLexicalErrors[i].File == "" {
+				lintLexicalErrors[i].File = sourceFile
+			}
+		}
 	}
 
 	// Lint mode
 	if *lintFlag {
-		ast, diagnostics := ahoy.ParseLintWithPath(lintTokens, sourceFile)
+		var ast *ahoy.ASTNode
+		var diagnostics []ahoy.ParseError
+		if *noSemanticsFlag {
+			ast, diagnostics = ahoy.ParseSyntaxWithPath(lintTokens, sourceFile)
+		} else {
+			ast, diagnostics = ahoy.ParseLintWithPath(lintTokens, sourceFile)
+		}
+		diagnostics = append(append([]ahoy.ParseError(nil), lintLexicalErrors...), diagnostics...)
 		sources := map[string]string{sourceFile: lintContent}
 
 		// Check if this is a multi-file program and validate for duplicates
@@ -2149,7 +2170,7 @@ func main() {
 		// directory/file imports like a game engine), so it supersedes the
 		// single-file pass above - otherwise a function declared in another
 		// file of the same program would be reported as undefined.
-		if programName != "" {
+		if programName != "" && !*noSemanticsFlag {
 			if absPath, absErr := filepath.Abs(sourceFile); absErr == nil {
 				pm := NewPackageManager(filepath.Dir(absPath))
 				pm.ValidateOnLoad = false
@@ -2199,7 +2220,7 @@ func main() {
 					for _, p := range packages {
 						for i := range p.Files {
 							file := &p.Files[i]
-							diagnostics = append(diagnostics, file.SemanticErrors...)
+							diagnostics = append(diagnostics, file.AllErrors()...)
 							sources[file.Path] = file.Content
 						}
 						diagnostics = append(diagnostics, findDuplicateFunctions(p)...)
@@ -2210,7 +2231,7 @@ func main() {
 		}
 
 		fatal := printDiagnostics(dedupeDiagnostics(diagnostics), sources)
-		if fatal > 0 {
+		if fatal > 0 || (*werrorFlag && lastDiagnosticWarnings > 0) {
 			os.Exit(1)
 		}
 		if diagnosticsJSONOutput {
@@ -2503,8 +2524,12 @@ func main() {
 			diagnostics = append(diagnostics, diagnosticsFromPackage(p)...)
 		}
 		diagnostics = append(diagnostics, findCrossPackageDuplicateFunctions(packages)...)
-		if fatal := printDiagnostics(dedupeDiagnostics(diagnostics), sources); fatal > 0 {
-			fmt.Fprintf(os.Stderr, "\n%d error(s) found; compilation aborted.\n", fatal)
+		if fatal := printDiagnostics(dedupeDiagnostics(diagnostics), sources); fatal > 0 || (*werrorFlag && lastDiagnosticWarnings > 0) {
+			if fatal > 0 {
+				fmt.Fprintf(os.Stderr, "\n%d error(s) found; compilation aborted.\n", fatal)
+			} else {
+				fmt.Fprintf(os.Stderr, "\n%d warning(s) treated as errors (-Werror).\n", lastDiagnosticWarnings)
+			}
 			os.Exit(1)
 		}
 	}
@@ -3063,7 +3088,7 @@ func main() {
 				}
 			}
 			if err != nil {
-				fmt.Printf("Error compiling C code:\n%s\n", output)
+				fmt.Printf("Error compiling C code:\n%s\n", cleanCCompilerOutput(string(output), outputDir))
 				os.Exit(1)
 			}
 			// If an experimental backend was requested but default produced
@@ -3198,7 +3223,7 @@ func main() {
 			objectsHandled, objReport, err = compileObjectsIncrementally(compiler, baseArgs,
 				extraArgs, cSources, executable, genProgram, genBackend, buildDefines, true)
 			if err != nil {
-				fmt.Printf("Error compiling C code:\n%v\n", err)
+				fmt.Printf("Error compiling C code:\n%s\n", cleanCCompilerOutput(err.Error(), outputDir))
 				os.Exit(1)
 			}
 			if objectsHandled && os.Getenv("AHOY_CODEGEN_TRACE") != "" {
@@ -3209,7 +3234,7 @@ func main() {
 			cmd := exec.Command(compiler, compileArgs...)
 			output, err := cmd.CombinedOutput()
 			if err != nil {
-				fmt.Printf("Error compiling C code:\n%s\n", output)
+				fmt.Printf("Error compiling C code:\n%s\n", cleanCCompilerOutput(string(output), outputDir))
 				os.Exit(1)
 			}
 		}
@@ -3887,7 +3912,7 @@ func collectPackages(pkg *Package, imports map[string]*Package) []*Package {
 func diagnosticsFromPackage(pkg *Package) []ahoy.ParseError {
 	var diagnostics []ahoy.ParseError
 	for _, file := range pkg.Files {
-		diagnostics = append(diagnostics, file.SemanticErrors...)
+		diagnostics = append(diagnostics, file.AllErrors()...)
 	}
 	diagnostics = append(diagnostics, findDuplicateFunctions(pkg)...)
 	return diagnostics
@@ -4010,13 +4035,66 @@ func dedupeDiagnostics(diagnostics []ahoy.ParseError) []ahoy.ParseError {
 // printDiagnostics writes diagnostics as file:line:column with the offending
 // source line and a caret, and returns how many of them are fatal. Warnings are
 // reported but never fail a build (-quiet suppresses them for clean Atoy runs).
+// jsonFixEdit / jsonFix mirror pkg.DiagnosticFix for JSON output.
+type jsonFixEdit struct {
+	Line      int    `json:"line"`
+	Column    int    `json:"column"`
+	EndLine   int    `json:"end_line"`
+	EndColumn int    `json:"end_column"`
+	Text      string `json:"text"`
+}
+
+type jsonFix struct {
+	Title string        `json:"title"`
+	Edits []jsonFixEdit `json:"edits"`
+}
+
 type jsonDiagnostic struct {
-	File     string `json:"file"`
-	Line     int    `json:"line"`
-	Column   int    `json:"column"`
-	Severity string `json:"severity"`
-	Message  string `json:"message"`
-	Excerpt  string `json:"excerpt,omitempty"`
+	File      string   `json:"file"`
+	Line      int      `json:"line"`
+	Column    int      `json:"column"`
+	EndLine   int      `json:"end_line,omitempty"`
+	EndColumn int      `json:"end_column,omitempty"`
+	Severity  string   `json:"severity"`
+	Code      string   `json:"code,omitempty"`
+	Message   string   `json:"message"`
+	Excerpt   string   `json:"excerpt,omitempty"`
+	Fix       *jsonFix `json:"fix,omitempty"`
+}
+
+// lastDiagnosticWarnings records warnings seen by the last printDiagnostics
+// call so -Werror can fail the build without changing every call site.
+var lastDiagnosticWarnings int
+
+func toJSONFix(f *ahoy.DiagnosticFix) *jsonFix {
+	if f == nil || len(f.Edits) == 0 {
+		return nil
+	}
+	out := &jsonFix{Title: f.Title}
+	for _, e := range f.Edits {
+		out.Edits = append(out.Edits, jsonFixEdit{Line: e.Line, Column: e.Column, EndLine: e.EndLine, EndColumn: e.EndColumn, Text: e.Text})
+	}
+	return out
+}
+
+// spanEnd returns the end position for a diagnostic, falling back to the end
+// of the source line when the diagnostic did not record one.
+func spanEnd(d ahoy.ParseError, sources map[string]string) (int, int) {
+	endLine := d.Line
+	endCol := d.EndColumn
+	if endCol > 0 {
+		if d.EndLine > 0 {
+			endLine = d.EndLine
+		}
+		return endLine, endCol
+	}
+	if src, ok := sources[d.File]; ok && d.Line > 0 {
+		lines := strings.Split(src, "\n")
+		if d.Line <= len(lines) {
+			endCol = len(strings.TrimRight(lines[d.Line-1], "\r")) + 1
+		}
+	}
+	return endLine, endCol
 }
 
 // emitDiagnosticJSONError prints one synthetic diagnostic in JSON mode.
@@ -4027,6 +4105,7 @@ func emitDiagnosticJSONError(file, message string) {
 }
 
 func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) (fatal int) {
+	lastDiagnosticWarnings = 0
 	if len(diagnostics) == 0 {
 		if diagnosticsJSONOutput {
 			fmt.Println("[]")
@@ -4055,6 +4134,7 @@ func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) 
 			severity := "error"
 			if d.IsWarning() {
 				severity = "warning"
+				lastDiagnosticWarnings++
 			} else {
 				fatal++
 			}
@@ -4062,9 +4142,12 @@ func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) 
 			if file == "" {
 				file = "<unknown>"
 			}
+			endLine, endCol := spanEnd(d, sources)
 			out = append(out, jsonDiagnostic{
 				File: file, Line: d.Line, Column: d.Column, Severity: severity, Message: d.Message,
+				EndLine: endLine, EndColumn: endCol, Code: d.Code,
 				Excerpt: sourceExcerpt(sources[file], d.Line, d.Column),
+				Fix:     toJSONFix(d.Fix),
 			})
 		}
 		data, _ := json.MarshalIndent(out, "", "  ")
@@ -4079,6 +4162,7 @@ func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) 
 		severity := "error"
 		if d.IsWarning() {
 			severity = "warning"
+			lastDiagnosticWarnings++
 		} else {
 			fatal++
 		}
@@ -4092,6 +4176,17 @@ func printDiagnostics(diagnostics []ahoy.ParseError, sources map[string]string) 
 		}
 	}
 	return fatal
+}
+
+// cleanCCompilerOutput collapses the doubled path some C compilers emit for
+// #line filenames (output//abs/path/file.ahoy) back to the real Ahoy path.
+func cleanCCompilerOutput(text, outputDir string) string {
+	text = strings.TrimRight(text, "\n")
+	if outputDir != "" {
+		clean := filepath.Clean(outputDir)
+		text = strings.ReplaceAll(text, clean+"//", "/")
+	}
+	return text
 }
 
 // sourceExcerpt renders one source line with a caret under the reported column.
@@ -4137,6 +4232,19 @@ func showHelp() {
 	fmt.Println()
 	fmt.Println("Usage:")
 	fmt.Println("  ahoy -f <file.ahoy> [options]")
+	fmt.Println("  ahoy <command> [args]")
+	fmt.Println()
+	fmt.Println("Commands:")
+	fmt.Println("  check [paths] [--json] [--strict]   Lint a file, directory or ahoy.toml project")
+	fmt.Println("  test [paths] [-run RE] [-json]      Run *_test.ahoy tests (? expect:, ? expect-exit:, ? timeout-ms:,")
+	fmt.Println("                                      ? seeds: N, ? skip:, ? tag:; flags -seed -seeds -tag -skip-tag)")
+	fmt.Println("  fmt [paths] [-check] [-]            Format files in place, check, or stdin -> stdout")
+	fmt.Println("  fix [paths] [--dry-run]             Apply safe automatic fixes from diagnostics")
+	fmt.Println("  doc <symbol> [--json] [--list]      Look up stdlib/program symbols and signatures")
+	fmt.Println("  guide [topic] [--list]              Print the language reference (llms.txt by default) offline")
+	fmt.Println("  new <dir>                           Create a starter project (ahoy.toml, main.ahoy, main_test.ahoy)")
+	fmt.Println("  repl | dap | keygen | sign-lock     REPL, debug adapter, lockfile signing")
+	fmt.Println("  version | help                      Version / this help")
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -f <file>     Input .ahoy source file (required)")
@@ -4159,9 +4267,10 @@ func showHelp() {
 	fmt.Println("  -format-switch-width <n> Max columns for an inlined switch arm (default 120)")
 	fmt.Println("  -lint         Check for errors without compiling")
 	fmt.Println("  -no_semantics Skip semantic validation (types, undeclared names, duplicates)")
-	fmt.Println("  -strict=false Disable the strict lint tier (array-type contradictions, division by zero)")
+	fmt.Println("  -strict       Enable strict lint warnings (unused variables, unreachable code, etc.; default off)")
 	fmt.Println("  -quiet        Suppress warnings (errors still fail); for clean Atoy runs")
 	fmt.Println("  -diagnostics-json  Emit compiler diagnostics as JSON (use with -lint)")
+	fmt.Println("  -Werror       Enable strict lint warnings and fail on them (exit 1 when any are reported)")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
@@ -4177,7 +4286,7 @@ func showHelp() {
 	fmt.Println("  -from-c-strict  Fail -from-c on the first unsupported C construct")
 	fmt.Println("  -from-c-target <t>  C ABI: linux/macos/web (LP64) or windows (LLP64 long)")
 	fmt.Println("  -I <dir>        Include path for -from-c (repeatable)")
-	fmt.Println("  -D NAME       Define NAME for `when NAME then` blocks (repeatable, comma-separated)")
+	fmt.Println("  -D NAME       Define NAME for `#if NAME then` blocks (repeatable, comma-separated)")
 	fmt.Println("  -edition TAG  Language edition: legacy or dated tag (default 2026-11)")
 	fmt.Println("  -lock         Generate ahoy.lock from ahoy.toml (semver ranges + checksums)")
 	fmt.Println("  -o NAME       Override output executable name (default: input file basename)")

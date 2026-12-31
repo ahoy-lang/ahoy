@@ -20,7 +20,7 @@ import (
 // analysis, C header scanning, and the struct/contract/sum/enum/global/function
 // declaration passes.
 // lowerSkeletonVersion invalidates gob files written by an older struct layout.
-const lowerSkeletonVersion = "2"
+const lowerSkeletonVersion = "3"
 
 type lowerSkeleton struct {
 	// Interprocedural alias analysis.

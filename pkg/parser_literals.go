@@ -606,6 +606,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			// Cast-type names (f32, i64, ...) are handled above but produce
 			// the same node; general identifiers fall through here.
 			p.advance() // consume (
+			argStart := p.pos
 
 			// Validate no recursion
 			p.validateFunctionCall(token.Value, token.Line, token.Column)
@@ -641,6 +642,12 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				}
 			}
 			p.skipSignatureWhitespace()
+
+			// dbg(expr) reports its argument's source spelling on the line it
+			// writes to stderr; capture the argument token range now.
+			if token.Value == "dbg" && len(call.Children) > 0 {
+				call.SourceText = tokensText(p.tokens[argStart:p.pos])
+			}
 
 			// Consume closing paren
 			if p.current().Type == TOKEN_RPAREN {
@@ -847,7 +854,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 				p.advance()
 			}
 			if len(args) == 0 {
-				args = append(args, p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: "error"}))
+				args = append(args, p.newNode(ASTNode{Type: NODE_ERROR}))
 			}
 			return p.newNode(ASTNode{
 				Type:     NODE_CALL,
@@ -864,7 +871,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			if p.LintMode {
 				p.recordError(errMsg)
 				p.advance()
-				return p.newNode(ASTNode{Type: NODE_IDENTIFIER, Value: "error"})
+				return p.newNode(ASTNode{Type: NODE_ERROR})
 			} else {
 				panic(errMsg)
 			}
@@ -892,10 +899,7 @@ func (p *Parser) parsePrimaryExpression() *ASTNode {
 			p.recordError(errMsg)
 			// Return a dummy node to continue parsing
 			p.advance()
-			return p.newNode(ASTNode{
-				Type:  NODE_IDENTIFIER,
-				Value: "error",
-			})
+			return p.newNode(ASTNode{Type: NODE_ERROR})
 		} else {
 			panic(errMsg)
 		}

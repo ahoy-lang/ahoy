@@ -316,12 +316,12 @@ AhoyArray* ahoy_dict_sort_keys(HashMap* dict) {
 var StringMethods = map[string]StdlibFunc{
 	"dup": {
 		Name: "ahoy_string_dup", Category: "string", MethodName: "dup", ReturnType: "string",
-		Params: "s:string", Doc: "Duplicates a string",
+		Params: "s:string", Doc: "Duplicates a string (use dupe)",
 		Code: "char* ahoy_string_dup(const char* src) {\n    if (!src) return NULL;\n    char* dest = ahoy_checked_malloc(ahoy_checked_add(strlen(src), 1));\n    strcpy(dest, src);\n    return dest;\n}\n",
 	},
 	"dupe": {
 		Name: "ahoy_string_dupe", Category: "string", MethodName: "dupe", ReturnType: "string",
-		Params: "s:string", Doc: "Duplicates a string (canonical spelling; dup is deprecated alias)",
+		Params: "s:string", Doc: "Duplicates a string (canonical spelling; dup was removed)",
 		Code: "char* ahoy_string_dupe(const char* src) {\n    if (!src) return NULL;\n    char* dest = ahoy_checked_malloc(ahoy_checked_add(strlen(src), 1));\n    strcpy(dest, src);\n    return dest;\n}\n",
 	},
 	"length": {
@@ -498,9 +498,12 @@ var StringMethods = map[string]StdlibFunc{
 // BuiltinFuncs contains built-in function definitions
 var BuiltinFuncs = map[string]StdlibFunc{
 	"print":                   {Name: "print", Category: "builtin", MethodName: "print", ReturnType: "void", Params: "value:generic", Doc: "Prints a value to stdout"},
+	"length":                  {Name: "length", Category: "builtin", MethodName: "length", ReturnType: "int", Params: "value:generic", Doc: "Returns the length of an array, string, dict, buffer or view (methods: x.length())"},
 	"log":                     {Name: "log", Category: "builtin", MethodName: "log", ReturnType: "void", Params: "value:generic", Doc: "Logs a value with debug formatting"},
 	"panic":                   {Name: "panic", Category: "builtin", MethodName: "panic", ReturnType: "void", Params: "message:string", Doc: "Terminates with error message"},
-	"assert":                  {Name: "assert", Category: "builtin", MethodName: "assert", ReturnType: "void", Params: "condition:bool, message:string", Doc: "Asserts condition is true"},
+	"assert":                  {Name: "assert", Category: "builtin", MethodName: "assert", ReturnType: "void", Params: "condition:bool, message:string", Doc: "Asserts condition is true; a failure reports the expression, location and (for simple comparisons) both operand values"},
+	"dbg":                     {Name: "dbg", Category: "builtin", MethodName: "dbg", ReturnType: "generic", Params: "value:generic", Doc: "Returns value while writing 'file:line: expr = value' to stderr; silent in -release builds"},
+	"test_seed":               {Name: "test_seed", Category: "builtin", MethodName: "test_seed", ReturnType: "int", Params: "", Doc: "The AHOY_TEST_SEED value for this run (0 when unset); use with srand(...) in a test that declares `? seeds: N`"},
 	"free":                    {Name: "free", Category: "builtin", MethodName: "free", ReturnType: "void", Params: "ptr:intptr_t", Doc: "Frees heap-allocated memory"},
 	"ahoy_wait":               {Name: "ahoy_wait", Category: "builtin", MethodName: "ahoy_wait", ReturnType: "void", Params: "ms:int", Doc: "Joins every task spawned by the current function (implicit at function end). With ms, waits at most that long, then cancels the group and aborts listing the outstanding tasks"},
 	"ahoy_task_count":         {Name: "ahoy_task_count", Category: "builtin", MethodName: "ahoy_task_count", ReturnType: "int", Params: "", Doc: "Number of tasks still outstanding in the current implicit group"},
@@ -530,7 +533,6 @@ var BuiltinFuncs = map[string]StdlibFunc{
 	"channel_free":            {Name: "channel_free", Category: "builtin", MethodName: "channel_free", ReturnType: "void", Params: "c:Channel", Doc: "Destroy and free a closed channel"},
 	"read_json":               {Name: "read_json", Category: "builtin", MethodName: "read_json", ReturnType: "json, error", Params: "filename:string", Doc: "Reads and parses a JSON file; second result is null on success, a message on failure"},
 	"write_json":              {Name: "write_json", Category: "builtin", MethodName: "write_json", ReturnType: "string", Params: "filename:string, data:json", Doc: "Writes JSON to file"},
-	"len":                     {Name: "len", Category: "builtin", MethodName: "len", ReturnType: "int", Params: "value:generic", Doc: "Returns length of arrays/strings/dicts"},
 	"typeof":                  {Name: "typeof", Category: "builtin", MethodName: "typeof", ReturnType: "string", Params: "value:generic", Doc: "Returns type as string"},
 	"str":                     {Name: "str", Category: "builtin", MethodName: "str", ReturnType: "string", Params: "value:generic", Doc: "Converts to string"},
 	"int":                     {Name: "int", Category: "builtin", MethodName: "int", ReturnType: "int", Params: "value:generic", Doc: "Converts to integer"},

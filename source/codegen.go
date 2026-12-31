@@ -34,6 +34,10 @@ var noBoundsChecks = false
 // 32-bit int overflow and division by zero in arithmetic expressions.
 var checkedArithmetic = false
 
+// releaseCodegen carries the -release flag for codegen decisions that only
+// affect diagnostics (dbg() becomes a no-op wrapper in release builds).
+var releaseCodegen = false
+
 // SpawnUsed is set by generateC when the program contains `ahoy f(...)`.
 // main.go uses it to prefer a TLS-capable C compiler even in debug mode:
 // TCC has no thread-local storage, so per-worker arenas would alias the
@@ -369,9 +373,12 @@ type CodeGenerator struct {
 	// array variable that owns string elements (split-built). Callers
 	// receiving such a result take over piece ownership (promotion by
 	// reference, never a deep copy).
-	funcReturnsOwnedStrings map[string]bool         // func name -> returns owned-strings array
-	constantValues          map[string]interface{}  // constant name -> computed value (for const expressions)
-	globalConstantGetters   map[string]ConstantInfo // constant name -> getter function info for hot reload
+	funcReturnsOwnedStrings map[string]bool            // func name -> returns owned-strings array
+	constantValues          map[string]interface{}     // constant name -> computed value (for const expressions)
+	globalConstantGetters   map[string]ConstantInfo    // constant name -> getter function info for hot reload
+	whenGuards              []string                   // active compile-time guard expressions (for deferred emissions)
+	declaredConstantGuard   map[string]string          // first recorded #if guard for a constant name
+	constantGuardVariants   map[string]map[string]bool // guards already emitted for a constant name
 	// globalConstantGetterOrder records first-seen order so emission is
 	// deterministic: ranging over the map above shuffles `_const_` lines on
 	// every build. Source order also keeps any const-to-const reference
@@ -386,6 +393,7 @@ type ConstantInfo struct {
 	InitValue  string // The initialization expression
 	IsComputed bool
 	Value      interface{} // Computed value if available
+	WhenGuard  string      // C preprocessor expression when declared inside #if
 }
 
 // loopEndLabel tracks one user loop for halt-across-switch: a `halt`
@@ -625,6 +633,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		funcReturnsOwnedStrings: make(map[string]bool),
 		constantValues:          make(map[string]interface{}),
 		globalConstantGetters:   make(map[string]ConstantInfo),
+		declaredConstantGuard:   make(map[string]string),
+		constantGuardVariants:   make(map[string]map[string]bool),
 	}
 
 	// Generated C is large and append-heavy: the editor emits ~15 MB across
@@ -673,6 +683,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 
 	// First pass: scan imports to populate C type definitions BEFORE code generation
 	gen.scanImports(ast)
+	gen.registerFallbackCPrototypes()
 	traceMark("scan-imports")
 
 	// Ahoy aliases must be known before structs are generated (field
@@ -922,6 +933,12 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// from a spawned task. The default (no task runtime) prints and exits.
 	gen.header.WriteString("void ahoy_fatal_exit_at(const char* file, int line);\n\n")
 	gen.header.WriteString("void ahoy_bounds_fail(const char* file, int line, const char* message, const char* label, const char* name, intptr_t idx, size_t len);\n")
+	gen.header.WriteString("void ahoy_assert_fail(const char* expr, const char* file, int line, const char* func);\n")
+	gen.header.WriteString("void ahoy_assert_fail_int(const char* expr, const char* file, int line, const char* func, long long left, long long right);\n")
+	gen.header.WriteString("void ahoy_assert_fail_uint(const char* expr, const char* file, int line, const char* func, unsigned long long left, unsigned long long right);\n")
+	gen.header.WriteString("void ahoy_assert_fail_float(const char* expr, const char* file, int line, const char* func, double left, double right);\n")
+	gen.header.WriteString("void ahoy_assert_fail_str(const char* expr, const char* file, int line, const char* func, const char* left, const char* right);\n")
+	gen.header.WriteString("int ahoy_test_seed(void);\n")
 	gen.header.WriteString("int ahoy_bool_test(_Bool value);\n\n")
 	// Arena globals (defined in main.c).
 	gen.header.WriteString("typedef struct AhoyArena AhoyArena;\n")
@@ -938,6 +955,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("void* ahoy_checked_malloc(size_t n);\n")
 	gen.header.WriteString("void* ahoy_checked_realloc(void* p, size_t n);\n")
 	gen.header.WriteString("void ahoy_arith_fail(const char* op);\n")
+	gen.header.WriteString("void ahoy_arith_ctx(const char* file, int line, long long a, long long b, int is_unsigned);\n")
 	gen.header.WriteString("int ahoy_checked_iadd(int a, int b);\n")
 	gen.header.WriteString("int ahoy_checked_isub(int a, int b);\n")
 	gen.header.WriteString("int ahoy_checked_imul(int a, int b);\n")
@@ -1278,8 +1296,17 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// Constant getters: keep static inline in header (duplicated but inline).
 	if len(gen.globalConstantGetters) > 0 {
 		gen.header.WriteString("// Internal storage for constant values\n")
-		for _, name := range gen.globalConstantGetterOrder {
-			info := gen.globalConstantGetters[name]
+		for _, key := range gen.globalConstantGetterOrder {
+			info := gen.globalConstantGetters[key]
+			name := info.Name
+			if name == "" {
+				name = key
+			}
+			if info.WhenGuard != "" {
+				gen.header.WriteString("#if ")
+				gen.header.WriteString(info.WhenGuard)
+				gen.header.WriteString("\n")
+			}
 			gen.header.WriteString("static ")
 			gen.header.WriteString(info.CType)
 			gen.header.WriteString(" _const_")
@@ -1287,10 +1314,22 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 			gen.header.WriteString(" = ")
 			gen.header.WriteString(info.InitValue)
 			gen.header.WriteString(";\n")
+			if info.WhenGuard != "" {
+				gen.header.WriteString("#endif\n")
+			}
 		}
 		gen.header.WriteString("\n// Getter functions for constants\n")
-		for _, name := range gen.globalConstantGetterOrder {
-			info := gen.globalConstantGetters[name]
+		for _, key := range gen.globalConstantGetterOrder {
+			info := gen.globalConstantGetters[key]
+			name := info.Name
+			if name == "" {
+				name = key
+			}
+			if info.WhenGuard != "" {
+				gen.header.WriteString("#if ")
+				gen.header.WriteString(info.WhenGuard)
+				gen.header.WriteString("\n")
+			}
 			gen.header.WriteString("static inline ")
 			gen.header.WriteString(info.CType)
 			gen.header.WriteString(" get_")
@@ -1298,6 +1337,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 			gen.header.WriteString("(void) { return _const_")
 			gen.header.WriteString(name)
 			gen.header.WriteString("; }\n")
+			if info.WhenGuard != "" {
+				gen.header.WriteString("#endif\n")
+			}
 		}
 		gen.header.WriteString("\n")
 	}
@@ -1412,19 +1454,19 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("int ahoy_std_arena_new(int block_size);\n")
 	}
 	if gen.fsBuiltins["arena_alloc"] {
-		gen.header.WriteString("void* ahoy_std_arena_alloc(int h, int size);\n")
+		gen.header.WriteString("intptr_t ahoy_std_arena_alloc(int h, int size);\n")
 	}
 	if gen.fsBuiltins["scene_alloc"] {
-		gen.header.WriteString("void* ahoy_std_scene_alloc(int size);\n")
+		gen.header.WriteString("intptr_t ahoy_std_scene_alloc(int size);\n")
 	}
 	if gen.fsBuiltins["scene_calloc"] {
-		gen.header.WriteString("void* ahoy_std_scene_calloc(int n, int size);\n")
+		gen.header.WriteString("intptr_t ahoy_std_scene_calloc(int n, int size);\n")
 	}
 	if gen.fsBuiltins["arena_calloc"] {
-		gen.header.WriteString("void* ahoy_std_arena_calloc(int h, int n, int size);\n")
+		gen.header.WriteString("intptr_t ahoy_std_arena_calloc(int h, int n, int size);\n")
 	}
 	if gen.fsBuiltins["arena_realloc"] {
-		gen.header.WriteString("void* ahoy_std_arena_realloc(int h, void* p, int old_size, int new_size);\n")
+		gen.header.WriteString("intptr_t ahoy_std_arena_realloc(int h, intptr_t p, int old_size, int new_size);\n")
 	}
 	if gen.fsBuiltins["arena_reset"] {
 		gen.header.WriteString("void ahoy_std_arena_reset(int h);\n")
@@ -1477,61 +1519,61 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("char* ahoy_std_flags_usage(void);\n")
 	}
 	if gen.fsBuiltins["ptr_u8_at"] {
-		gen.header.WriteString("int ahoy_std_ptr_u8_at(void* p, int i);\n")
+		gen.header.WriteString("int ahoy_std_ptr_u8_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_u8"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_u8(void* p, int i, int v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_u8(intptr_t p, int i, int v);\n")
 	}
 	if gen.fsBuiltins["ptr_i32_at"] {
-		gen.header.WriteString("int ahoy_std_ptr_i32_at(void* p, int i);\n")
+		gen.header.WriteString("int ahoy_std_ptr_i32_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_i32"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_i32(void* p, int i, int v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_i32(intptr_t p, int i, int v);\n")
 	}
 	if gen.fsBuiltins["ptr_f32_at"] {
-		gen.header.WriteString("float ahoy_std_ptr_f32_at(void* p, int i);\n")
+		gen.header.WriteString("float ahoy_std_ptr_f32_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_f32"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_f32(void* p, int i, float v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_f32(intptr_t p, int i, float v);\n")
 	}
 	if gen.fsBuiltins["ptr_i16_at"] {
-		gen.header.WriteString("int ahoy_std_ptr_i16_at(void* p, int i);\n")
+		gen.header.WriteString("int ahoy_std_ptr_i16_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_i16"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_i16(void* p, int i, int v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_i16(intptr_t p, int i, int v);\n")
 	}
 	if gen.fsBuiltins["ptr_u16_at"] {
-		gen.header.WriteString("int ahoy_std_ptr_u16_at(void* p, int i);\n")
+		gen.header.WriteString("int ahoy_std_ptr_u16_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_u16"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_u16(void* p, int i, int v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_u16(intptr_t p, int i, int v);\n")
 	}
 	if gen.fsBuiltins["ptr_u32_at"] {
-		gen.header.WriteString("unsigned int ahoy_std_ptr_u32_at(void* p, int i);\n")
+		gen.header.WriteString("unsigned int ahoy_std_ptr_u32_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_u32"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_u32(void* p, int i, int v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_u32(intptr_t p, int i, int v);\n")
 	}
 	if gen.fsBuiltins["ptr_i64_at"] {
-		gen.header.WriteString("long long ahoy_std_ptr_i64_at(void* p, int i);\n")
+		gen.header.WriteString("long long ahoy_std_ptr_i64_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_i64"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_i64(void* p, int i, long long v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_i64(intptr_t p, int i, long long v);\n")
 	}
 	if gen.fsBuiltins["ptr_u64_at"] {
-		gen.header.WriteString("unsigned long long ahoy_std_ptr_u64_at(void* p, int i);\n")
+		gen.header.WriteString("unsigned long long ahoy_std_ptr_u64_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_u64"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_u64(void* p, int i, unsigned long long v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_u64(intptr_t p, int i, unsigned long long v);\n")
 	}
 	if gen.fsBuiltins["ptr_f64_at"] {
-		gen.header.WriteString("double ahoy_std_ptr_f64_at(void* p, int i);\n")
+		gen.header.WriteString("double ahoy_std_ptr_f64_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["ptr_set_f64"] {
-		gen.header.WriteString("void ahoy_std_ptr_set_f64(void* p, int i, double v);\n")
+		gen.header.WriteString("void ahoy_std_ptr_set_f64(intptr_t p, int i, double v);\n")
 	}
 	if gen.fsBuiltins["ptr_str_at"] {
-		gen.header.WriteString("char* ahoy_std_ptr_str_at(void* p, int i);\n")
+		gen.header.WriteString("char* ahoy_std_ptr_str_at(intptr_t p, int i);\n")
 	}
 	if gen.fsBuiltins["clock_string"] {
 		gen.header.WriteString("char* ahoy_std_clock_string(void);\n")
@@ -2315,10 +2357,105 @@ void* ahoy_checked_realloc(void* p, size_t n) {
     return q;
 }
 
-/* -checked-arith: 32-bit int arithmetic traps instead of wrapping. */
+/* -checked-arith: integer arithmetic traps instead of wrapping. Generated
+ * code calls ahoy_arith_ctx() right before a checked helper so a failure can
+ * report the source location and operands; explicit checked_* builtins call
+ * the helper without context and keep the short message. */
+const char* __ahoy_arith_file = "";
+int __ahoy_arith_line = 0;
+long long __ahoy_arith_a = 0;
+long long __ahoy_arith_b = 0;
+int __ahoy_arith_unsigned = 0;
+void ahoy_arith_ctx(const char* file, int line, long long a, long long b, int is_unsigned) {
+    __ahoy_arith_file = file ? file : "";
+    __ahoy_arith_line = line;
+    __ahoy_arith_a = a;
+    __ahoy_arith_b = b;
+    __ahoy_arith_unsigned = is_unsigned;
+}
 void ahoy_arith_fail(const char* op) {
-    fprintf(stderr, "RUNTIME ERROR: integer %s overflow or division by zero\n", op);
+    if (__ahoy_arith_line > 0) {
+        if (getenv("AHOY_CRASH_JSON") != NULL) {
+            fprintf(stderr, "{\"event\":\"trap\",\"kind\":\"integer_overflow\",\"operation\":\"%s\",\"file\":\"%s\",\"line\":%d,\"left\":%lld,\"right\":%lld}\n",
+                op, __ahoy_arith_file, __ahoy_arith_line, __ahoy_arith_a, __ahoy_arith_b);
+        }
+        if (__ahoy_arith_unsigned) {
+            fprintf(stderr, "RUNTIME ERROR: integer %s overflow or division by zero at %s:%d (left %llu, right %llu)\n",
+                op, __ahoy_arith_file, __ahoy_arith_line,
+                (unsigned long long)__ahoy_arith_a, (unsigned long long)__ahoy_arith_b);
+        } else {
+            fprintf(stderr, "RUNTIME ERROR: integer %s overflow or division by zero at %s:%d (left %lld, right %lld)\n",
+                op, __ahoy_arith_file, __ahoy_arith_line, __ahoy_arith_a, __ahoy_arith_b);
+        }
+    } else {
+        fprintf(stderr, "RUNTIME ERROR: integer %s overflow or division by zero\n", op);
+    }
+    __ahoy_arith_line = 0;
     ahoy_fatal_exit_at(NULL, 0);
+}
+
+/* assert: report the Ahoy source spelling, location and (for simple
+ * comparisons) both operands, then exit like the other runtime errors rather
+ * than aborting through the C assert macro. */
+static void ahoy_json_escape_write(const char* s) {
+    if (!s) return;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { fputc('\\', stderr); fputc((int)c, stderr); }
+        else if (c == '\n') fputs("\\n", stderr);
+        else if (c == '\r') fputs("\\r", stderr);
+        else if (c == '\t') fputs("\\t", stderr);
+        else if (c < 0x20) fprintf(stderr, "\\u%04x", (unsigned)c);
+        else fputc((int)c, stderr);
+    }
+}
+static void ahoy_assert_begin(const char* expr, const char* file, int line, const char* func) {
+    if (getenv("AHOY_CRASH_JSON") != NULL) {
+        fputs("{\"event\":\"assert\",\"file\":\"", stderr);
+        ahoy_json_escape_write(file);
+        fprintf(stderr, "\",\"line\":%d,\"function\":\"", line);
+        ahoy_json_escape_write(func);
+        fputs("\",\"expression\":\"", stderr);
+        ahoy_json_escape_write(expr);
+        fputs("\"}\n", stderr);
+    }
+    fputs("RUNTIME ERROR: assertion failed at ", stderr);
+    if (file != NULL && file[0] != '\0') fprintf(stderr, "%s:%d", file, line);
+    else fputs("(unknown location)", stderr);
+    if (func != NULL && func[0] != '\0') fprintf(stderr, " in %s", func);
+    fputs(": ", stderr);
+    fputs((expr != NULL && expr[0] != '\0') ? expr : "assert", stderr);
+}
+void ahoy_assert_fail(const char* expr, const char* file, int line, const char* func) {
+    ahoy_assert_begin(expr, file, line, func);
+    fputc('\n', stderr);
+    ahoy_fatal_exit_at(NULL, 0);
+}
+void ahoy_assert_fail_int(const char* expr, const char* file, int line, const char* func, long long left, long long right) {
+    ahoy_assert_begin(expr, file, line, func);
+    fprintf(stderr, "\n  left: %lld\n  right: %lld\n", left, right);
+    ahoy_fatal_exit_at(NULL, 0);
+}
+void ahoy_assert_fail_uint(const char* expr, const char* file, int line, const char* func, unsigned long long left, unsigned long long right) {
+    ahoy_assert_begin(expr, file, line, func);
+    fprintf(stderr, "\n  left: %llu\n  right: %llu\n", left, right);
+    ahoy_fatal_exit_at(NULL, 0);
+}
+void ahoy_assert_fail_float(const char* expr, const char* file, int line, const char* func, double left, double right) {
+    ahoy_assert_begin(expr, file, line, func);
+    fprintf(stderr, "\n  left: %g\n  right: %g\n", left, right);
+    ahoy_fatal_exit_at(NULL, 0);
+}
+void ahoy_assert_fail_str(const char* expr, const char* file, int line, const char* func, const char* left, const char* right) {
+    ahoy_assert_begin(expr, file, line, func);
+    fprintf(stderr, "\n  left: %s\n  right: %s\n", left ? left : "(null)", right ? right : "(null)");
+    ahoy_fatal_exit_at(NULL, 0);
+}
+
+int ahoy_test_seed(void) {
+    const char* s = getenv("AHOY_TEST_SEED");
+    if (s == NULL || s[0] == '\0') return 0;
+    return (int)strtol(s, NULL, 10);
 }
 
 int ahoy_checked_iadd(int a, int b) {
@@ -3608,6 +3745,85 @@ func (gen *CodeGenerator) getOrParseCHeader(headerPath string) *ahoy.CHeaderInfo
 	return headerInfo
 }
 
+// registerFallbackCPrototypes fills standard C library signatures when the
+// system header parser misses a declaration (multi-line glibc macros etc).
+// Existing parsed entries always win.
+func (gen *CodeGenerator) registerFallbackCPrototypes() {
+	type proto struct {
+		ret    string
+		params []string
+	}
+	protos := map[string]proto{
+		"malloc":   {"void*", []string{"size_t"}},
+		"calloc":   {"void*", []string{"size_t", "size_t"}},
+		"realloc":  {"void*", []string{"void *", "size_t"}},
+		"free":     {"void", []string{"void *"}},
+		"memcpy":   {"void*", []string{"void *", "const void *", "size_t"}},
+		"memmove":  {"void*", []string{"void *", "const void *", "size_t"}},
+		"memset":   {"void*", []string{"void *", "int", "size_t"}},
+		"memcmp":   {"int", []string{"const void *", "const void *", "size_t"}},
+		"memchr":   {"void*", []string{"const void *", "int", "size_t"}},
+		"strdup":   {"char*", []string{"const char *"}},
+		"strndup":  {"char*", []string{"const char *", "size_t"}},
+		"strnlen":  {"size_t", []string{"const char *", "size_t"}},
+		"strcpy":   {"char*", []string{"char *", "const char *"}},
+		"strncpy":  {"char*", []string{"char *", "const char *", "size_t"}},
+		"strcat":   {"char*", []string{"char *", "const char *"}},
+		"strncat":  {"char*", []string{"char *", "const char *", "size_t"}},
+		"strcmp":   {"int", []string{"const char *", "const char *"}},
+		"strncmp":  {"int", []string{"const char *", "const char *", "size_t"}},
+		"strchr":   {"char*", []string{"const char *", "int"}},
+		"strrchr":  {"char*", []string{"const char *", "int"}},
+		"strstr":   {"char*", []string{"const char *", "const char *"}},
+		"strtok":   {"char*", []string{"char *", "const char *"}},
+		"fopen":    {"FILE*", []string{"const char *", "const char *"}},
+		"fclose":   {"int", []string{"FILE *"}},
+		"fread":    {"size_t", []string{"void *", "size_t", "size_t", "FILE *"}},
+		"fwrite":   {"size_t", []string{"const void *", "size_t", "size_t", "FILE *"}},
+		"fseek":    {"int", []string{"FILE *", "long", "int"}},
+		"ftell":    {"long", []string{"FILE *"}},
+		"fflush":   {"int", []string{"FILE *"}},
+		"fgetc":    {"int", []string{"FILE *"}},
+		"fputc":    {"int", []string{"int", "FILE *"}},
+		"fgets":    {"char*", []string{"char *", "int", "FILE *"}},
+		"fputs":    {"int", []string{"const char *", "FILE *"}},
+		"feof":     {"int", []string{"FILE *"}},
+		"ferror":   {"int", []string{"FILE *"}},
+		"fprintf":  {"int", []string{"FILE *", "const char *"}},
+		"printf":   {"int", []string{"const char *"}},
+		"snprintf": {"int", []string{"char *", "size_t", "const char *"}},
+		"sprintf":  {"int", []string{"char *", "const char *"}},
+		"ungetc":   {"int", []string{"int", "FILE *"}},
+		"remove":   {"int", []string{"const char *"}},
+		"rename":   {"int", []string{"const char *", "const char *"}},
+		"getenv":   {"char*", []string{"const char *"}},
+		"system":   {"int", []string{"const char *"}},
+		"qsort":    {"void", []string{"void *", "size_t", "size_t", "__compar_fn_t"}},
+		"bsearch":  {"void*", []string{"const void *", "const void *", "size_t", "size_t", "__compar_fn_t"}},
+	}
+	for name, pr := range protos {
+		if _, ok := gen.cFunctionReturnTypes[name]; !ok {
+			gen.cFunctionReturnTypes[name] = pr.ret
+		}
+		if _, ok := gen.cFunctionParamTypes[name]; !ok {
+			gen.cFunctionParamTypes[name] = pr.params
+		}
+	}
+	if _, ok := gen.cTypeDefinitions["FILE"]; !ok {
+		gen.cTypeDefinitions["FILE"] = true
+		gen.cTypedefs["FILE"] = "FILE"
+		gen.cTypeDefinitions["file"] = true
+		gen.cTypedefs["file"] = "FILE"
+	}
+	if _, ok := gen.cFuncPtrTypedefs["__compar_fn_t"]; !ok {
+		gen.cFuncPtrTypedefs["__compar_fn_t"] = &ahoy.CFuncPtrTypedef{
+			Name:       "__compar_fn_t",
+			ReturnType: "int",
+			Parameters: []ahoy.CParameter{{Type: "const void *"}, {Type: "const void *"}},
+		}
+	}
+}
+
 // scanImports scans imports to populate C type definitions before code generation
 func (gen *CodeGenerator) scanImports(node *ahoy.ASTNode) {
 	if node == nil {
@@ -3943,6 +4159,7 @@ func (gen *CodeGenerator) scanTypeDeclarations(node *ahoy.ASTNode) {
 				IsComputed: canCompute,
 				Value:      computedValue,
 				InitValue:  "", // Will be filled during code generation
+				WhenGuard:  gen.currentWhenGuard(),
 			}
 		}
 	}
@@ -4309,10 +4526,7 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	// must not leak into shipped binaries, and engine/core.ahoy:4708 reads
 	// better in a gamer's crash report anyway. Files outside the common root
 	// (shouldn't happen) keep their full path.
-	display := file
-	if gen.crashPathRoot != "" && strings.HasPrefix(file, gen.crashPathRoot) {
-		display = file[len(gen.crashPathRoot):]
-	}
+	display := gen.displaySourcePath(file)
 	// `__ahoy_line` must be fresh for every statement; file/function only
 	// change at file boundaries or after a call entered another function.
 	// Emitting all three every statement was ~27k extra assignments (3 MB of
@@ -4361,6 +4575,15 @@ func (gen *CodeGenerator) emitStatementLocation(node *ahoy.ASTNode) {
 	gen.output.WriteString(gen.escapedFile(file))
 	gen.output.WriteString("\"\n")
 	gen.lastStatementLine = lineNum
+}
+
+// displaySourcePath strips the project-root prefix from a source path for
+// user-facing runtime messages (crash handler, assert and arithmetic traps).
+func (gen *CodeGenerator) displaySourcePath(file string) string {
+	if gen.crashPathRoot != "" && strings.HasPrefix(file, gen.crashPathRoot) {
+		return file[len(gen.crashPathRoot):]
+	}
+	return file
 }
 
 // escapeCFilename escapes a path for use inside a C string literal.
@@ -5024,8 +5247,30 @@ func (gen *CodeGenerator) funcImplTarget() *strings.Builder {
 
 // generateFunction compiles one function into the per-file implementation
 // buffer.
+// currentWhenGuard joins the active compile-time branches into one C
+// preprocessor condition. Declarations (functions, constants) are written to
+// dedicated buffers, so they need the guard attached where they are emitted
+// rather than relying on the surrounding emitted #ifdef in the main file.
+func (gen *CodeGenerator) currentWhenGuard() string {
+	if len(gen.whenGuards) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(gen.whenGuards))
+	for _, g := range gen.whenGuards {
+		if g == "" || g == "1" {
+			continue
+		}
+		if g == "0" {
+			return "0"
+		}
+		parts = append(parts, "("+g+")")
+	}
+	return strings.Join(parts, " && ")
+}
+
 func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	funcName := node.Value
+	whenGuard := gen.currentWhenGuard()
 	// Top-level code may run inside the synthetic main group; a function
 	// body has its own group (or none) and must restore the outer context
 	// when codegen returns to its siblings.
@@ -5198,6 +5443,11 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 		return
 	}
 	fd := gen.funcImplTarget()
+	if whenGuard != "" {
+		fd.WriteString("#if ")
+		fd.WriteString(whenGuard)
+		fd.WriteString("\n")
+	}
 	// Write function implementation. A signature error (an unknown parameter or
 	// return type) must be attributed to this function, not to whatever was
 	// generated before it, so name the source line here too.
@@ -5504,6 +5754,9 @@ func (gen *CodeGenerator) generateFunction(node *ahoy.ASTNode) {
 	}
 
 	fd.WriteString("}\n\n")
+	if whenGuard != "" {
+		fd.WriteString("#endif\n")
+	}
 
 	gen.indent--
 	gen.output = oldOutput
@@ -6022,7 +6275,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 							gen.output.WriteString("->data[")
 						}
 						gen.generateNode(indexNode)
-						gen.output.WriteString("] = (void*)(intptr_t)")
+						gen.output.WriteString("] = (intptr_t)")
 					}
 					gen.generateNode(valueNode)
 					gen.output.WriteString(";")
@@ -6042,7 +6295,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 						gen.output.WriteString("->data[")
 					}
 					gen.generateNode(indexNode)
-					gen.output.WriteString("] = (void*)(intptr_t)")
+					gen.output.WriteString("] = (intptr_t)")
 				}
 				if gen.slotStoreNeedsDup(valueNode) {
 					gen.output.WriteString("strdup(")
@@ -6422,7 +6675,11 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 			gen.generateNode(node.Children[1])
 			gen.output.WriteString(")")
 		} else {
-			gen.generateNode(node.Children[1])
+			fieldTargetC := ""
+			if node.Children[0].Type == ahoy.NODE_MEMBER_ACCESS {
+				fieldTargetC = gen.mapType(gen.inferType(node.Children[0]))
+			}
+			gen.generateCoercedNode(node.Children[1], fieldTargetC)
 		}
 
 		gen.output.WriteString(";\n")
@@ -6453,7 +6710,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 		!(isPtrSizedTargetType(gen.resolveAhoyAlias(gen.functionVars[node.Value])) && gen.isFnNameAddrNode(valueNode)) {
 		gen.output.WriteString(node.Value)
 		gen.output.WriteString(" = ")
-		gen.generateNode(valueNode)
+		gen.generateCoercedNode(valueNode, gen.mapType(gen.functionVars[node.Value]))
 		gen.output.WriteString(";\n")
 		return
 	}
@@ -6771,10 +7028,8 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString("strdup(")
 				gen.generateNode(node.Children[0])
 				gen.output.WriteString(")")
-			} else if gen.isPointerValuedType(gen.varDeclaredTypeOfVar(node.Value)) && valueNode.Type == ahoy.NODE_ARRAY_ACCESS {
-				gen.generateNodeAsIntPtr(node.Children[0])
 			} else {
-				gen.generateNode(node.Children[0])
+				gen.generateCoercedNode(node.Children[0], gen.mapType(gen.varDeclaredTypeOfVar(node.Value)))
 			}
 			gen.output.WriteString(";\n")
 		}
@@ -7382,14 +7637,7 @@ func (gen *CodeGenerator) generateAssignment(node *ahoy.ASTNode) {
 				gen.output.WriteString(" ")
 				gen.output.WriteString(node.Value)
 				gen.output.WriteString(" = ")
-				if gen.isPointerValuedType(varType) && valueNode.Type == ahoy.NODE_ARRAY_ACCESS {
-					// Container-typed binding from an array read whose
-					// element type is unknown (intptr_t base): preserve
-					// the slot's pointer bits instead of truncating.
-					gen.generateNodeAsIntPtr(valueNode)
-				} else {
-					gen.generateNode(valueNode)
-				}
+				gen.generateCoercedNode(valueNode, cType)
 				gen.output.WriteString(";\n")
 			}
 
@@ -8562,9 +8810,11 @@ func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
 	type branch struct {
 		directive string
 		target    string
+		guard     string
 		body      *ahoy.ASTNode
 	}
 	branches := make([]branch, 0, len(arms))
+	priorGuards := make([]string, 0, len(arms))
 	for i, arm := range arms {
 		flag := arm.Flag
 		folded := false
@@ -8617,7 +8867,38 @@ func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
 				}
 			}
 		}
-		branches = append(branches, branch{directive: directive, target: target, body: arm.Body})
+		// C condition for this arm alone, used when a declaration inside the
+		// arm has to carry its own guard (functions/constants are emitted
+		// into separate buffers, outside this inline #ifdef).
+		var armCond string
+		if folded {
+			if foldTruth {
+				armCond = "1"
+			} else {
+				armCond = "0"
+			}
+		} else {
+			negated := strings.HasPrefix(flag, "!")
+			bare := strings.TrimPrefix(flag, "!")
+			target, flip := whenCCondition(bare)
+			if flip {
+				negated = !negated
+			}
+			if negated {
+				armCond = "!defined(" + target + ")"
+			} else {
+				armCond = "defined(" + target + ")"
+			}
+		}
+		guardParts := make([]string, 0, len(priorGuards)+1)
+		for _, pg := range priorGuards {
+			guardParts = append(guardParts, "!("+pg+")")
+		}
+		guardParts = append(guardParts, armCond)
+		armGuard := strings.Join(guardParts, " && ")
+		priorGuards = append(priorGuards, armCond)
+
+		branches = append(branches, branch{directive: directive, target: target, guard: armGuard, body: arm.Body})
 	}
 
 	for _, br := range branches {
@@ -8629,9 +8910,11 @@ func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
 
 		gen.indent++
 		gen.enterScope()
+		gen.whenGuards = append(gen.whenGuards, br.guard)
 		if br.body != nil {
 			gen.generateNodeInternal(br.body, false)
 		}
+		gen.whenGuards = gen.whenGuards[:len(gen.whenGuards)-1]
 		if cleanup := gen.exitScope(); cleanup != "" {
 			gen.output.WriteString(cleanup)
 		}
@@ -8648,7 +8931,13 @@ func (gen *CodeGenerator) generateWhenStatement(node *ahoy.ASTNode) {
 
 		gen.indent++
 		gen.enterScope()
+		elseParts := make([]string, 0, len(priorGuards))
+		for _, pg := range priorGuards {
+			elseParts = append(elseParts, "!("+pg+")")
+		}
+		gen.whenGuards = append(gen.whenGuards, strings.Join(elseParts, " && "))
 		gen.generateNodeInternal(elseBody, false)
+		gen.whenGuards = gen.whenGuards[:len(gen.whenGuards)-1]
 		if cleanup := gen.exitScope(); cleanup != "" {
 			gen.output.WriteString(cleanup)
 		}
@@ -10392,6 +10681,8 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 					gen.writeRawFnWrapOpen(gen.resolveAhoyAlias(returnTypes[i]))
 					gen.generateNode(child)
 					gen.writeRawFnWrapClose()
+				} else if hasReturnTypes && i < len(returnTypes) {
+					gen.generateCoercedNode(child, gen.mapType(returnTypes[i]))
 				} else {
 					gen.generateNode(child)
 				}
@@ -10448,7 +10739,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 					gen.output.WriteString(")")
 				}
 			} else {
-				gen.generateNode(node.Children[0])
+				gen.generateCoercedNode(node.Children[0], gen.currentFunctionReturnType)
 			}
 		} else if len(node.Children) == 1 && node.Children[0].Type == ahoy.NODE_IDENTIFIER &&
 			gen.varAllocClass[node.Children[0].Value] == AllocArena {
@@ -10476,7 +10767,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 				gen.generateNode(node.Children[0])
 			}
 		} else if len(node.Children) == 1 && gen.fnReturnType() == "" && !gen.returnTypeCanHoldString() && gen.isPointerValuedType(gen.currentAhoyReturnType()) && node.Children[0].Type == ahoy.NODE_ARRAY_ACCESS {
-			gen.generateNodeAsIntPtr(node.Children[0])
+			gen.generateCoercedNode(node.Children[0], gen.currentFunctionReturnType)
 		} else if len(node.Children) == 1 && gen.currentFunctionReturnType == "char" {
 			gen.generateCharSlot(node.Children[0])
 		} else if len(node.Children) == 1 && gen.fnReturnType() != "" && isZeroFnNode(node.Children[0]) {
@@ -10502,7 +10793,7 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 				gen.output.WriteString(sym)
 				gen.output.WriteString(")")
 			} else {
-				gen.generateNode(node.Children[0])
+				gen.generateCoercedNode(node.Children[0], gen.currentFunctionReturnType)
 			}
 		} else if len(node.Children) == 1 && gen.returnTypeCanHoldString() &&
 			gen.isStringExpr(node.Children[0]) &&
@@ -10516,21 +10807,152 @@ func (gen *CodeGenerator) generateReturnStatement(node *ahoy.ASTNode) {
 			gen.generateNode(node.Children[0])
 			gen.output.WriteString(")")
 		} else {
-			gen.generateNode(node.Children[0])
+			gen.generateCoercedNode(node.Children[0], gen.currentFunctionReturnType)
 		}
 	}
 	gen.output.WriteString(";\n")
 }
 
-func (gen *CodeGenerator) generateAssertStatement(node *ahoy.ASTNode) {
-	// Generate assert as C assert macro
-	gen.includes["assert.h"] = true
-	gen.writeIndent()
-	gen.output.WriteString("assert(")
-	if len(node.Children) > 0 {
-		gen.generateNode(node.Children[0])
+// assertCompareOp reports whether op is a comparison whose two operands are
+// worth printing when an assertion fails.
+func assertCompareOp(op string) bool {
+	switch op {
+	case "is", "<", ">", "<=", ">=":
+		return true
 	}
-	gen.output.WriteString(");\n")
+	return false
+}
+
+// assertOperandKind classifies a scalar operand for the assert-failure helper
+// that can print both values. Anything else (containers, null, unknown)
+// returns "" and the text-only helper is used.
+func (gen *CodeGenerator) assertOperandKind(node *ahoy.ASTNode) string {
+	t := strings.TrimPrefix(strings.TrimSpace(gen.inferType(node)), "own ")
+	switch t {
+	case "int", "i8", "i16", "i32", "i64", "char", "bool":
+		return "int"
+	case "u8", "u16", "u32", "u64":
+		return "uint"
+	case "float", "f32":
+		return "float"
+	case "string", "error", "raw_string":
+		return "str"
+	}
+	return ""
+}
+
+func (gen *CodeGenerator) generateAssertStatement(node *ahoy.ASTNode) {
+	if len(node.Children) == 0 {
+		return
+	}
+	cond := node.Children[0]
+	file := node.File
+	if file == "" {
+		file = gen.currentFile
+	}
+	line := node.Line
+	if line <= 0 {
+		line = firstPositiveLine(cond)
+	}
+	prefix := strconv.Quote(node.SourceText) + ", " +
+		strconv.Quote(gen.displaySourcePath(file)) + ", " +
+		strconv.Itoa(line) + ", " +
+		strconv.Quote(gen.currentAhoyFunction)
+
+	// `assert a is b` / comparisons print both operands through a helper that
+	// knows their C type. `a is not b` parses as `not (a is b)`: unwrap that
+	// so the operands are still shown.
+	cmp := cond
+	if cmp != nil && cmp.Type == ahoy.NODE_UNARY_OP && cmp.Value == "not" && len(cmp.Children) == 1 {
+		if inner := cmp.Children[0]; inner != nil && inner.Type == ahoy.NODE_BINARY_OP {
+			cmp = inner
+		}
+	}
+	kindL, kindR := "", ""
+	if cmp != nil && cmp.Type == ahoy.NODE_BINARY_OP && len(cmp.Children) == 2 && assertCompareOp(cmp.Value) {
+		kindL = gen.assertOperandKind(cmp.Children[0])
+		kindR = gen.assertOperandKind(cmp.Children[1])
+	}
+
+	gen.includes["stdio.h"] = true
+	gen.writeIndent()
+	gen.output.WriteString("if (!(")
+	gen.generateNode(cond)
+	gen.output.WriteString(")) { ")
+	if kindL != "" && kindL == kindR {
+		cast := ""
+		switch kindL {
+		case "int":
+			cast = "(long long)"
+		case "uint":
+			cast = "(unsigned long long)"
+		case "float":
+			cast = "(double)"
+		}
+		gen.output.WriteString("ahoy_assert_fail_" + kindL + "(" + prefix + ", " + cast + "(")
+		gen.generateNode(cmp.Children[0])
+		gen.output.WriteString("), " + cast + "(")
+		gen.generateNode(cmp.Children[1])
+		gen.output.WriteString("));")
+	} else {
+		gen.output.WriteString("ahoy_assert_fail(" + prefix + ");")
+	}
+	gen.output.WriteString(" }\n")
+}
+
+// generateDbgCall emits dbg(x): evaluate x once, log "file:line: expr = value"
+// to stderr, and yield the value. In -release builds only the value is emitted.
+func (gen *CodeGenerator) generateDbgCall(node *ahoy.ASTNode) {
+	arg := node.Children[0]
+	if releaseCodegen {
+		gen.output.WriteString("(")
+		gen.generateNode(arg)
+		gen.output.WriteString(")")
+		return
+	}
+	t := gen.inferType(arg)
+	cType := gen.mapType(t)
+	if cType == "" {
+		cType = "intptr_t"
+	}
+	id := gen.varCounter
+	gen.varCounter++
+	v := "_dbg" + strconv.Itoa(id)
+	file := node.File
+	if file == "" {
+		file = gen.currentFile
+	}
+	line := node.Line
+	if line <= 0 {
+		line = firstPositiveLine(arg)
+	}
+	label := node.SourceText
+	if label == "" {
+		label = t
+	}
+	gen.includes["stdio.h"] = true
+	gen.output.WriteString("({ " + cType + " " + v + " = (")
+	gen.generateNode(arg)
+	gen.output.WriteString("); fprintf(stderr, \"%s:%d: %s = \", " +
+		strconv.Quote(gen.displaySourcePath(file)) + ", " + strconv.Itoa(line) + ", " +
+		strconv.Quote(label) + "); ")
+	switch t {
+	case "int", "i8", "i16", "i32", "i64":
+		gen.output.WriteString("fprintf(stderr, \"%lld\\n\", (long long)" + v + "); ")
+	case "u8", "u16", "u32", "u64":
+		gen.output.WriteString("fprintf(stderr, \"%llu\\n\", (unsigned long long)" + v + "); ")
+	case "float", "f32":
+		gen.output.WriteString("fprintf(stderr, \"%g\\n\", (double)" + v + "); ")
+	case "string", "error", "raw_string":
+		gen.output.WriteString("fprintf(stderr, \"%s\\n\", " + v + " ? " + v + " : \"(null)\"); ")
+	case "bool":
+		gen.output.WriteString("fprintf(stderr, \"%s\\n\", " + v + " ? \"true\" : \"false\"); ")
+	case "char":
+		gen.output.WriteString("fprintf(stderr, \"%c\\n\", (int)" + v + "); ")
+	default:
+		gen.output.WriteString("fprintf(stderr, \"<%s>\\n\", " + strconv.Quote(t) + "); ")
+	}
+	gen.output.WriteString(v + "; })")
 }
 
 func (gen *CodeGenerator) generateDeferStatement(node *ahoy.ASTNode) {
@@ -11289,12 +11711,17 @@ func (gen *CodeGenerator) stringReturnOwnedLocally(name string) bool {
 func (gen *CodeGenerator) returnTypeCanHoldString() bool {
 	t := gen.currentFunctionReturnType
 	switch t {
-	case "", "void", "int", "float", "double", "bool", "char":
+	case "", "void", "int", "float", "double", "bool", "char",
+		"intptr_t", "uintptr_t", "size_t", "ssize_t", "ptrdiff_t", "long",
+		"unsigned long", "long long", "unsigned long long",
+		"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t":
 		return false
 	}
 	if types, ok := gen.functionReturnTypes[gen.currentFunction]; ok && len(types) == 1 {
 		switch types[0] {
-		case "int", "float", "double", "bool", "char":
+		case "int", "float", "double", "bool", "char",
+			"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
+			"intptr_t", "uintptr_t", "size_t", "ssize_t", "ptrdiff_t":
 			return false
 		}
 	}
@@ -12955,6 +13382,14 @@ func (gen *CodeGenerator) hoistCallArguments(args []*ahoy.ASTNode) ([]*ahoy.ASTN
 
 func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 	gen.crashLocDirty = true
+	if node.Value == "dbg" && len(node.Children) == 1 {
+		gen.generateDbgCall(node)
+		return
+	}
+	if node.Value == "test_seed" && len(node.Children) == 0 {
+		gen.output.WriteString("ahoy_test_seed()")
+		return
+	}
 	// Frame boundary: ahoy_frame_next() is called once per frame from
 	// engine_update_frame. In frame-bump mode this is the single point
 	// that reclaims all per-frame temporary allocations.
@@ -14200,8 +14635,20 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 				gen.generateNode(node.Children[0])
 				gen.output.WriteString(" ? \"true\" : \"false\")")
 			default:
-				// Already a string or unknown - just pass through
-				gen.generateNode(node.Children[0])
+				// Pointer or integer-backed raw pointer: cast through
+				// intptr_t so modern C compilers accept char* conversions.
+				at := cgNormalizeCastType(argType)
+				if at == "string" || at == "error" || at == "raw_string" || at == "char*" || at == "const char*" || at == "" {
+					gen.generateNode(node.Children[0])
+				} else if cgIsPointerLikeType(at) {
+					gen.output.WriteString("((char*)(")
+					gen.generateNode(node.Children[0])
+					gen.output.WriteString("))")
+				} else {
+					gen.output.WriteString("((char*)(intptr_t)(")
+					gen.generateNode(node.Children[0])
+					gen.output.WriteString("))")
+				}
 			}
 		}
 
@@ -14320,11 +14767,16 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 		gen.output.WriteString("ahoy_std_")
 		gen.output.WriteString(node.Value)
 		gen.output.WriteString("(")
+		helperParams := stdlibHelperCParams(node.Value)
 		for i, child := range node.Children {
 			if i > 0 {
 				gen.output.WriteString(", ")
 			}
-			gen.generateNode(child)
+			if i < len(helperParams) {
+				gen.generateCoercedNode(child, helperParams[i])
+			} else {
+				gen.generateNode(child)
+			}
 		}
 		gen.output.WriteString(")")
 
@@ -14511,7 +14963,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 								gen.output.WriteString("(intptr_t)")
 							}
 						}
-						gen.generateMaybeCharArg(argNode, paramTypes, i, hasParamInfo, node.Value)
+						gen.generateCallArgCoerced(argNode, gen.callArgTargetCType(i, paramTypes, hasParamInfo, nil, false), paramTypes, i, hasParamInfo, node.Value)
 					} else if positionalIndex < len(positionalArgs) {
 						// Use positional argument
 						argNode := positionalArgs[positionalIndex]
@@ -14551,7 +15003,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 								gen.output.WriteString("(intptr_t)")
 							}
 						}
-						gen.generateMaybeCharArg(argNode, paramTypes, i, hasParamInfo, node.Value)
+						gen.generateCallArgCoerced(argNode, gen.callArgTargetCType(i, paramTypes, hasParamInfo, nil, false), paramTypes, i, hasParamInfo, node.Value)
 					} else {
 						// Parameter not provided - use default value
 						paramDefaults, hasDefaults := gen.functionParamDefaults[node.Value]
@@ -14606,7 +15058,8 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 				}
 
 				// Check if C function parameter is void* or const void* - add & for non-pointer arguments
-				if hasCParamInfo && i < len(cParamTypes) {
+				addedAddr := false
+				if hasCParamInfo && i < len(cParamTypes) && node.Value != "free" {
 					paramType := cParamTypes[i]
 					if paramType == "void *" || paramType == "const void *" ||
 						paramType == "void*" || paramType == "const void*" {
@@ -14619,8 +15072,10 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 							!strings.HasPrefix(argType, "array[") && argType != "dict" &&
 							!strings.HasPrefix(argType, "dict[") && argType != "HashMap*" &&
 							!strings.HasPrefix(argType, "buffer[") &&
-							argType != "AhoyArray*" && argType != "string" && argType != "char*" {
+							argType != "AhoyArray*" && argType != "string" && argType != "char*" &&
+							argType != "intptr_t" && argType != "uintptr_t" && argType != "any" {
 							gen.output.WriteString("&")
+							addedAddr = true
 						}
 					}
 				}
@@ -14726,7 +15181,14 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 					}
 				}
 
-				gen.generateMaybeCharArg(arg, paramTypes, i, hasParamInfo, node.Value)
+				argTarget := gen.callArgTargetCType(i, paramTypes, hasParamInfo, cParamTypes, hasCParamInfo)
+				if addedAddr {
+					argTarget = ""
+				}
+				if node.Value == "free" && i == 0 && argTarget == "" {
+					argTarget = "void*"
+				}
+				gen.generateCallArgCoerced(arg, argTarget, paramTypes, i, hasParamInfo, node.Value)
 			}
 
 			// Positional calls may omit trailing parameters that have default
@@ -14740,7 +15202,7 @@ func (gen *CodeGenerator) generateCall(node *ahoy.ASTNode) {
 						gen.output.WriteString(", ")
 					}
 					if i < len(paramDefaults) && paramDefaults[i] != nil {
-						gen.generateMaybeCharArg(paramDefaults[i], paramTypes, i, true, node.Value)
+						gen.generateCallArgCoerced(paramDefaults[i], gen.callArgTargetCType(i, paramTypes, true, nil, false), paramTypes, i, true, node.Value)
 					} else {
 						gen.output.WriteString("0 /* missing arg */")
 					}
@@ -15042,19 +15504,40 @@ func (gen *CodeGenerator) printHelperName(arg *ahoy.ASTNode) string {
 
 func (gen *CodeGenerator) generateBinaryOp(node *ahoy.ASTNode) {
 	if checkedArithmetic && len(node.Children) >= 2 {
-		if helper := checkedArithHelperForType(gen.inferType(node), node.Value); helper != "" {
-			cType := gen.mapType(gen.inferType(node))
+		typeName := gen.inferType(node)
+		if helper := checkedArithHelperForType(typeName, node.Value); helper != "" {
+			cType := gen.mapType(typeName)
 			if cType == "" {
 				cType = "int"
 			}
 			a := gen.varCounter
 			b := a + 1
-			gen.varCounter += 2
+			r := a + 2
+			gen.varCounter += 3
+			file := node.File
+			if file == "" {
+				file = gen.currentFile
+			}
+			line := node.Line
+			if line <= 0 {
+				line = firstPositiveLine(node)
+			}
+			isUnsigned := 0
+			if strings.HasPrefix(typeName, "u") {
+				isUnsigned = 1
+			}
+			// Give the runtime helper the source location and operands so its
+			// failure message names them, then clear the context so an
+			// explicit checked_* builtin failure cannot reuse stale facts.
 			gen.output.WriteString("({ " + cType + " _ca" + strconv.Itoa(a) + " = (")
 			gen.generateNode(node.Children[0])
 			gen.output.WriteString("); " + cType + " _cb" + strconv.Itoa(b) + " = (")
 			gen.generateNode(node.Children[1])
-			gen.output.WriteString("); " + helper + "(_ca" + strconv.Itoa(a) + ", _cb" + strconv.Itoa(b) + "); })")
+			gen.output.WriteString("); " + cType + " _cr" + strconv.Itoa(r) + "; ")
+			gen.output.WriteString("ahoy_arith_ctx(" + strconv.Quote(gen.displaySourcePath(file)) + ", " + strconv.Itoa(line) + ", (long long)_ca" + strconv.Itoa(a) + ", (long long)_cb" + strconv.Itoa(b) + ", " + strconv.Itoa(isUnsigned) + "); ")
+			gen.output.WriteString("_cr" + strconv.Itoa(r) + " = " + helper + "(_ca" + strconv.Itoa(a) + ", _cb" + strconv.Itoa(b) + "); ")
+			gen.output.WriteString("ahoy_arith_ctx(\"\", 0, 0, 0, 0); ")
+			gen.output.WriteString("_cr" + strconv.Itoa(r) + "; })")
 			return
 		}
 	}
@@ -15588,14 +16071,38 @@ func (gen *CodeGenerator) evaluateConstantExpression(node *ahoy.ASTNode) (interf
 
 func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 	constName := node.Value
+	whenGuard := gen.currentWhenGuard()
+	getterKey := constName
 
-	// Check if constant already declared
+	// Check if constant already declared. Mutually exclusive `#if` arms may
+	// declare the same name with different guards: emit each under its own
+	// guard (C preprocessor keeps exactly one) instead of rejecting them.
 	if gen.declaredConstants[constName] {
-		fmt.Printf("\n❌ Error at line %d: Cannot redeclare constant '%s'\n", node.Line, constName)
-		fmt.Printf("   Constants cannot be reassigned or redeclared.\n")
-		fmt.Printf("   '%s' was already declared earlier in the code.\n\n", constName)
-		gen.hasError = true
-		return
+		prevGuard := gen.declaredConstantGuard[constName]
+		duplicate := whenGuard == "" || prevGuard == "" || prevGuard == whenGuard
+		if !duplicate {
+			if gen.constantGuardVariants[constName] == nil {
+				gen.constantGuardVariants[constName] = map[string]bool{prevGuard: true}
+			}
+			if gen.constantGuardVariants[constName][whenGuard] {
+				duplicate = true
+			} else {
+				gen.constantGuardVariants[constName][whenGuard] = true
+				getterKey = constName + "\x00" + whenGuard
+			}
+		}
+		if duplicate {
+			fmt.Printf("\n❌ Error at line %d: Cannot redeclare constant '%s'\n", node.Line, constName)
+			fmt.Printf("   Constants cannot be reassigned or redeclared.\n")
+			fmt.Printf("   '%s' was already declared earlier in the code.\n\n", constName)
+			gen.hasError = true
+			return
+		}
+	} else {
+		gen.declaredConstantGuard[constName] = whenGuard
+		if whenGuard != "" {
+			gen.constantGuardVariants[constName] = map[string]bool{whenGuard: true}
+		}
 	}
 
 	// Mark constant as declared
@@ -15635,13 +16142,14 @@ func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 
 		// For hot reload: generate getter function instead of const global
 		// Store the constant info for later generation
-		gen.recordConstantGetterOrder(constName)
-		gen.globalConstantGetters[constName] = ConstantInfo{
+		gen.recordConstantGetterOrder(getterKey)
+		gen.globalConstantGetters[getterKey] = ConstantInfo{
 			Name:       constName,
 			CType:      constType,
 			AhoyType:   ahoyType,
 			IsComputed: canCompute,
 			Value:      computedValue,
+			WhenGuard:  whenGuard,
 		}
 
 		// Capture the initialization expression
@@ -15652,9 +16160,9 @@ func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 		}
 		initExpr := gen.output.String()
 
-		info := gen.globalConstantGetters[constName]
+		info := gen.globalConstantGetters[getterKey]
 		info.InitValue = initExpr
-		gen.globalConstantGetters[constName] = info
+		gen.globalConstantGetters[getterKey] = info
 
 		gen.output = savedOutput
 	} else if gen.currentFunction == "main" || gen.currentFunction == "ahoy_main" {
@@ -15667,13 +16175,14 @@ func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 			savedOutput := gen.output
 			gen.output = &strings.Builder{}
 
-			gen.recordConstantGetterOrder(constName)
-			gen.globalConstantGetters[constName] = ConstantInfo{
+			gen.recordConstantGetterOrder(getterKey)
+			gen.globalConstantGetters[getterKey] = ConstantInfo{
 				Name:       constName,
 				CType:      constType,
 				AhoyType:   ahoyType,
 				IsComputed: canCompute,
 				Value:      computedValue,
+				WhenGuard:  whenGuard,
 			}
 
 			// Capture the initialization expression
@@ -15684,9 +16193,9 @@ func (gen *CodeGenerator) generateConstant(node *ahoy.ASTNode) {
 			}
 			initExpr := gen.output.String()
 
-			info := gen.globalConstantGetters[constName]
+			info := gen.globalConstantGetters[getterKey]
 			info.InitValue = initExpr
-			gen.globalConstantGetters[constName] = info
+			gen.globalConstantGetters[getterKey] = info
 
 			gen.output = savedOutput
 		} else {
@@ -17709,9 +18218,13 @@ func (gen *CodeGenerator) generateStructCallbackCall(object *ahoy.ASTNode, field
 	gen.output.WriteString(".")
 	gen.output.WriteString(fieldName)
 	gen.output.WriteString(".env")
-	for _, arg := range args.Children {
+	for i, arg := range args.Children {
 		gen.output.WriteString(", ")
-		gen.generateNode(arg)
+		if i < len(params) {
+			gen.generateCoercedNode(arg, gen.mapType(params[i]))
+		} else {
+			gen.generateNode(arg)
+		}
 	}
 	gen.output.WriteString(")")
 }
@@ -17731,20 +18244,32 @@ func (gen *CodeGenerator) emitCCallbackArg(arg *ahoy.ASTNode, cType string) bool
 	if cType != "" {
 		castOpen = "((" + strings.TrimSpace(cType) + ")"
 	}
+	emitNamed := func(name string) bool {
+		if !gen.userFunctions[name] {
+			return false
+		}
+		if name == "main" {
+			name = "ahoy_main"
+		}
+		if castOpen != "" {
+			gen.output.WriteString(castOpen)
+		}
+		gen.output.WriteString(name)
+		if castOpen != "" {
+			gen.output.WriteString(")")
+		}
+		return true
+	}
 	if arg.Type == ahoy.NODE_UNARY_OP && arg.Value == "&" && len(arg.Children) == 1 &&
 		arg.Children[0].Type == ahoy.NODE_IDENTIFIER {
-		name := arg.Children[0].Value
-		if gen.userFunctions[name] {
-			if name == "main" {
-				name = "ahoy_main"
-			}
-			if castOpen != "" {
-				gen.output.WriteString(castOpen)
-			}
-			gen.output.WriteString(name)
-			if castOpen != "" {
-				gen.output.WriteString(")")
-			}
+		if emitNamed(arg.Children[0].Value) {
+			return true
+		}
+	}
+	// Converted C passes bare comparator names (qsort(..., cmp_item)); the
+	// function decays to its C pointer, cast to the expected callback type.
+	if arg.Type == ahoy.NODE_IDENTIFIER {
+		if emitNamed(arg.Value) {
 			return true
 		}
 	}
@@ -17801,7 +18326,11 @@ func (gen *CodeGenerator) generateCallbackTypedefCall(node *ahoy.ASTNode, td *ah
 		if i > 0 {
 			gen.output.WriteString(", ")
 		}
-		gen.generateNode(arg)
+		if td != nil && i < len(td.Parameters) {
+			gen.generateCoercedNode(arg, cgNormalizeCastType(td.Parameters[i].Type))
+		} else {
+			gen.generateNode(arg)
+		}
 	}
 	gen.output.WriteString(")")
 }
@@ -17851,9 +18380,13 @@ func (gen *CodeGenerator) generateIndirectCall(node *ahoy.ASTNode, funcType stri
 	gen.output.WriteString(".fn)(")
 	gen.output.WriteString(node.Value)
 	gen.output.WriteString(".env")
-	for _, arg := range node.Children {
+	for i, arg := range node.Children {
 		gen.output.WriteString(", ")
-		gen.generateNode(arg)
+		if i < len(params) {
+			gen.generateCoercedNode(arg, gen.mapType(params[i]))
+		} else {
+			gen.generateNode(arg)
+		}
 	}
 	gen.output.WriteString(")")
 }
@@ -20131,7 +20664,7 @@ func (gen *CodeGenerator) generateChainedArrayAssignment(node *ahoy.ASTNode) {
 	gen.generateNodeAsIntPtr(innerAccess)
 	gen.output.WriteString(")->data[")
 	gen.generateNode(outerIndex)
-	gen.output.WriteString("] = (void*)(intptr_t)")
+	gen.output.WriteString("] = (intptr_t)")
 	gen.generateNode(valueNode)
 	gen.output.WriteString(";\n")
 }
@@ -20456,7 +20989,271 @@ func (gen *CodeGenerator) generateDictLiteral(node *ahoy.ASTNode) {
 	gen.output.WriteString("; })")
 }
 
+// ---------------------------------------------------------------------------
+// C type coercion helpers for GCC 14+/Clang pointer/integer diagnostics.
+// Generated C stores raw pointers in intptr_t slots and maps C `void*` to
+// Ahoy `intptr_t`, so pointer<->integer conversions are intentional. C's
+// implicit conversion rules no longer tolerate them as warnings on modern
+// compilers, so explicit casts are emitted at the boundaries.
+
+// stdlibHelperCParams returns the C parameter types of the ahoy_std_* gen
+// helpers that take raw pointer handles, for explicit cast insertion.
+func stdlibHelperCParams(name string) []string {
+	switch name {
+	case "ptr_u8_at", "ptr_i32_at", "ptr_f32_at", "ptr_i16_at", "ptr_u16_at",
+		"ptr_u32_at", "ptr_i64_at", "ptr_u64_at", "ptr_f64_at", "ptr_str_at":
+		return []string{"intptr_t", "int"}
+	case "ptr_set_u8", "ptr_set_i32", "ptr_set_i16", "ptr_set_u16", "ptr_set_u32":
+		return []string{"intptr_t", "int", "int"}
+	case "ptr_set_f32":
+		return []string{"intptr_t", "int", "float"}
+	case "ptr_set_f64":
+		return []string{"intptr_t", "int", "double"}
+	case "ptr_set_i64":
+		return []string{"intptr_t", "int", "long long"}
+	case "ptr_set_u64":
+		return []string{"intptr_t", "int", "unsigned long long"}
+	case "arena_alloc":
+		return []string{"int", "int"}
+	case "arena_calloc":
+		return []string{"int", "int", "int"}
+	case "arena_realloc":
+		return []string{"int", "intptr_t", "int", "int"}
+	case "arena_reset", "arena_destroy", "arena_high_water":
+		return []string{"int"}
+	case "arena_rewind":
+		return []string{"int", "int"}
+	case "scene_alloc":
+		return []string{"int"}
+	case "scene_calloc":
+		return []string{"int", "int"}
+	}
+	return nil
+}
+
+func cgNormalizeCastType(t string) string {
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return ""
+	}
+	for _, q := range []string{
+		"*__restrict__", "*__restrict", "*restrict",
+		"* const", "* volatile", "*const", "*volatile",
+	} {
+		t = strings.ReplaceAll(t, q, "*")
+	}
+	fields := strings.Fields(t)
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		switch f {
+		case "const", "volatile", "restrict", "__restrict", "__restrict__", "__const", "__const__":
+			continue
+		}
+		out = append(out, f)
+	}
+	t = strings.Join(out, " ")
+	t = strings.ReplaceAll(t, " *", "*")
+	t = strings.ReplaceAll(t, "* ", "*")
+	return strings.TrimSpace(t)
+}
+
+// cgIsPointerLikeType reports whether a mapped C type or an Ahoy type
+// spelling denotes a pointer value (including strings and containers).
+func cgIsPointerLikeType(t string) bool {
+	t = cgNormalizeCastType(t)
+	if t == "" {
+		return false
+	}
+	if strings.HasSuffix(t, "*") {
+		return true
+	}
+	switch t {
+	case "string", "error", "raw_string", "array", "dict":
+		return true
+	}
+	for _, pre := range []string{"array[", "dict[", "dict<", "buffer[", "view["} {
+		if strings.HasPrefix(t, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// cgIsIntegerCType reports whether a C type spelling is an integer type.
+func cgIsIntegerCType(t string) bool {
+	t = cgNormalizeCastType(t)
+	if t == "" || strings.ContainsAny(t, "*[(") {
+		return false
+	}
+	for _, f := range strings.Fields(t) {
+		switch f {
+		case "int", "unsigned", "signed", "long", "short", "char", "bool", "_Bool",
+			"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t",
+			"int64_t", "uint64_t", "intptr_t", "uintptr_t",
+			"size_t", "ssize_t", "ptrdiff_t":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// cgCoercionWrappers returns text to place around an expression to convert
+// srcType to dstCType, or empty strings when no cast is needed.
+func cgCoercionWrappers(dstCType, srcType string, viaIntPtr bool) (string, string) {
+	dst := cgNormalizeCastType(dstCType)
+	if dst == "" || dst == "void" {
+		return "", ""
+	}
+	src := cgNormalizeCastType(srcType)
+	dstPtr := cgIsPointerLikeType(dst)
+	srcPtr := cgIsPointerLikeType(src)
+	if dstPtr {
+		if srcPtr && !viaIntPtr {
+			if dst == "void*" {
+				return "", ""
+			}
+			if dst == "char*" && (src == "string" || src == "char*" || src == "error" || src == "raw_string") {
+				return "", ""
+			}
+			if dst == "AhoyArray*" && (src == "array" || strings.HasPrefix(src, "array[")) {
+				return "", ""
+			}
+			if dst == "HashMap*" && (src == "dict" || strings.HasPrefix(src, "dict[") || strings.HasPrefix(src, "dict<")) {
+				return "", ""
+			}
+			return "((" + dst + ")(", "))"
+		}
+		if srcPtr {
+			return "((" + dst + ")(intptr_t)(", "))"
+		}
+		return "((" + dst + ")(intptr_t)(", "))"
+	}
+	if cgIsIntegerCType(dst) && srcPtr {
+		if dst == "intptr_t" {
+			return "((intptr_t)(", "))"
+		}
+		return "((" + dst + ")(intptr_t)(", "))"
+	}
+	return "", ""
+}
+
+// generateCoercedNode emits node cast to dstCType when pointer/int
+// conversion needs an explicit cast.
+// cgSourceType improves inferType for C-library calls whose prototypes were
+// not imported: malloc and friends return pointers even when the header is
+// unavailable, so assignments to intptr_t still need an explicit cast.
+func (gen *CodeGenerator) cgSourceType(node *ahoy.ASTNode) string {
+	t := gen.inferType(node)
+	if node != nil && node.Type == ahoy.NODE_BINARY_OP && (node.Value == "+" || node.Value == "-") && !cgIsPointerLikeType(t) && len(node.Children) >= 2 {
+		lt := gen.cgSourceType(node.Children[0])
+		rt := gen.cgSourceType(node.Children[1])
+		if cgIsPointerLikeType(cgNormalizeCastType(lt)) {
+			return lt
+		}
+		if cgIsPointerLikeType(cgNormalizeCastType(rt)) {
+			return rt
+		}
+	}
+	if node != nil && node.Type == ahoy.NODE_TERNARY && !cgIsPointerLikeType(t) && len(node.Children) >= 3 {
+		tt := gen.cgSourceType(node.Children[1])
+		ft := gen.cgSourceType(node.Children[2])
+		if cgIsPointerLikeType(cgNormalizeCastType(tt)) {
+			return tt
+		}
+		if cgIsPointerLikeType(cgNormalizeCastType(ft)) {
+			return ft
+		}
+	}
+	if node != nil && node.Type == ahoy.NODE_CALL && !cgIsPointerLikeType(t) {
+		switch node.Value {
+		case "malloc", "calloc", "realloc", "alloca", "aligned_alloc", "valloc",
+			"strdup", "strndup", "fopen", "fmemopen", "fdopen", "freopen", "tmpfile",
+			"opendir", "getenv", "realpath", "getcwd",
+			"strchr", "strrchr", "strstr", "strtok", "strtok_r",
+			"strcpy", "strncpy", "strcat", "strncat", "stpcpy", "stpncpy",
+			"memcpy", "memmove", "memset", "memchr", "fgets", "gets":
+			return "void*"
+		}
+	}
+	return t
+}
+
+func (gen *CodeGenerator) generateCoercedNode(node *ahoy.ASTNode, dstCType string) {
+	if node == nil {
+		return
+	}
+	slotRead := node.Type == ahoy.NODE_ARRAY_ACCESS || node.Type == ahoy.NODE_DICT_ACCESS
+	pre, suf := cgCoercionWrappers(dstCType, gen.cgSourceType(node), slotRead)
+	dst := cgNormalizeCastType(dstCType)
+	slotPtr := (cgIsPointerLikeType(dst) || dst == "intptr_t" || dst == "uintptr_t") && node.Type == ahoy.NODE_ARRAY_ACCESS
+	if pre == "" {
+		if slotPtr {
+			gen.generateNodeAsIntPtr(node)
+		} else {
+			gen.generateNode(node)
+		}
+		return
+	}
+	gen.output.WriteString(pre)
+	if slotPtr {
+		gen.generateNodeAsIntPtr(node)
+	} else {
+		gen.generateNode(node)
+	}
+	gen.output.WriteString(suf)
+}
+
+// callArgTargetCType resolves the C type a call argument's parameter expects.
+func (gen *CodeGenerator) callArgTargetCType(i int, paramTypes []string, hasParamInfo bool, cParamTypes []string, hasCParamInfo bool) string {
+	if hasCParamInfo && i < len(cParamTypes) {
+		return cgNormalizeCastType(cParamTypes[i])
+	}
+	if hasParamInfo && i < len(paramTypes) {
+		pt := strings.TrimSpace(paramTypes[i])
+		if pt == "" {
+			return ""
+		}
+		pt = gen.resolveAhoyAlias(pt)
+		if cgNormalizeCastType(pt) == "char" {
+			return ""
+		}
+		return gen.mapType(pt)
+	}
+	return ""
+}
+
+// generateCallArgCoerced emits a call argument wrapped with the explicit cast
+// its parameter type requires.
+func (gen *CodeGenerator) generateCallArgCoerced(arg *ahoy.ASTNode, dstCType string, paramTypes []string, i int, hasParamInfo bool, callee string) {
+	if arg == nil {
+		return
+	}
+	if dstCType == "" {
+		gen.generateMaybeCharArg(arg, paramTypes, i, hasParamInfo, callee)
+		return
+	}
+	slotRead := arg.Type == ahoy.NODE_ARRAY_ACCESS || arg.Type == ahoy.NODE_DICT_ACCESS
+	pre, suf := cgCoercionWrappers(dstCType, gen.cgSourceType(arg), slotRead)
+	if pre == "" {
+		gen.generateMaybeCharArg(arg, paramTypes, i, hasParamInfo, callee)
+		return
+	}
+	dst := cgNormalizeCastType(dstCType)
+	slotPtr := (cgIsPointerLikeType(dst) || dst == "intptr_t" || dst == "uintptr_t") && arg.Type == ahoy.NODE_ARRAY_ACCESS
+	gen.output.WriteString(pre)
+	if slotPtr {
+		gen.slotReadAsIntPtr++
+		gen.generateMaybeCharArg(arg, paramTypes, i, hasParamInfo, callee)
+		gen.slotReadAsIntPtr--
+	} else {
+		gen.generateMaybeCharArg(arg, paramTypes, i, hasParamInfo, callee)
+	}
+	gen.output.WriteString(suf)
+}
+
 func (gen *CodeGenerator) mapType(langType string) string {
+	langType = strings.TrimSpace(langType)
 	// Phase 3: `own T` is T for codegen (ownership is checker-only).
 	if len(langType) > 4 && langType[:4] == "own " {
 		return gen.mapType(langType[4:])
@@ -20582,7 +21379,7 @@ func (gen *CodeGenerator) mapType(langType string) string {
 
 	// Check for pointer types (e.g., "int*") but not already mapped types like "char*"
 	if strings.HasSuffix(langType, "*") {
-		baseType := strings.TrimSuffix(langType, "*")
+		baseType := strings.TrimSpace(strings.TrimSuffix(langType, "*"))
 		// Recursively map the base type
 		mappedBase := gen.mapType(baseType)
 		return mappedBase + "*"
@@ -20696,6 +21493,13 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 		// len()/length() produce a pointer-sized runtime count.
 		if (node.Value == "len" || node.Value == "length") && len(node.Children) > 0 {
 			return "size_t"
+		}
+		// dbg(x) yields x's type; test_seed() is an int.
+		if node.Value == "dbg" && len(node.Children) > 0 {
+			return gen.inferType(node.Children[0])
+		}
+		if node.Value == "test_seed" {
+			return "int"
 		}
 		// A variable holding a function value returns that value's declared
 		// result type. Without this, `f: fn|string|->string = g.greet` and
@@ -23562,7 +24366,7 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	release.WriteString(cStructName)
 	release.WriteString("* p) { if (p == NULL) return; ")
 	switch cStructName {
-	case "NodeTile", "NodeLight", "NodeAnim", "NodeFx", "NodeSwarm", "NodeBreak":
+	case "NodeTile", "NodeLight", "NodeAnim", "NodeFx", "NodeSwarm", "NodeBreak", "NodeDeform":
 		// Kinds that do not own this component point at a process-lifetime
 		// shared default. Never return that shell to the pool or deep-free
 		// its fields. The generated deep teardown calls this release
@@ -24737,6 +25541,9 @@ static void ahoy_report_crash(int sig, int have_addr, uintptr_t addr, int rw, in
     const char* file = (const char*)__ahoy_file;
     int line = __ahoy_line;
     const char* func = (const char*)__ahoy_func;
+    if (getenv("AHOY_CRASH_JSON") != NULL) {
+        fprintf(stderr, "{\"event\":\"crash\",\"signal\":%d,\"file\":\"%s\",\"line\":%d,\"function\":\"%s\"}\n", sig, file, line, func);
+    }
     ahoy_crash_write("\n========================================\n");
     ahoy_crash_write("  Ahoy Program Crashed (");
     switch (sig) {
@@ -27692,43 +28499,43 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("ptr_u8_at") || use("ptr_set_u8") {
-		gen.funcDecls.WriteString("int ahoy_std_ptr_u8_at(void* p, int i) { return p ? (int)((unsigned char*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u8(void* p, int i, int v) { if (p) ((unsigned char*)p)[i] = (unsigned char)v; }\n\n")
+		gen.funcDecls.WriteString("int ahoy_std_ptr_u8_at(intptr_t p, int i) { return p ? (int)((unsigned char*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u8(intptr_t p, int i, int v) { if (p) ((unsigned char*)p)[i] = (unsigned char)v; }\n\n")
 	}
 	if use("ptr_i32_at") || use("ptr_set_i32") {
-		gen.funcDecls.WriteString("int ahoy_std_ptr_i32_at(void* p, int i) { return p ? ((int*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i32(void* p, int i, int v) { if (p) ((int*)p)[i] = v; }\n\n")
+		gen.funcDecls.WriteString("int ahoy_std_ptr_i32_at(intptr_t p, int i) { return p ? ((int*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i32(intptr_t p, int i, int v) { if (p) ((int*)p)[i] = v; }\n\n")
 	}
 	if use("ptr_f32_at") || use("ptr_set_f32") {
-		gen.funcDecls.WriteString("float ahoy_std_ptr_f32_at(void* p, int i) { return p ? ((float*)p)[i] : 0.0f; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_f32(void* p, int i, float v) { if (p) ((float*)p)[i] = v; }\n\n")
+		gen.funcDecls.WriteString("float ahoy_std_ptr_f32_at(intptr_t p, int i) { return p ? ((float*)p)[i] : 0.0f; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_f32(intptr_t p, int i, float v) { if (p) ((float*)p)[i] = v; }\n\n")
 	}
 	if use("ptr_i16_at") || use("ptr_set_i16") {
-		gen.funcDecls.WriteString("int ahoy_std_ptr_i16_at(void* p, int i) { return p ? ((short*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i16(void* p, int i, int v) { if (p) ((short*)p)[i] = (short)v; }\n\n")
+		gen.funcDecls.WriteString("int ahoy_std_ptr_i16_at(intptr_t p, int i) { return p ? ((short*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i16(intptr_t p, int i, int v) { if (p) ((short*)p)[i] = (short)v; }\n\n")
 	}
 	if use("ptr_u16_at") || use("ptr_set_u16") {
-		gen.funcDecls.WriteString("int ahoy_std_ptr_u16_at(void* p, int i) { return p ? ((unsigned short*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u16(void* p, int i, int v) { if (p) ((unsigned short*)p)[i] = (unsigned short)v; }\n\n")
+		gen.funcDecls.WriteString("int ahoy_std_ptr_u16_at(intptr_t p, int i) { return p ? ((unsigned short*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u16(intptr_t p, int i, int v) { if (p) ((unsigned short*)p)[i] = (unsigned short)v; }\n\n")
 	}
 	if use("ptr_u32_at") || use("ptr_set_u32") {
-		gen.funcDecls.WriteString("unsigned int ahoy_std_ptr_u32_at(void* p, int i) { return p ? ((unsigned int*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u32(void* p, int i, int v) { if (p) ((unsigned int*)p)[i] = (unsigned int)v; }\n\n")
+		gen.funcDecls.WriteString("unsigned int ahoy_std_ptr_u32_at(intptr_t p, int i) { return p ? ((unsigned int*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u32(intptr_t p, int i, int v) { if (p) ((unsigned int*)p)[i] = (unsigned int)v; }\n\n")
 	}
 	if use("ptr_i64_at") || use("ptr_set_i64") {
-		gen.funcDecls.WriteString("long long ahoy_std_ptr_i64_at(void* p, int i) { return p ? ((long long*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i64(void* p, int i, long long v) { if (p) ((long long*)p)[i] = v; }\n\n")
+		gen.funcDecls.WriteString("long long ahoy_std_ptr_i64_at(intptr_t p, int i) { return p ? ((long long*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_i64(intptr_t p, int i, long long v) { if (p) ((long long*)p)[i] = v; }\n\n")
 	}
 	if use("ptr_u64_at") || use("ptr_set_u64") {
-		gen.funcDecls.WriteString("unsigned long long ahoy_std_ptr_u64_at(void* p, int i) { return p ? ((unsigned long long*)p)[i] : 0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u64(void* p, int i, unsigned long long v) { if (p) ((unsigned long long*)p)[i] = v; }\n\n")
+		gen.funcDecls.WriteString("unsigned long long ahoy_std_ptr_u64_at(intptr_t p, int i) { return p ? ((unsigned long long*)p)[i] : 0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_u64(intptr_t p, int i, unsigned long long v) { if (p) ((unsigned long long*)p)[i] = v; }\n\n")
 	}
 	if use("ptr_f64_at") || use("ptr_set_f64") {
-		gen.funcDecls.WriteString("double ahoy_std_ptr_f64_at(void* p, int i) { return p ? ((double*)p)[i] : 0.0; }\n")
-		gen.funcDecls.WriteString("void ahoy_std_ptr_set_f64(void* p, int i, double v) { if (p) ((double*)p)[i] = v; }\n\n")
+		gen.funcDecls.WriteString("double ahoy_std_ptr_f64_at(intptr_t p, int i) { return p ? ((double*)p)[i] : 0.0; }\n")
+		gen.funcDecls.WriteString("void ahoy_std_ptr_set_f64(intptr_t p, int i, double v) { if (p) ((double*)p)[i] = v; }\n\n")
 	}
 	if use("ptr_str_at") {
-		gen.funcDecls.WriteString("char* ahoy_std_ptr_str_at(void* p, int i) { if (!p) return \"\"; { char* s = ((char**)p)[i]; return s ? s : \"\"; } }\n\n")
+		gen.funcDecls.WriteString("char* ahoy_std_ptr_str_at(intptr_t p, int i) { if (!p) return \"\"; { char* s = ((char**)p)[i]; return s ? s : \"\"; } }\n\n")
 	}
 
 	// ---- raw byte <-> string conversion ----
@@ -27877,36 +28684,36 @@ func (gen *CodeGenerator) writeArenaStdlibHelpers() {
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("scene_alloc") {
-		gen.funcDecls.WriteString("void* ahoy_std_scene_alloc(int size) {\n")
-		gen.funcDecls.WriteString("    if (!__ahoy_scene_arena || size < 0) return NULL;\n")
-		gen.funcDecls.WriteString("    return ahoy_arena_alloc(__ahoy_scene_arena, (size_t)size);\n")
+		gen.funcDecls.WriteString("intptr_t ahoy_std_scene_alloc(int size) {\n")
+		gen.funcDecls.WriteString("    if (!__ahoy_scene_arena || size < 0) return 0;\n")
+		gen.funcDecls.WriteString("    return (intptr_t)ahoy_arena_alloc(__ahoy_scene_arena, (size_t)size);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("scene_calloc") {
-		gen.funcDecls.WriteString("void* ahoy_std_scene_calloc(int n, int size) {\n")
-		gen.funcDecls.WriteString("    if (!__ahoy_scene_arena || n < 0 || size < 0) return NULL;\n")
-		gen.funcDecls.WriteString("    return ahoy_arena_calloc(__ahoy_scene_arena, (size_t)n, (size_t)size);\n")
+		gen.funcDecls.WriteString("intptr_t ahoy_std_scene_calloc(int n, int size) {\n")
+		gen.funcDecls.WriteString("    if (!__ahoy_scene_arena || n < 0 || size < 0) return 0;\n")
+		gen.funcDecls.WriteString("    return (intptr_t)ahoy_arena_calloc(__ahoy_scene_arena, (size_t)n, (size_t)size);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("arena_alloc") {
-		gen.funcDecls.WriteString("void* ahoy_std_arena_alloc(int h, int size) {\n")
+		gen.funcDecls.WriteString("intptr_t ahoy_std_arena_alloc(int h, int size) {\n")
 		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
-		gen.funcDecls.WriteString("    if (!a || size < 0) return NULL;\n")
-		gen.funcDecls.WriteString("    return ahoy_arena_alloc(a, (size_t)size);\n")
+		gen.funcDecls.WriteString("    if (!a || size < 0) return 0;\n")
+		gen.funcDecls.WriteString("    return (intptr_t)ahoy_arena_alloc(a, (size_t)size);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("arena_calloc") {
-		gen.funcDecls.WriteString("void* ahoy_std_arena_calloc(int h, int n, int size) {\n")
+		gen.funcDecls.WriteString("intptr_t ahoy_std_arena_calloc(int h, int n, int size) {\n")
 		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
-		gen.funcDecls.WriteString("    if (!a || n < 0 || size < 0) return NULL;\n")
-		gen.funcDecls.WriteString("    return ahoy_arena_calloc(a, (size_t)n, (size_t)size);\n")
+		gen.funcDecls.WriteString("    if (!a || n < 0 || size < 0) return 0;\n")
+		gen.funcDecls.WriteString("    return (intptr_t)ahoy_arena_calloc(a, (size_t)n, (size_t)size);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("arena_realloc") {
-		gen.funcDecls.WriteString("void* ahoy_std_arena_realloc(int h, void* p, int old_size, int new_size) {\n")
+		gen.funcDecls.WriteString("intptr_t ahoy_std_arena_realloc(int h, intptr_t p, int old_size, int new_size) {\n")
 		gen.funcDecls.WriteString("    AhoyArena* a = ahoy_std_arena_get(h);\n")
-		gen.funcDecls.WriteString("    if (!a || old_size < 0 || new_size < 0) return NULL;\n")
-		gen.funcDecls.WriteString("    return ahoy_arena_realloc(a, p, (size_t)old_size, (size_t)new_size);\n")
+		gen.funcDecls.WriteString("    if (!a || old_size < 0 || new_size < 0) return 0;\n")
+		gen.funcDecls.WriteString("    return (intptr_t)ahoy_arena_realloc(a, (void*)p, (size_t)old_size, (size_t)new_size);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if use("arena_reset") {
@@ -28954,7 +29761,13 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 						// the temporary (emitStringCopy), not just strdup it.
 						gen.emitStringCopy(valueNode)
 					} else {
-						gen.generateNodeInternal(valueNode, false)
+						fieldTargetC := ""
+						if field.AhoyType != "" {
+							fieldTargetC = gen.mapType(field.AhoyType)
+						} else {
+							fieldTargetC = cgNormalizeCastType(field.Type)
+						}
+						gen.generateCoercedNode(valueNode, fieldTargetC)
 					}
 					gen.pendingFuncType = savedPending
 					fieldSet = true
@@ -29010,12 +29823,16 @@ func (gen *CodeGenerator) generateObjectLiteral(node *ahoy.ASTNode) {
 					strings.Contains(propertyName, "message") ||
 					strings.Contains(propertyName, "str")
 
+				fieldTargetC := ""
+				if fields, ok := gen.cStructFields[structName]; ok {
+					fieldTargetC = cgNormalizeCastType(fields[prop.Value])
+				}
 				if isLikelyString && prop.Children[0].Type == ahoy.NODE_F_STRING {
 					gen.output.WriteString("strdup(")
 					gen.generateNodeInternal(prop.Children[0], false)
 					gen.output.WriteString(")")
 				} else {
-					gen.generateNodeInternal(prop.Children[0], false)
+					gen.generateCoercedNode(prop.Children[0], fieldTargetC)
 				}
 				first = false
 			}

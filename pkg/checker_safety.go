@@ -489,10 +489,10 @@ func isValidBuiltinMethod(recvType, method string) bool {
 		return validDictMethods()[method]
 	}
 	if len(base) >= 7 && base[:7] == "buffer[" {
-		return method == "len" || method == "length"
+		return method == "length"
 	}
 	if len(base) >= 5 && base[:5] == "view[" {
-		return method == "view" || method == "len" || method == "length"
+		return method == "view" || method == "length"
 	}
 	return true // unknown types skip (lenient)
 }

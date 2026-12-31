@@ -21,12 +21,13 @@ import (
 // earlier declaration is no longer visible produces an assignment to a variable
 // C cannot see. That case is reported here rather than left to the C compiler.
 
-// StrictLint gates the -strict lint tier: cheap high-signal warnings for
-// bug classes that segfault at runtime (element-type contradictions,
-// literal division by zero). Default true; -strict=false opts out.
-// Unconditional codegen self-checks (internal errors, never user noise)
-// live separately in source/codegen.go and ignore this flag.
-var StrictLint = true
+// StrictLint gates advisory lint diagnostics (warnings and the extra
+// bug-class checks such as array-element contradictions, literal division by
+// zero and view safety). It is opt-in: pass -strict (or -Werror) to enable
+// it. Default false keeps editors and normal builds quiet, showing only
+// errors. Unconditional codegen self-checks (internal errors, never user
+// noise) live separately in source/codegen.go and ignore this flag.
+var StrictLint = false
 
 type checker struct {
 	p      *Parser
@@ -37,6 +38,9 @@ type checker struct {
 	// scopeTypes mirrors scopes with the declared type of each name, so a
 	// function-typed local (f: fn|int|->int) is known to be callable.
 	scopeTypes []map[string]string
+	// unusedScopes mirrors scopes with local declarations that have not been
+	// referenced yet; popScope warns about leftovers.
+	unusedScopes []map[string]*unusedLocal
 	// programNames holds names declared elsewhere in the same program, so a
 	// multi-file program resolves names across its files.
 	programNames map[string]bool
@@ -124,6 +128,7 @@ func (p *Parser) checkSemantics(ast *ASTNode, programNames []string, programMeth
 		p:               p,
 		scopes:          []map[string]bool{{}},
 		scopeTypes:      []map[string]string{{}},
+		unusedScopes:    []map[string]*unusedLocal{{}},
 		programNames:    make(map[string]bool, len(programNames)),
 		freedNames:      make(map[string]bool),
 		nonNull:         make(map[string]bool),
@@ -295,10 +300,46 @@ func (c *checker) errorAt(node *ASTNode, format string, args ...any) {
 	})
 }
 
-// warningAt reports an advisory diagnostic at a node's position. Warnings are
-// printed but never fail a build.
-func (c *checker) warningAt(node *ASTNode, format string, args ...any) {
+// errorAtFix is errorAt with an attached automatic repair.
+func (c *checker) errorAtFix(node *ASTNode, fix *DiagnosticFix, format string, args ...any) {
 	if node == nil {
+		return
+	}
+	line, column := node.Line, node.Column
+	if line <= 0 {
+		if pos := firstPositioned(node); pos != nil {
+			line, column = pos.Line, pos.Column
+		}
+	}
+	c.errors = append(c.errors, ParseError{
+		Message: fmt.Sprintf(format, args...),
+		Line:    line,
+		Column:  column,
+		Fix:     fix,
+	})
+}
+
+// wordReplaceFix builds a one-word replacement fix at node's position.
+func wordReplaceFix(node *ASTNode, wrong, suggestion, title string) *DiagnosticFix {
+	if node == nil || node.Line <= 0 || node.Column <= 0 || wrong == "" || suggestion == "" {
+		return nil
+	}
+	return &DiagnosticFix{
+		Title: title,
+		Edits: []DiagnosticEdit{{
+			Line:      node.Line,
+			Column:    node.Column,
+			EndLine:   node.Line,
+			EndColumn: node.Column + len(wrong),
+			Text:      suggestion,
+		}},
+	}
+}
+
+// warningAt reports an advisory diagnostic at a node's position. Warnings are
+// printed but never fail a build, and only when StrictLint (-strict) is on.
+func (c *checker) warningAt(node *ASTNode, format string, args ...any) {
+	if !StrictLint || node == nil {
 		return
 	}
 	line, column := node.Line, node.Column
@@ -412,12 +453,50 @@ func firstPositioned(node *ASTNode) *ASTNode {
 func (c *checker) pushScope() {
 	c.scopes = append(c.scopes, map[string]bool{})
 	c.scopeTypes = append(c.scopeTypes, map[string]string{})
+	c.unusedScopes = append(c.unusedScopes, map[string]*unusedLocal{})
 }
 
 func (c *checker) popScope() {
 	if len(c.scopes) > 1 {
+		if len(c.unusedScopes) == len(c.scopes) {
+			for _, u := range c.unusedScopes[len(c.unusedScopes)-1] {
+				if u != nil && u.node != nil && !strings.HasPrefix(u.name, "_") && !strings.HasPrefix(u.name, "unused") {
+					c.warningAt(u.node, "Variable '%s' is declared but never used; remove it or rename it to '_'", u.name)
+				}
+			}
+		}
 		c.scopes = c.scopes[:len(c.scopes)-1]
 		c.scopeTypes = c.scopeTypes[:len(c.scopeTypes)-1]
+		if len(c.unusedScopes) == len(c.scopes)+1 {
+			c.unusedScopes = c.unusedScopes[:len(c.unusedScopes)-1]
+		}
+	}
+}
+
+// unusedLocal is one local declaration awaiting a possibly-unused warning.
+type unusedLocal struct {
+	name string
+	node *ASTNode
+}
+
+// declareUnusedLocal records a declaration for the end-of-scope unused check.
+func (c *checker) declareUnusedLocal(name string, node *ASTNode) {
+	if name == "" || name == "_" || node == nil {
+		return
+	}
+	if len(c.unusedScopes) == 0 {
+		return
+	}
+	c.unusedScopes[len(c.unusedScopes)-1][name] = &unusedLocal{name: name, node: node}
+}
+
+// markUsed clears an unused-local record from the innermost scope holding it.
+func (c *checker) markUsed(name string) {
+	for i := len(c.unusedScopes) - 1; i >= 0; i-- {
+		if _, ok := c.unusedScopes[i][name]; ok {
+			delete(c.unusedScopes[i], name)
+			return
+		}
 	}
 }
 
@@ -1009,6 +1088,7 @@ func (c *checker) checkFunction(node *ASTNode) {
 	}
 	c.checkBlock(body)
 	c.safetyCheckUnconsumedErr(node)
+	c.checkViewSafety(node, params)
 	c.popScope()
 
 	// A function that promises a value must keep its promise on every path:
@@ -1289,13 +1369,25 @@ func (c *checker) checkBlock(node *ASTNode) {
 		c.checkGuardDispatch(run)
 		run = nil
 	}
+	unreachableWarned := false
+	terminated := false
 	for _, child := range node.Children {
 		if child != nil && (child.Value == "guard" || child.Value == "if-pass") {
 			run = append(run, child)
 		} else {
 			flush()
 		}
+		if terminated && child != nil && !unreachableWarned {
+			c.warningAt(child, "Unreachable code: this statement follows a return/halt/next that always exits the block")
+			unreachableWarned = true
+		}
 		c.checkStatement(child)
+		if child != nil {
+			switch child.Type {
+			case NODE_RETURN_STATEMENT, NODE_HALT, NODE_NEXT:
+				terminated = true
+			}
+		}
 	}
 	flush()
 	c.popScope()
@@ -1312,6 +1404,7 @@ func (c *checker) checkStatement(node *ASTNode) {
 	case NODE_VARIABLE_DECLARATION:
 		c.checkExpr(childAt(node, 0))
 		c.warnPartialCallResult(node, childAt(node, 0), 1)
+		c.declareUnusedLocal(node.Value, node)
 		if node.DataType != "" && IsFunctionType(node.DataType) {
 			if refName, ok := fnRefName(childAt(node, 0)); ok {
 				c.checkFnRef(childAt(node, 0), refName, node.DataType, "variable '"+node.Value+"'")
@@ -2196,6 +2289,10 @@ func (c *checker) checkExpr(node *ASTNode) {
 		return
 	}
 	switch node.Type {
+	case NODE_ERROR:
+		// Parser recovery placeholder; the parse error is already recorded.
+		return
+
 	case NODE_IDENTIFIER:
 		// `.MEMBER` is the enum member shorthand, valid in any expression
 		// (generated sum constructors use it for the tag field).
@@ -2354,6 +2451,35 @@ func (c *checker) checkExpr(node *ASTNode) {
 					} else if t == "string" || t == "char*" || t == "const char*" || t == "char *" || t == "const char *" {
 						if node.Value != "length" && node.Value != "count" {
 							c.errorAt(node, "Type 'string' has no field '%s' (string methods use call syntax: s.%s())", node.Value, node.Value)
+						}
+					}
+				}
+			}
+			// Struct field validation for any expression base (`p.z`,
+			// `p.child.z`, `rows[i].z`, `make().z`). Missing fields used to
+			// pass lint and fail in generated C with "field not found".
+			if obj := childAt(node, 0); obj != nil {
+				baseType := NormalizeReceiverType(c.inferNodeType(obj))
+				if baseType == "" {
+					baseType = NormalizeReceiverType(c.p.inferType(obj))
+				}
+				if baseType != "" && !strings.HasSuffix(baseType, "*") {
+					if sd, ok := c.p.structs[baseType]; ok && !sd.IsContract && !sd.IsC && sd.Parent == "" {
+						found := false
+						for _, f := range sd.Fields {
+							if f.Name == node.Value {
+								found = true
+								break
+							}
+						}
+						if !found {
+							hint := ""
+							var fix *DiagnosticFix
+							if s := closestFieldSuggestion(sd.Fields, node.Value); s != "" {
+								hint = fmt.Sprintf("; did you mean '%s'?", s)
+								fix = wordReplaceFix(node, node.Value, s, "Replace with '"+s+"'")
+							}
+							c.errorAtFix(node, fix, "Type '%s' has no field '%s'%s", baseType, node.Value, hint)
 						}
 					}
 				}
@@ -2523,6 +2649,7 @@ func (c *checker) checkNameUse(node *ASTNode, name string) {
 	if name == "" || name == "_" {
 		return
 	}
+	c.markUsed(name)
 	if c.freedNames[name] {
 		c.warningAt(node, "Using '%s' after it was freed with free(%s)", name, name)
 	}
@@ -2537,18 +2664,29 @@ func (c *checker) checkNameUse(node *ASTNode, name string) {
 
 func (c *checker) reportUndefined(node *ASTNode, name string) {
 	msg := fmt.Sprintf("Variable '%s' is not declared", name)
+	var fix *DiagnosticFix
 	if keywordHint, ok := controlKeywordHints[name]; ok {
 		msg += fmt.Sprintf("; did you mean '%s'?", keywordHint)
+		fix = wordReplaceFix(node, name, keywordHint, "Replace with '"+keywordHint+"'")
 	} else if suggestion := c.suggest(name); suggestion != "" {
 		msg += fmt.Sprintf("; did you mean '%s'?", suggestion)
+		fix = wordReplaceFix(node, name, suggestion, "Replace with '"+suggestion+"'")
 	}
-	c.errorAt(node, "%s", msg)
+	c.errorAtFix(node, fix, "%s", msg)
 }
 
 // ---------------------------------------------------------------- calls
 
 func (c *checker) checkCall(node *ASTNode) {
 	name := node.Value
+	if name == "len" {
+		c.errorAtFix(node, wordReplaceFix(node, "len", "length", "Use length(...)"),
+			"`len(...)` was removed; use `length(...)` instead")
+		for _, ch := range node.Children {
+			c.checkExpr(ch)
+		}
+		return
+	}
 	if !c.isCallable(name) {
 		// Alias cast (`mybyte(1)`): a type conversion, not a call to a
 		// missing function. Check the operands and move on. Enum casts
@@ -2566,10 +2704,12 @@ func (c *checker) checkCall(node *ASTNode) {
 			return
 		}
 		msg := fmt.Sprintf("Function '%s' is not defined", name)
+		var fix *DiagnosticFix
 		if suggestion := c.suggest(name); suggestion != "" {
 			msg += fmt.Sprintf("; did you mean '%s'?", suggestion)
+			fix = wordReplaceFix(node, name, suggestion, "Replace with '"+suggestion+"'")
 		}
-		c.errorAt(node, "%s", msg)
+		c.errorAtFix(node, fix, "%s", msg)
 		return
 	}
 	// sizeof(T) / sizeof(expr): the argument is a type or an unevaluated
@@ -2577,6 +2717,22 @@ func (c *checker) checkCall(node *ASTNode) {
 	if name == "sizeof" {
 		if len(node.Children) != 1 {
 			c.errorAt(node, "sizeof takes exactly one argument: sizeof(Type) or sizeof(value)")
+		}
+		return
+	}
+	// dbg(x) returns x unchanged and logs its source/value to stderr.
+	if name == "dbg" {
+		if len(node.Children) != 1 {
+			c.errorAt(node, "dbg takes exactly one argument: dbg(expr)")
+			return
+		}
+		c.checkExpr(node.Children[0])
+		return
+	}
+	// test_seed() reads AHOY_TEST_SEED (0 when unset).
+	if name == "test_seed" {
+		if len(node.Children) != 0 {
+			c.errorAt(node, "test_seed takes no arguments: test_seed()")
 		}
 		return
 	}
@@ -2966,6 +3122,24 @@ func isIntAhoyType(t string) bool {
 	default:
 		return false
 	}
+}
+
+// isIntFamilyType covers Ahoy integer spellings and the C integer spellings
+// that C headers surface (unsigned char, short, long, ...).
+func isIntFamilyType(t string) bool {
+	t = strings.TrimSpace(t)
+	if isIntAhoyType(t) || isWideAhoyIntType(t) || isNarrowAhoyIntType(t) {
+		return true
+	}
+	switch t {
+	case "bool", "char", "signed char", "unsigned char", "short", "short int",
+		"unsigned short", "unsigned short int", "unsigned int", "unsigned",
+		"long", "long int", "unsigned long", "long long", "long long int",
+		"unsigned long long", "signed", "signed int", "int8_t", "uint8_t",
+		"int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t":
+		return true
+	}
+	return false
 }
 
 func isFloatAhoyType(t string) bool {
@@ -3998,7 +4172,11 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 			if !isValidBuiltinMethod(rt, method) {
 				// User methods with same receiver take precedence (already resolved above),
 				// so this is a genuine miss.
-				c.errorAt(node, "Type '%s' has no method '%s'", rt, method)
+				hint := ""
+				if method == "len" {
+					hint = " (use 'length' or the 'length(x)' builtin)"
+				}
+				c.errorAt(node, "Type '%s' has no method '%s'%s", rt, method, hint)
 				return
 			}
 		}
@@ -4016,9 +4194,9 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 			}
 		}
 	}
-	// Phase 2: .dup is deprecated spelling of .dupe.
+	// .dup was removed in favour of .dupe (same shallow copy, clearer ownership).
 	if method == "dup" {
-		c.warningAt(node, "'dup' is deprecated; use 'dupe' (same shallow copy, clearer ownership)")
+		c.errorAt(node, "'.dup()' was removed; use '.dupe()' instead")
 	}
 	// Storing an f-string into a container keeps the shared format buffer:
 	// every element aliases one static buffer and later evaluations
@@ -4050,8 +4228,8 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 	// and friends) would corrupt the struct as an AhoyArray, so reject
 	// them here instead of failing obscurely in generated C.
 	if recvType == "buffer[f32]" || strings.HasPrefix(recvType, "buffer[") {
-		if method != "len" && method != "length" {
-			c.errorAt(node, "Type '%s' has no method '%s' (fixed-size buffer)", recvType, method)
+		if method != "length" {
+			c.errorAt(node, "Type '%s' has no method '%s' (fixed-size buffer exposes .length only: use 'length')", recvType, method)
 			return
 		}
 		return
@@ -4077,6 +4255,10 @@ func (c *checker) checkMethodCall(node *ASTNode) {
 			return
 		}
 		c.errorAt(node, "Type '%s' has no method '%s'%s", recvType, method, c.methodHint(recvType))
+		return
+	}
+	if recvType == "bool" || isFloatAhoyType(recvType) || isIntFamilyType(recvType) {
+		c.errorAt(node, "Type '%s' has no method '%s'", recvType, method)
 		return
 	}
 	// Array push/fill intentionally don't warn: elements may be static
@@ -4279,6 +4461,30 @@ func (c *checker) checkBitwiseOperands(node *ASTNode, op string) {
 	}
 }
 
+// operandType resolves an expression's type through the parser's tables and
+// the checker's live scope stack. The parser's post-parse tables are cleared
+// by the time checker statements run, so a bare identifier often needs the
+// scope lookup to get a definite type.
+func (c *checker) operandType(n *ASTNode) string {
+	if n == nil {
+		return "unknown"
+	}
+	t := c.p.inferType(n)
+	if t == "" || t == "unknown" {
+		if n.Type == NODE_IDENTIFIER {
+			for i := len(c.scopeTypes) - 1; i >= 0; i-- {
+				if declared, ok := c.scopeTypes[i][n.Value]; ok {
+					return declared
+				}
+			}
+		}
+		if it := c.inferNodeType(n); it != "" {
+			return it
+		}
+	}
+	return t
+}
+
 // checkBinaryOp rejects operand types that cannot be combined. Only cases that
 // are certainly wrong are reported: an int plus a string currently compiles and
 // prints the string's address, and string ordering compares pointers, so both
@@ -4326,11 +4532,15 @@ func (c *checker) checkBinaryOp(node *ASTNode) {
 	if left == nil || right == nil {
 		return
 	}
-	lt := c.p.inferType(left)
-	rt := c.p.inferType(right)
+	lt := c.operandType(left)
+	rt := c.operandType(right)
 
 	// String concatenation: + on two strings builds a new string.
 	if op == "+" && isStringType(lt) && isStringType(rt) {
+		return
+	}
+	if op == "+" && (isStringType(lt) || isStringType(rt)) && operandIsKnown(lt) && operandIsKnown(rt) {
+		c.errorAt(node, "Operator '+' cannot be applied to %s and %s; use an f-string or an explicit string(...) cast", lt, rt)
 		return
 	}
 
@@ -4488,4 +4698,32 @@ func leadingIdentifier(expr string) string {
 		return ""
 	}
 	return name
+}
+
+// closestFieldSuggestion returns the nearest struct field name within a small
+// edit distance, or "" when nothing is close enough.
+func closestFieldSuggestion(fields []StructField, name string) string {
+	limit := len(name) / 3
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 3 {
+		limit = 3
+	}
+	best := ""
+	bestDist := limit + 1
+	for _, f := range fields {
+		if f.Name == "" || f.Name == name {
+			continue
+		}
+		d := levenshteinBounded(name, f.Name, limit)
+		if d < bestDist {
+			bestDist = d
+			best = f.Name
+		}
+	}
+	if bestDist <= limit {
+		return best
+	}
+	return ""
 }

@@ -20,7 +20,7 @@ import "stdlib.h"
 	strcpy(buf, "hello")
 	s: string = buf
 	print(s)
-	print(len(s))
+	print(length(s))
 	unsafe: free(buf)
 $
 `

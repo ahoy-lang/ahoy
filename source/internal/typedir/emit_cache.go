@@ -25,7 +25,7 @@ import (
 // unchanged function IR (emitter edits, new shims, changed type spellings), or
 // when the cache directory identity or entry layout changes, so stale entries
 // from an older identity can never be reused.
-const c11FunctionCacheVersion = "3"
+const c11FunctionCacheVersion = "4"
 
 // EmitterCache stores emitted C text for one function IR. temps is the number
 // of generator temporaries (`__ahoy_tN`) consumed by that text; replaying it on

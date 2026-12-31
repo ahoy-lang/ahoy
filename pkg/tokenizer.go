@@ -131,9 +131,9 @@ type Token struct {
 	Line   int
 	Column int
 	// Indent is the indentation width of the line the token is on (a tab
-	// counts as two). The column is relative to the trimmed line, so it
-	// says nothing about the level a token sits at - the indent does, and
-	// the parser needs it to tell which `if` an `else` belongs to.
+	// counts as two). Column is a 1-based byte offset into the full source
+	// line (leading indentation included) so diagnostics and carets line up.
+	// Indent still tells the parser which level a token sits at.
 	Indent int
 }
 
@@ -209,6 +209,22 @@ func Tokenize(input string) []Token {
 // TokenizeWithDiagnostics tokenizes source without writing to stdout. Stdout is
 // the LSP transport when this package is embedded in a language server, so
 // lexical problems must be returned as data rather than printed.
+// opReplacement picks spacing for a foreign-operator fix so `x==1` and
+// `x == 1` both rewrite to valid, readable Ahoy.
+func opReplacement(content string, i, n int, text string) string {
+	prevNeeds := i > 0 && !isSpace(content[i-1]) && content[i-1] != '(' && content[i-1] != '[' && content[i-1] != ','
+	next := i + n
+	nextNeeds := next < len(content) && !isSpace(content[next]) && content[next] != ')' && content[next] != ']' && content[next] != ',' && content[next] != ';'
+	out := text
+	if prevNeeds {
+		out = " " + out
+	}
+	if nextNeeds {
+		out = out + " "
+	}
+	return out
+}
+
 func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 	// Multiline backtick literals are folded onto their opening line first
 	// (with the same number of newlines appended as blank lines), because the
@@ -269,17 +285,63 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 		content := trimmed
 		i := 0
 
+		// Byte offset of the first non-whitespace character in the raw line.
+		// Tokens store 1-based columns into the full line, which is what the
+		// caret renderer and editors expect.
+		leadBytes := 0
+		for leadBytes < len(line) && (line[leadBytes] == ' ' || line[leadBytes] == '\t') {
+			leadBytes++
+		}
+
 		// Every token of this line carries the line's indentation, so the
-		// parser can tell which level a token sits at.
+		// parser can tell which level a token sits at. Column values from
+		// the scanner are relative to the trimmed text; shift them to
+		// absolute byte columns here, once per line.
 		lineStart := len(tokens)
+		lexErrStart := len(lexicalErrors)
 		markIndent := func() {
 			for t := lineStart; t < len(tokens); t++ {
 				tokens[t].Indent = indent
+				if tokens[t].Column > 0 {
+					tokens[t].Column += leadBytes
+				}
+			}
+			for e := lexErrStart; e < len(lexicalErrors); e++ {
+				if lexicalErrors[e].Column > 0 {
+					lexicalErrors[e].Column += leadBytes
+				}
+				if lexicalErrors[e].Fix != nil {
+					for i := range lexicalErrors[e].Fix.Edits {
+						if lexicalErrors[e].Fix.Edits[i].Column > 0 {
+							lexicalErrors[e].Fix.Edits[i].Column += leadBytes
+						}
+						if lexicalErrors[e].Fix.Edits[i].EndColumn > 0 {
+							lexicalErrors[e].Fix.Edits[i].EndColumn += leadBytes
+						}
+					}
+				}
 			}
 		}
 
 		// Check if line starts with comment
 		if len(content) > 0 && content[0] == '?' {
+			tokens = append(tokens, Token{Type: TOKEN_NEWLINE, Line: lineNum + 1})
+			markIndent()
+			continue
+		}
+		// `# comment` (hash followed by space) is a common foreign comment
+		// style. `#name` and `#if` are real syntax, so only the spaced form
+		// gets the hint.
+		if len(content) > 1 && content[0] == '#' && (content[1] == ' ' || content[1] == '\t') {
+			lexicalErrors = append(lexicalErrors, ParseError{
+				Message: "Ahoy comments start with '?', not '#'",
+				Line:    lineNum + 1,
+				Column:  1,
+				Code:    "AH1005",
+				Fix: &DiagnosticFix{Title: "Use '?' for a comment", Edits: []DiagnosticEdit{
+					{Line: lineNum + 1, Column: 1, EndLine: lineNum + 1, EndColumn: 2, Text: "?"},
+				}},
+			})
 			tokens = append(tokens, Token{Type: TOKEN_NEWLINE, Line: lineNum + 1})
 			markIndent()
 			continue
@@ -541,6 +603,59 @@ func TokenizeWithDiagnostics(input string) ([]Token, []ParseError) {
 				case ">>":
 					tokens = append(tokens, Token{Type: TOKEN_SHR, Value: ">>", Line: lineNum + 1, Column: i + 1})
 					i += 2
+					continue
+				case "==":
+					lexicalErrors = append(lexicalErrors, ParseError{
+						Message: "Ahoy has no '=='; use 'is' instead",
+						Line:    lineNum + 1,
+						Column:  i + 1,
+						Code:    "AH1001",
+						Fix: &DiagnosticFix{Title: "Use 'is'", Edits: []DiagnosticEdit{
+							{Line: lineNum + 1, Column: i + 1, EndLine: lineNum + 1, EndColumn: i + 3, Text: opReplacement(content, i, 2, "is")},
+						}},
+					})
+					tokens = append(tokens, Token{Type: TOKEN_IS, Value: "is", Line: lineNum + 1, Column: i + 1})
+					i += 2
+					continue
+				case "!=":
+					lexicalErrors = append(lexicalErrors, ParseError{
+						Message: "Ahoy has no '!='; use 'is not' instead",
+						Line:    lineNum + 1,
+						Column:  i + 1,
+						Code:    "AH1002",
+						Fix: &DiagnosticFix{Title: "Use 'is not'", Edits: []DiagnosticEdit{
+							{Line: lineNum + 1, Column: i + 1, EndLine: lineNum + 1, EndColumn: i + 3, Text: opReplacement(content, i, 2, "is not")},
+						}},
+					})
+					tokens = append(tokens,
+						Token{Type: TOKEN_IS, Value: "is", Line: lineNum + 1, Column: i + 1},
+						Token{Type: TOKEN_NOT, Value: "not", Line: lineNum + 1, Column: i + 2})
+					i += 2
+					continue
+				case "&&":
+					lexicalErrors = append(lexicalErrors, ParseError{
+						Message: "Ahoy has no '&&'; use 'and' for booleans (or '&' for integers)",
+						Line:    lineNum + 1,
+						Column:  i + 1,
+						Code:    "AH1003",
+						Fix: &DiagnosticFix{Title: "Use 'and'", Edits: []DiagnosticEdit{
+							{Line: lineNum + 1, Column: i + 1, EndLine: lineNum + 1, EndColumn: i + 3, Text: opReplacement(content, i, 2, "and")},
+						}},
+					})
+					tokens = append(tokens, Token{Type: TOKEN_AND, Value: "and", Line: lineNum + 1, Column: i + 1})
+					i += 2
+					continue
+				case "//":
+					lexicalErrors = append(lexicalErrors, ParseError{
+						Message: "Ahoy has no '//' operator or comment; comments start with '?' (use '/' for division)",
+						Line:    lineNum + 1,
+						Column:  i + 1,
+						Code:    "AH1004",
+						Fix: &DiagnosticFix{Title: "Use '?' for a comment", Edits: []DiagnosticEdit{
+							{Line: lineNum + 1, Column: i + 1, EndLine: lineNum + 1, EndColumn: i + 3, Text: "?"},
+						}},
+					})
+					i = len(content) // skip the rest of the line
 					continue
 				}
 			}

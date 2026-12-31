@@ -793,6 +793,9 @@ func (o *optimizer) expr(e *Expr, env map[string]*Expr) *Expr {
 			}
 		}
 	}
+	if e.NoFold {
+		return e
+	}
 	var folded *Expr
 	switch e.Kind {
 	case ExprUnary:
@@ -846,6 +849,11 @@ func foldUnary(e *Expr) *Expr {
 			return cloneLiteral(c, e.Position)
 		}
 	case "-":
+		// Checked arithmetic traps at runtime instead of wrapping, so a
+		// negated constant must reach the emitter, not fold here.
+		if runtimeOptions.CheckedArith && e.Type.IsInteger() {
+			return nil
+		}
 		switch c.kind {
 		case constInt:
 			return intLiteral(-c.i, e.Type, e.Position)
@@ -878,6 +886,14 @@ func foldBinary(e *Expr) *Expr {
 	// (unescaped) contents, so joining them preserves the emitter's quoting.
 	if e.Value == "+" && left.kind == constString && right.kind == constString {
 		return stringLiteral(left.s+right.s, e.Position)
+	}
+	// In checked-arithmetic builds integer ops must reach the runtime helper
+	// (constant overflow traps too, matching the legacy backend).
+	if runtimeOptions.CheckedArith && e.Type.IsInteger() {
+		switch e.Value {
+		case "+", "-", "*", "/", "%":
+			return nil
+		}
 	}
 	if e.Value == "and" || e.Value == "or" {
 		if left.kind != constBool || right.kind != constBool {

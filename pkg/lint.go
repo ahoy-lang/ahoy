@@ -150,7 +150,7 @@ func ParseSyntaxWithPathContext(ctx context.Context, tokens []Token, sourceFileP
 	parser.checkParseBudgetNow()
 	stampErrorFiles(parser.Errors, sourceFilePath)
 	stampNodeFiles(ast, sourceFilePath)
-	diagnostics = parser.Errors
+	diagnostics = finalizeDiagnostics(parser.Errors, tokens)
 	return ast, diagnostics
 }
 
@@ -376,6 +376,6 @@ func parseLintTypesInternal(tokens []Token, sourceFilePath string, programNames 
 	parser.checkParseBudgetNow()
 	stampErrorFiles(parser.Errors, sourceFilePath)
 	stampNodeFiles(ast, sourceFilePath)
-	diagnostics = parser.Errors
+	diagnostics = finalizeDiagnostics(parser.Errors, tokens)
 	return ast, diagnostics
 }

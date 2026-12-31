@@ -51,7 +51,7 @@ $
 `
 	ast := ahoy.ParseWithPath(ahoy.Tokenize(src), "test.ahoy")
 	out := GenerateCWithFilename(ast, "test.ahoy")
-	if !strings.Contains(out, "free(p)") {
+	if !strings.Contains(out, "free(((void*)(intptr_t)(p)))") {
 		t.Errorf("explicit free on untracked pointer must stay a plain free")
 	}
 	if strings.Contains(out, "p = 0;") {

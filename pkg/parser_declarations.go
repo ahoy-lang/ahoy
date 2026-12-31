@@ -143,7 +143,8 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 			// No identifier found, might be end of enum
 			break
 		}
-		memberName = p.current().Value
+		memberTok := p.current()
+		memberName = memberTok.Value
 		p.advance()
 
 		// Check for :mutable modifier
@@ -164,7 +165,8 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 			Type:      NODE_IDENTIFIER,
 			Value:     memberName,
 			IsMutable: isMutable,
-			Line:      p.current().Line,
+			Line:      memberTok.Line,
+			Column:    memberTok.Column,
 			Children:  []*ASTNode{},
 		})
 		if valueNode != nil {
@@ -208,6 +210,21 @@ func (p *Parser) parseEnumDeclaration() *ASTNode {
 	if p.LintMode {
 		members := make([]*ASTNode, len(enum.Children))
 		copy(members, enum.Children)
+		seen := make(map[string]bool, len(members))
+		for _, m := range members {
+			if m == nil || m.Value == "" {
+				continue
+			}
+			if seen[m.Value] {
+				p.Errors = append(p.Errors, ParseError{
+					Message: fmt.Sprintf("Duplicate enum member '%s' in enum '%s'", m.Value, name.Value),
+					Line:    m.Line,
+					Column:  m.Column,
+					Code:    "AH1029",
+				})
+			}
+			seen[m.Value] = true
+		}
 		p.enums[name.Value] = &EnumDefinition{
 			Name:    name.Value,
 			Members: members,
@@ -569,7 +586,26 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 		}()
 	}
 
-	p.expect(TOKEN_PIPE)
+	// A zero-parameter function still writes empty parameter pipes:
+	// `@ main || do`. Without them the parser used to report "Expected '|'"
+	// and cascade through the whole body; name the fix once instead and
+	// recover with an empty parameter list.
+	missingParamPipes := false
+	switch p.current().Type {
+	case TOKEN_PIPE:
+		p.advance()
+	case TOKEN_DO, TOKEN_ASSIGN, TOKEN_NEWLINE, TOKEN_VOID,
+		TOKEN_INT_TYPE, TOKEN_FLOAT_TYPE, TOKEN_STRING_TYPE, TOKEN_BOOL_TYPE:
+		missingParamPipes = true
+		msg := fmt.Sprintf("function '%s' needs parameter pipes: write '@ %s || do' for no parameters, or '@ %s |a:int| do'", name.Value, name.Value, name.Value)
+		if p.LintMode {
+			p.recordErrorFix(msg, p.tokenInsertFix("|| ", "Add empty parameter pipes"))
+		} else {
+			panic(msg)
+		}
+	default:
+		p.expect(TOKEN_PIPE)
+	}
 	// While the parameter list is open, `|` closes the signature rather than
 	// acting as bitwise-or (a default value may still contain other operators).
 	p.inSignature = true
@@ -582,7 +618,7 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 	// Skip any newlines after opening pipe
 	p.skipSignatureWhitespace()
 
-	for p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
+	for !missingParamPipes && p.current().Type != TOKEN_PIPE && p.current().Type != TOKEN_EOF {
 		// Skip newlines/indentation between parameters. A wrapped signature
 		// continuation is indented, so the tokenizer emits INDENT/DEDENT here
 		// too; skipping only NEWLINE broke a group that ended the previous
@@ -771,7 +807,9 @@ func (p *Parser) parseFunctionWithDoubleColon(name Token, recvParam *ASTNode, me
 			break
 		}
 	}
-	p.expect(TOKEN_PIPE)
+	if !missingParamPipes {
+		p.expect(TOKEN_PIPE)
+	}
 	p.inSignature = false
 
 	// Remember at parse time that this function needs monomorphization. The
@@ -2372,7 +2410,7 @@ func (p *Parser) expectDefName(what string) Token {
 		if p.LintMode {
 			p.recordError(errMsg)
 			p.advance()
-			return Token{Type: TOKEN_IDENTIFIER, Value: "error", Line: t.Line, Column: t.Column}
+			return Token{Type: TOKEN_IDENTIFIER, Value: "__invalid_name__", Line: t.Line, Column: t.Column}
 		}
 		panic(errMsg)
 	}

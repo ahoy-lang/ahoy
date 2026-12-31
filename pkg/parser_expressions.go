@@ -662,6 +662,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			Value:    name.Value,
 			DataType: "", // Empty means type is inferred
 			Line:     line,
+			Column:   name.Column,
 			IsStatic: isStatic,
 			Children: []*ASTNode{value},
 		})
@@ -874,6 +875,8 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 								// Expect = after typed collection
 								if p.current().Type == TOKEN_EQUALS {
 									p.advance() // consume =
+								} else if p.current().Type == TOKEN_LANGLE {
+									p.recordWarningAtLine("Missing '=' between dict type and value literal. Use: dict<...>= <...>", line, name.Column)
 								}
 							} else if bracketType == TOKEN_LANGLE && p.current().Type == TOKEN_GREATER_EQUAL {
 								// Special case: dict<string,string>= where >= is tokenized as a single token
@@ -909,6 +912,8 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 							// Expect = after typed collection
 							if p.current().Type == TOKEN_EQUALS {
 								p.advance() // consume =
+							} else if p.current().Type == TOKEN_LBRACKET {
+								p.recordWarningAtLine("Missing '=' between array type and value literal. Use: array[...]= [...]", line, name.Column)
 							}
 						}
 					}
@@ -1060,12 +1065,22 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 
 				// Check for redeclaration (but allow _ placeholder)
 				if exists && varName != "_" {
-					// Try to get the line where it was originally declared
+					var errMsg string
 					if existingLine, hasLine := p.declaredVars[varName]; hasLine {
-						errMsg := fmt.Sprintf("Variable '%s' already declared on line %d; use '=' to update variable", varName, existingLine)
-						p.recordErrorAtLine(errMsg, line)
+						errMsg = fmt.Sprintf("Variable '%s' already declared on line %d; use '=' to update variable", varName, existingLine)
 					} else {
-						errMsg := fmt.Sprintf("Variable '%s' already declared; use '=' to update variable", varName)
+						errMsg = fmt.Sprintf("Variable '%s' already declared; use '=' to update variable", varName)
+					}
+					if colon, ok := p.findAssignColon(line, name.Column); ok {
+						p.Errors = append(p.Errors, ParseError{
+							Message: errMsg,
+							Line:    line,
+							Column:  name.Column,
+							Fix: &DiagnosticFix{Title: "Use '=' for reassignment", Edits: []DiagnosticEdit{{
+								Line: colon.Line, Column: colon.Column, EndLine: colon.Line, EndColumn: colon.Column + 1, Text: "=",
+							}}},
+						})
+					} else {
 						p.recordErrorAtLine(errMsg, line)
 					}
 				}
@@ -1080,14 +1095,13 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 					if varName != "_" {
 						targetScope[varName] = explicitType
 					}
+					typeErrorReported := false
 
 					// A size_t/ptrdiff_t/i64 value cannot fit a 32-bit int.
-					// Declarations historically skipped general type checks,
-					// so catch this narrowing here (assignments and call
-					// arguments go through checkTypeCompatibility).
 					if isNarrowAhoyIntType(explicitType) {
 						if inferred := p.inferType(value); isWideAhoyIntType(inferred) {
 							p.recordErrorAtLine(fmt.Sprintf("Type mismatch (line %d): can't store %s in %s without an explicit %s(...) conversion", line, inferred, explicitType, explicitType), line)
+							typeErrorReported = true
 						}
 					}
 
@@ -1096,6 +1110,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 						if value.Value == "0" || value.Value == "1" {
 							errMsg := fmt.Sprintf("Boolean variable '%s' should use 'true' or 'false', not '%s' (line %d)", varName, value.Value, line)
 							p.recordError(errMsg)
+							typeErrorReported = true
 						}
 					}
 
@@ -1107,6 +1122,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 						if !p.checkTypeCompatibility(explicitType, inferredType, value) {
 							errMsg := fmt.Sprintf("Type mismatch (line %d): can't use %s as %s", line, inferredType, explicitType)
 							p.recordError(errMsg)
+							typeErrorReported = true
 						}
 					}
 
@@ -1127,6 +1143,35 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 						if !p.collectionTypeMatches(explicitType, inferredType) {
 							errMsg := fmt.Sprintf("Type mismatch (line %d): expected %s but got %s", line, explicitType, inferredType)
 							p.recordError(errMsg)
+							typeErrorReported = true
+						}
+					}
+
+					// General initializer check: every annotated declaration
+					// (except char, whose single-character string slots are
+					// validated separately) must agree with its value. Without
+					// this, `x: int = "str"` passed lint and produced garbage
+					// or a segfault at runtime.
+					if !typeErrorReported && explicitType != "char" {
+						inferredType := p.inferType(value)
+						// Untyped/coarse inference (literals, untyped arrays)
+						// is not a verdict; the specialized checks above own
+						// arrays, dicts and object literals.
+						// Integer-family spellings widen freely (and literal
+						// ranges are checked above), so only compare across
+						// genuinely different families (int vs float/string/
+						// bool/struct/pointer).
+						intFamily := isIntFamilyType(explicitType) && isIntFamilyType(inferredType)
+						if !intFamily && inferredType != "" && inferredType != "unknown" &&
+							inferredType != "array" && inferredType != "dict" && inferredType != "object" {
+							expectedType := explicitType
+							if strings.HasPrefix(inferredType, "struct:") && !strings.HasPrefix(expectedType, "struct:") {
+								expectedType = "struct:" + expectedType
+							}
+							if !p.checkTypeCompatibility(expectedType, inferredType, value) {
+								shown := strings.TrimPrefix(inferredType, "struct:")
+								p.recordErrorAtLine(fmt.Sprintf("Type mismatch: cannot initialize '%s' (type %s) with value of type %s", varName, explicitType, shown), line)
+							}
 						}
 					}
 				} else {
@@ -1196,6 +1241,7 @@ func (p *Parser) parseAssignmentOrExpression() *ASTNode {
 			IsStatic: isStatic && nodeType == NODE_VARIABLE_DECLARATION,
 			Children: []*ASTNode{value},
 			Line:     line,
+			Column:   name.Column,
 		})
 	}
 
@@ -1551,7 +1597,7 @@ func (p *Parser) parseBlockUntilEnd(constructName string, startLine int) *ASTNod
 				if col < 1 {
 					col = 1
 				}
-				p.recordWarningAtLine(fmt.Sprintf("Statement is indented deeper than the '%s' block body but still belongs to it (only '$' closes a block); if it belongs inside the block above, move it before that block's '$'", constructName), stmtLine2, col)
+				p.recordWarningAtLine(fmt.Sprintf("indentation is cosmetic in Ahoy (only '$' closes a block): this statement is indented deeper but still belongs to the '%s' block; run `ahoy fmt` to align it, or move '$' up if it should be outside", constructName), stmtLine2, col)
 			}
 			for p.current().Type == TOKEN_INDENT {
 				p.advance()
@@ -1731,16 +1777,39 @@ func (p *Parser) parseOrExpression() *ASTNode {
 
 	for {
 		p.skipConditionWhitespace()
-		if p.current().Type != TOKEN_OR {
+		// `||` is not an Ahoy operator (the keyword is `or`, and `|` is
+		// bitwise-or). It tokenizes as two pipes because `||` is also the
+		// empty function-parameter list. In expression position, recover as
+		// `or` with one targeted diagnostic. Only true expression positions
+		// qualify: inside a signature a pipe closes the parameter list.
+		foreignOr := p.current().Type == TOKEN_PIPE && p.peek(1).Type == TOKEN_PIPE &&
+			p.peek(1).Line == p.current().Line &&
+			(!p.inSignature || p.exprParenDepth > 0 || p.inFunctionCall > 0 ||
+				p.inArrayLiteral || p.inObjectLiteral || p.inDictLiteral)
+		if p.current().Type != TOKEN_OR && !foreignOr {
 			break
 		}
-		op := p.current()
-		p.advance()
+		var op Token
+		if foreignOr {
+			msg := "Ahoy has no '||'; use 'or' for booleans (or '|' for integers)"
+			if !p.LintMode {
+				panic(msg)
+			}
+			p.recordError(msg)
+			op = Token{Type: TOKEN_OR, Value: "or", Line: p.current().Line, Column: p.current().Column}
+			p.advance()
+			p.advance()
+		} else {
+			op = p.current()
+			p.advance()
+		}
 		p.skipSignatureWhitespace()
 		right := p.parseAndExpression()
 		left = p.newNode(ASTNode{
 			Type:     NODE_BINARY_OP,
 			Value:    op.Value,
+			Line:     op.Line,
+			Column:   op.Column,
 			Children: []*ASTNode{left, right},
 		})
 	}

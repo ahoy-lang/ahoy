@@ -512,8 +512,14 @@ type Expr struct {
 	Param      string   // lambda parameter name (ExprPredicate)
 	Root       string   // canonical task root (ExprSpawn)
 	FieldNames []string // C struct literal field names
-	Args       []*Expr
-	Position   Position
+	// Text is the Ahoy source spelling when a runtime diagnostic shows it
+	// (assert conditions, dbg arguments). Set by lowering; usually empty.
+	Text string
+	// NoFold keeps the optimizer from constant-folding this node. Assert
+	// comparisons use it so a failing check can still print both operands.
+	NoFold   bool
+	Args     []*Expr
+	Position Position
 	// ContractCases maps runtime tags to concrete method functions for
 	// ExprContractCall.
 	ContractCases []ContractCase

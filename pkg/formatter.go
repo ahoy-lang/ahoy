@@ -229,6 +229,101 @@ func normaliseLines(source, indent string) []*fLine {
 
 // normaliseSpacing rewrites the spacing of one line. String literals and
 // comments are copied through untouched.
+// markTypeAngles marks runes inside `<...>` type-argument spans such as
+// dict<string,int> or Box[int]. Comparisons (`x > 5`) stay unmarked and get
+// spaces. A `<` opens a type span when the word before it is a collection
+// keyword or a capitalised type name.
+func markTypeAngles(runes []rune) []bool {
+	marked := make([]bool, len(runes))
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '"', '\'', '`':
+			q := runes[i]
+			i++
+			for i < len(runes) && runes[i] != q {
+				if runes[i] == '\\' {
+					i++
+				}
+				i++
+			}
+			continue
+		case '<':
+			// Find the preceding word.
+			j := i - 1
+			for j >= 0 && runes[j] == ' ' {
+				j--
+			}
+			end := j
+			for j >= 0 && isWordRune(runes[j]) {
+				j--
+			}
+			word := string(runes[j+1 : end+1])
+			isTypeWord := word == "dict" || word == "array" || word == "buffer" || word == "view" ||
+				(len(word) > 0 && word[0] >= 'A' && word[0] <= 'Z')
+			if !isTypeWord {
+				// `<"key": value>` dict literal: `<` has no left operand (or
+				// follows a keyword like `return`), so it is not a comparison.
+				prevOperand := false
+				if end >= 0 {
+					if word != "" {
+						prevOperand = !keywordBeforeParen(word) && word != "return"
+					} else {
+						prevOperand = isOperandEnd(runes[end])
+					}
+				}
+				if prevOperand {
+					continue
+				}
+			}
+			depth := 0
+			k := i
+			for ; k < len(runes); k++ {
+				if runes[k] == '<' {
+					depth++
+				} else if runes[k] == '>' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+			}
+			if depth == 0 {
+				for m := i; m <= k && m < len(runes); m++ {
+					marked[m] = true
+				}
+				i = k
+			}
+		}
+	}
+	return marked
+}
+
+// lastWordIn returns the trailing identifier word in a formatted expression,
+// skipping spaces.
+func lastWordIn(s string) string {
+	i := len(s) - 1
+	for i >= 0 && s[i] == ' ' {
+		i--
+	}
+	end := i
+	for i >= 0 && isWordRune(rune(s[i])) {
+		i--
+	}
+	return s[i+1 : end+1]
+}
+
+// keywordBeforeParen reports whether a word before `(` needs a separating
+// space (`if (x)`, `return (y)`) rather than tight call syntax (`f(x)`).
+func keywordBeforeParen(word string) bool {
+	switch word {
+	case "if", "elif", "while", "until", "switch", "return", "and", "or",
+		"not", "is", "in", "on", "to", "then", "do", "else", "defer",
+		"assert", "guard", "loop":
+		return true
+	}
+	return false
+}
+
 func normaliseSpacing(line string, inParams bool) string {
 	if strings.HasPrefix(line, "?") {
 		return line // a comment line is left exactly as written
@@ -239,6 +334,8 @@ func normaliseSpacing(line string, inParams bool) string {
 		code = normaliseFunctionHeaderSpacing(code)
 	}
 	runes := []rune(code)
+	angleType := markTypeAngles(runes)
+	noSpaceNext := false
 
 	// A loop counter is written without a space after its colon: loop i:0 to 9.
 	counterColon := strings.HasPrefix(strings.TrimSpace(code), "loop ")
@@ -281,6 +378,10 @@ func normaliseSpacing(line string, inParams bool) string {
 
 		// Copy string literals verbatim.
 		if ch == '"' || ch == '`' || ch == '\'' {
+			if noSpaceNext {
+				pendingSpace = false
+				noSpaceNext = false
+			}
 			if pendingSpace {
 				ensureSpace()
 				pendingSpace = false
@@ -293,8 +394,32 @@ func normaliseSpacing(line string, inParams bool) string {
 			pendingSpace = true
 			continue
 		}
+		if noSpaceNext {
+			pendingSpace = false
+			noSpaceNext = false
+		}
 
 		switch ch {
+		case '(':
+			if pendingSpace || isOperandEnd(lastNonSpaceRune(&b)) {
+				prevWord := lastWordIn(b.String())
+				if isOperandEnd(lastNonSpaceRune(&b)) && !keywordBeforeParen(prevWord) {
+					trimTrailingSpace(&b)
+				} else if pendingSpace {
+					ensureSpace()
+				}
+			}
+			b.WriteRune('(')
+			pendingSpace = false
+			noSpaceNext = true
+			continue
+
+		case ')':
+			trimTrailingSpace(&b)
+			b.WriteRune(')')
+			pendingSpace = false
+			continue
+
 		case ',':
 			trimTrailingSpace(&b)
 			b.WriteString(", ")
@@ -360,9 +485,14 @@ func normaliseSpacing(line string, inParams bool) string {
 				pendingSpace = false
 				continue
 			}
-			// Two-character forms keep their own spelling.
+			// Two-character forms keep their own spelling. `==` is spaced
+			// like a comparison (it is invalid Ahoy, but formatting must not
+			// glue it to the operand: `x== 5` broke fixes that replace it).
 			if i+1 < len(runes) && (runes[i+1] == '=' || runes[i+1] == '>') {
 				trimTrailingSpace(&b)
+				if runes[i+1] == '=' {
+					ensureSpace()
+				}
 				b.WriteString("=")
 				b.WriteRune(runes[i+1])
 				b.WriteString(" ")
@@ -377,6 +507,33 @@ func normaliseSpacing(line string, inParams bool) string {
 			}
 			trimTrailingSpace(&b)
 			b.WriteString(" = ")
+			pendingSpace = false
+			continue
+		}
+
+		// Shift operators `<<` / `>>` are one binary operator; handle them
+		// before the single < > comparison spacing so they never split.
+		if (ch == '<' || ch == '>') && !angleType[i] && i+1 < len(runes) && runes[i+1] == ch &&
+			isOperandEnd(lastNonSpaceRune(&b)) {
+			ensureSpace()
+			b.WriteRune(ch)
+			b.WriteRune(ch)
+			b.WriteString(" ")
+			i++
+			pendingSpace = false
+			continue
+		}
+
+		// Comparisons: space < and > when they sit between operands and are
+		// not type-argument brackets. Dict/generic angle brackets are marked.
+		if (ch == '<' || ch == '>') && !angleType[i] && isOperandEnd(lastNonSpaceRune(&b)) {
+			ensureSpace()
+			b.WriteRune(ch)
+			if i+1 < len(runes) && runes[i+1] == '=' {
+				b.WriteRune('=')
+				i++
+			}
+			b.WriteString(" ")
 			pendingSpace = false
 			continue
 		}

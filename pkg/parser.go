@@ -80,6 +80,7 @@ const (
 	NODE_IS_LIST       // comma sugar: x is A, B, C (one subject, many values)
 	NODE_GROUPED_CONSTANT_DECLARATION
 	NODE_NAMESPACE_DECLARATION // file-level `namespace name` (multi-file modules)
+	NODE_ERROR                 // parser recovery node: never checked or generated
 )
 
 type ASTNode struct {
@@ -87,11 +88,15 @@ type ASTNode struct {
 	Value string
 	// FormatSpec is an f-string interpolation's trailing `:spec` (for example
 	// ".2f" or ">8"). It is serialized with the node so cached ASTs keep it.
-	FormatSpec   string
-	Children     []*ASTNode
-	DataType     string
-	Line         int
-	Column       int      // Column position in source
+	FormatSpec string
+	Children   []*ASTNode
+	DataType   string
+	Line       int
+	Column     int // Column position in source
+	// SourceText is the source spelling of this node when a runtime
+	// diagnostic needs to show it (assert conditions, dbg arguments). The
+	// parser fills it from its token range; most nodes leave it empty.
+	SourceText   string
 	File         string   // Source file; set on top-level nodes only (see stampNodeFiles)
 	DefaultValue *ASTNode // For default parameter values
 	// Generic bookkeeping: one string per node (params and function return),
@@ -819,9 +824,63 @@ func (p *Parser) recordError(message string) {
 	})
 }
 
+// recordErrorFix records an error at the current token with an automatic fix.
+func (p *Parser) recordErrorFix(message string, fix *DiagnosticFix) {
+	token := p.current()
+	p.Errors = append(p.Errors, ParseError{
+		Message: message,
+		Line:    token.Line,
+		Column:  token.Column,
+		Fix:     fix,
+	})
+}
+
+// tokenReplaceFix replaces the current token (n bytes long) with text.
+func (p *Parser) tokenReplaceFix(n int, text, title string) *DiagnosticFix {
+	t := p.current()
+	if t.Line <= 0 || t.Column <= 0 || n <= 0 {
+		return nil
+	}
+	return &DiagnosticFix{Title: title, Edits: []DiagnosticEdit{{
+		Line: t.Line, Column: t.Column, EndLine: t.Line, EndColumn: t.Column + n, Text: text,
+	}}}
+}
+
+// tokenInsertFix inserts text at the current token's position.
+func (p *Parser) tokenInsertFix(text, title string) *DiagnosticFix {
+	t := p.current()
+	if t.Line <= 0 || t.Column <= 0 {
+		return nil
+	}
+	return &DiagnosticFix{Title: title, Edits: []DiagnosticEdit{{
+		Line: t.Line, Column: t.Column, EndLine: t.Line, EndColumn: t.Column, Text: text,
+	}}}
+}
+
+// findAssignColon finds the declaration colon after afterColumn on line.
+func (p *Parser) findAssignColon(line, afterColumn int) (Token, bool) {
+	for i := range p.tokens {
+		t := p.tokens[i]
+		if t.Line < line {
+			continue
+		}
+		if t.Line > line {
+			break
+		}
+		if t.Column > afterColumn && t.Type == TOKEN_ASSIGN {
+			return t, true
+		}
+	}
+	return Token{}, false
+}
+
 // recordWarningAtLine records an advisory (non-fatal) diagnostic at a
-// specific line. Warnings are printed but never fail a build.
+// specific line. Warnings are printed but never fail a build, and only when
+// StrictLint (-strict) is on.
 func (p *Parser) recordWarningAtLine(message string, line int, column int) {
+	if !StrictLint {
+		return
+	}
 	p.Errors = append(p.Errors, ParseError{
 		Message:  message,
 		Line:     line,
@@ -1070,7 +1129,7 @@ func (p *Parser) trackBlockIndent(construct string, sawDedent bool, stmtLine int
 	}
 	if *minIndent < 0 || indent < *minIndent {
 		if sawDedent && *minIndent >= 0 {
-			p.recordWarningAtLine(fmt.Sprintf("Statement is dedented below the '%s' block body but still belongs to it (only '$' closes a block); indent it to column %d or move it after '$'", construct, *minIndent), stmtLine, indent+1)
+			p.recordWarningAtLine(fmt.Sprintf("indentation is cosmetic in Ahoy (only '$' closes a block): this statement is dedented but still belongs to the '%s' block; run `ahoy fmt` or move it after '$'", construct), stmtLine, indent+1)
 		}
 		*minIndent = indent
 	}
@@ -1164,6 +1223,8 @@ func (p *Parser) inferType(node *ASTNode) string {
 	}
 
 	switch node.Type {
+	case NODE_ERROR:
+		return "unknown"
 	case NODE_NUMBER:
 		// Check if it contains a decimal point
 		if strings.Contains(node.Value, ".") {
@@ -1398,6 +1459,14 @@ func (p *Parser) inferType(node *ASTNode) string {
 		// wide so assigning it to int requires an explicit narrowing cast.
 		if (funcName == "len" || funcName == "length") && len(node.Children) > 0 {
 			return "size_t"
+		}
+
+		// dbg(x) yields x's type; test_seed() is an int.
+		if funcName == "dbg" && len(node.Children) > 0 {
+			return p.inferType(node.Children[0])
+		}
+		if funcName == "test_seed" {
+			return "int"
 		}
 
 		// Buffer builtins carry their lane in the spelling; grow keeps
@@ -1663,6 +1732,11 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 	if expectedType == "float" && actualType == "int" {
 		return true
 	}
+	// Float spellings are interchangeable on assignment: a float literal
+	// initializes an f32 local, and f32 flows into float/double.
+	if isFloatAhoyType(expectedType) && (isFloatAhoyType(actualType) || actualType == "int") {
+		return true
+	}
 
 	// A pointer-sized/64-bit integer never fits in a 32-bit integer without
 	// losing bits. This is the C interop trap where `size_t`/`intptr_t` from
@@ -1673,6 +1747,12 @@ func (p *Parser) checkTypeCompatibility(expectedType, actualType string, actualN
 		return false
 	}
 	if isWideAhoyIntType(expectedType) && isNarrowAhoyIntType(actualType) {
+		return true
+	}
+	// All pointer-sized integer spellings (size_t, intptr_t, u64, i64, ...)
+	// are the same width: assigning one to another is a spelling change, not
+	// a truncation.
+	if isWideAhoyIntType(expectedType) && isWideAhoyIntType(actualType) {
 		return true
 	}
 

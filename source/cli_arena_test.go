@@ -97,8 +97,8 @@ $
 	for _, want := range []string{
 		"int ahoy_std_compiler_arena(void) {",
 		"int ahoy_std_arena_new(int block_size) {",
-		"void* ahoy_std_arena_alloc(int h, int size) {",
-		"void* ahoy_std_arena_calloc(int h, int n, int size) {",
+		"intptr_t ahoy_std_arena_alloc(int h, int size) {",
+		"intptr_t ahoy_std_arena_calloc(int h, int n, int size) {",
 		"int ahoy_std_arena_mark(int h) {",
 		"void ahoy_std_arena_rewind(int h, int mark) {",
 		"void ahoy_std_arena_reset(int h)",

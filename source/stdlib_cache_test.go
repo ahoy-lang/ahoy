@@ -15,7 +15,7 @@ func TestGenerateStdlibCFileIncludesOnDemandBodies(t *testing.T) {
 		" * @ fs_list || do", // codegen-emitted helper
 		"AhoyArray* ahoy_std_fs_list(const char* dir) {",
 		" * @ arena_alloc || do",
-		"void* ahoy_std_arena_alloc(int h, int size) {",
+		"intptr_t ahoy_std_arena_alloc(int h, int size) {",
 		" * @ flags_parse || do",
 		"int ahoy_std_flags_parse(void) {",
 	} {

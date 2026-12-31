@@ -1879,8 +1879,21 @@ func (b *builder) lowerStmt(node *ahoy.ASTNode) (*Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Keep a simple comparison intact through optimization so a failing
+		// assertion can still show both operand values (constant locals are
+		// still propagated into the operands).
+		inner := cond
+		if inner != nil && inner.Kind == ExprUnary && inner.Value == "not" && len(inner.Args) == 1 {
+			inner = inner.Args[0]
+		}
+		if inner != nil && inner.Kind == ExprBinary && len(inner.Args) == 2 {
+			switch inner.Value {
+			case "is", "<", ">", "<=", ">=":
+				inner.NoFold = true
+			}
+		}
 		return &Stmt{Kind: StmtExpr, Expr: b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid,
-			Value: "assert", Args: []*Expr{cond}, Position: b.pos(node)}), Position: b.pos(node)}, nil
+			Value: "assert", Text: node.SourceText, Args: []*Expr{cond}, Position: b.pos(node)}), Position: b.pos(node)}, nil
 	case ahoy.NODE_FOR_COUNT_LOOP,
 		ahoy.NODE_LABEL_DECLARATION, ahoy.NODE_GOTO_STATEMENT:
 		return nil, b.unsupported(node, "statement")
@@ -3478,6 +3491,23 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 		}
 		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "print", Args: args, Position: b.pos(node)}), nil
 	}
+	if node.Value == "dbg" {
+		if len(node.Children) != 1 {
+			return nil, b.errorf(node, "dbg takes exactly one argument: dbg(expr)")
+		}
+		arg, err := b.lowerExpr(node.Children[0])
+		if err != nil {
+			return nil, err
+		}
+		return b.newExpr(Expr{Kind: ExprCall, Type: arg.Type, Value: "dbg", Text: node.SourceText,
+			Args: []*Expr{arg}, Position: b.pos(node)}), nil
+	}
+	if node.Value == "test_seed" {
+		if len(node.Children) != 0 {
+			return nil, b.errorf(node, "test_seed takes no arguments: test_seed()")
+		}
+		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: "test_seed", Position: b.pos(node)}), nil
+	}
 	if node.Value == "ahoy_task_count" {
 		return b.newExpr(Expr{Kind: ExprCall, Type: TypeInt, Value: node.Value, Position: b.pos(node)}), nil
 	}
@@ -3565,9 +3595,9 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 		}
 		return b.newExpr(Expr{Kind: ExprCall, Type: TypeVoid, Value: "free", Args: []*Expr{value}, Position: b.pos(node)}), nil
 	}
-	if node.Value == "len" {
+	if node.Value == "len" || node.Value == "length" {
 		if len(node.Children) != 1 {
-			return nil, b.errorf(node, "len expects one argument")
+			return nil, b.errorf(node, "%s expects one argument", node.Value)
 		}
 		base, err := b.lowerExpr(node.Children[0])
 		if err != nil {
@@ -3578,7 +3608,7 @@ func (b *builder) lowerCall(node *ahoy.ASTNode) (*Expr, error) {
 				Args: []*Expr{base}, Position: b.pos(node)}), nil
 		}
 		if !base.Type.IsContainer() {
-			return nil, b.errorf(node, "len expects an array, buffer, or view, got %s", base.Type)
+			return nil, b.errorf(node, "%s expects an array, buffer, or view, got %s", node.Value, base.Type)
 		}
 		return b.newExpr(Expr{Kind: ExprLen, Type: TypeInt, Args: []*Expr{base}, Position: b.pos(node)}), nil
 	}

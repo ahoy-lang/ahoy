@@ -150,6 +150,7 @@ func seaLibraries(sourceFile string) []string {
 			}
 		}
 	}
+	needsX11 := false
 	for _, rel := range []string{
 		"repos/raylib/src/libraylib.a",
 		"ahoy/repos/raylib/src/libraylib.a",
@@ -158,10 +159,20 @@ func seaLibraries(sourceFile string) []string {
 		"repos/box3d/lib/linux/libbox3d.a",
 	} {
 		for _, base := range roots {
+			before := len(libs)
 			appendIfExists(filepath.Join(base, rel))
+			if len(libs) > before && (strings.Contains(rel, "raylib") || strings.Contains(rel, "SDL3")) {
+				needsX11 = true
+			}
 		}
 	}
-	return append(libs, "-lm", "-lpthread", "-ldl", "-lrt", "-lX11", "-lXext", "-lXrandr", "-lXcursor", "-lXi", "-lXinerama", "-lXxf86vm", "-lXfixes")
+	libs = append(libs, "-lm", "-lpthread", "-ldl", "-lrt")
+	if needsX11 {
+		// Probed engine graphics libraries pull X11 at link time; plain
+		// programs must not require X11 development packages on the host.
+		libs = append(libs, "-lX11", "-lXext", "-lXrandr", "-lXcursor", "-lXi", "-lXinerama", "-lXxf86vm", "-lXfixes")
+	}
+	return libs
 }
 
 // resolveSeaIncludes normalizes quoted #include paths to absolute paths and

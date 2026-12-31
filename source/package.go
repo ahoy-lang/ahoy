@@ -28,6 +28,21 @@ type PackageFile struct {
 	// binary. They are part of the build cache too (see FileCache), because a
 	// cache hit skips the parse and would otherwise skip validation with it.
 	SemanticErrors []ahoy.ParseError
+	// LexicalErrors holds tokenizer diagnostics (unknown characters, foreign
+	// operators such as `==`/`&&`, malformed comments). They must survive
+	// caching so `-lint` and builds report them on cache hits too.
+	LexicalErrors []ahoy.ParseError
+}
+
+// AllErrors returns tokenizer diagnostics followed by semantic diagnostics.
+func (f *PackageFile) AllErrors() []ahoy.ParseError {
+	if len(f.LexicalErrors) == 0 {
+		return f.SemanticErrors
+	}
+	out := make([]ahoy.ParseError, 0, len(f.LexicalErrors)+len(f.SemanticErrors))
+	out = append(out, f.LexicalErrors...)
+	out = append(out, f.SemanticErrors...)
+	return out
 }
 
 // lintTokens returns the file's tokens, tokenizing from Content only when the
@@ -91,7 +106,12 @@ func (pm *PackageManager) LoadFile(filePath string) (*PackageFile, error) {
 	// TEMP: Disable formatter for debugging
 	formattedContent := string(content) // formatSource(string(content))
 	tokenStart := time.Now()
-	tokens := ahoy.Tokenize(formattedContent)
+	tokens, lexicalErrors := ahoy.TokenizeWithDiagnostics(formattedContent)
+	for i := range lexicalErrors {
+		if lexicalErrors[i].File == "" {
+			lexicalErrors[i].File = filePath
+		}
+	}
 	pm.tokenizeMu.Lock()
 	pm.TokenizeTime += time.Since(tokenStart)
 	pm.tokenizeMu.Unlock()
@@ -119,10 +139,11 @@ func (pm *PackageManager) LoadFile(filePath string) (*PackageFile, error) {
 	// depend on names declared in the program's other files, which are not known
 	// until the whole package is loaded. validateProgram runs it afterwards.
 	pf := &PackageFile{
-		Path:    filePath,
-		AST:     ast,
-		Content: formattedContent,
-		Tokens:  tokens,
+		Path:          filePath,
+		AST:           ast,
+		Content:       formattedContent,
+		Tokens:        tokens,
+		LexicalErrors: lexicalErrors,
 	}
 
 	// Check if first statement is a program declaration

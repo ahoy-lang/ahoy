@@ -8,6 +8,9 @@ import (
 // exhaustiveWarnings returns only the new enum-exhaustiveness warnings, so
 // unrelated diagnostics in a fixture cannot make a test pass or fail by accident.
 func exhaustiveWarnings(src string) []string {
+	old := StrictLint
+	StrictLint = true
+	defer func() { StrictLint = old }()
 	_, errs := ParseLintWithPath(Tokenize(src), "test.ahoy")
 	var out []string
 	for _, e := range errs {

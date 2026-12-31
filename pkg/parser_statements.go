@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -91,6 +92,17 @@ func (p *Parser) parseStatement() *ASTNode {
 		return p.parseGuardStatement()
 	case TOKEN_SWITCH:
 		return p.parseSwitchStatement()
+	case TOKEN_WHILE:
+		p.recordForeignConstruct("`while` is not a loop keyword in Ahoy; write `loop while COND do ... $`")
+		return p.newNode(ASTNode{Type: NODE_BLOCK, Line: p.current().Line})
+	case TOKEN_FN:
+		if p.peek(1).Type == TOKEN_IDENTIFIER || p.peek(1).Type == TOKEN_LPAREN {
+			p.recordForeignConstruct("functions are declared as `@ name |params| ret do ... $` (no `fn` keyword)")
+			return p.newNode(ASTNode{Type: NODE_BLOCK, Line: p.current().Line})
+		}
+		stmt := p.parseAssignmentOrExpression()
+		p.trackStatementArrayMutation(stmt)
+		return stmt
 	case TOKEN_LOOP:
 		return p.parseLoop()
 	case TOKEN_WHEN:
@@ -99,6 +111,16 @@ func (p *Parser) parseStatement() *ASTNode {
 		if p.peek(1).Type == TOKEN_WHEN {
 			p.advance()
 			return p.parseWhenStatement()
+		}
+		if p.peek(1).Type == TOKEN_IF_REMOVED {
+			msg := "`#when` is not Ahoy syntax; use `#if NAME then ... $`"
+			if p.LintMode {
+				p.recordErrorFix(msg, p.tokenReplaceFix(5, "#if", "Use '#if'"))
+				p.skipForeignConstruct()
+			} else {
+				panic(msg)
+			}
+			return nil
 		}
 		if p.peek(1).Type == TOKEN_ELIF || p.peek(1).Type == TOKEN_ELSE {
 			p.recordError("`elif` and `else` in a `#if` chain are written without `#`")
@@ -109,9 +131,12 @@ func (p *Parser) parseStatement() *ASTNode {
 		}
 		return p.parseAssignmentOrExpression()
 	case TOKEN_IF_REMOVED:
-		p.recordError("`when` was removed; write `if` instead")
-		for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_END && p.current().Type != TOKEN_EOF {
-			p.advance()
+		msg := "`when` is not Ahoy syntax; use `#if NAME then ... $` for compile-time flags or `if` for a constant condition"
+		if p.LintMode {
+			p.recordErrorFix(msg, p.tokenReplaceFix(4, "#if", "Use '#if'"))
+			p.skipForeignConstruct()
+		} else {
+			panic(msg)
 		}
 		return nil
 	case TOKEN_AHOY:
@@ -226,6 +251,18 @@ func (p *Parser) parseStatement() *ASTNode {
 		}
 		return stmt
 	case TOKEN_IDENTIFIER:
+		// Common foreign keywords get one targeted error and the whole
+		// foreign-shaped block is skipped, so a model migrating from
+		// Python/C/JS sees one actionable diagnostic instead of a cascade.
+		if p.current().Value == "for" && p.peek(1).Type == TOKEN_IDENTIFIER {
+			p.recordForeignConstruct("Ahoy has no `for` loop; write `loop i:0 to n do ... $` or `loop x in xs do ... $`")
+			return p.newNode(ASTNode{Type: NODE_BLOCK, Line: p.current().Line})
+		}
+		if (p.current().Value == "def" || p.current().Value == "func" || p.current().Value == "function") &&
+			p.peek(1).Type == TOKEN_IDENTIFIER {
+			p.recordForeignConstruct("functions are declared as `@ name |params| ret do ... $`")
+			return p.newNode(ASTNode{Type: NODE_BLOCK, Line: p.current().Line})
+		}
 		// `pass if` was the transitional spelling; it now points at
 		// `guard`. `pass` itself stays an ordinary identifier.
 		if p.current().Value == "pass" && p.peek(1).Type == TOKEN_IF {
@@ -528,25 +565,11 @@ func (p *Parser) parseIfStatement() *ASTNode {
 
 	// Conditions test names; they never bind them. A declaration in a
 	// condition cannot compile anyway — name the fix instead of
-	// cascading. (Falls through to the normal parse, whose own error
-	// then positions the offending token.)
-	if snippet := p.condDeclAttempt(); snippet != "" {
-		errMsg := fmt.Sprintf("`when` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
-		if p.LintMode {
-			p.recordError(errMsg)
-		} else {
-			panic(errMsg)
-		}
-	}
-
-	// Conditions test names; they never bind them. A declaration in a
-	// condition cannot compile anyway — name the fix instead of
-	// cascading. (Falls through to the normal parse, whose own error
-	// then positions the offending token; the guard path below recovers
-	// more precisely because a guard's shape is fixed.)
+	// cascading. Recover with a dummy condition and parse the real arms
+	// so one error is reported instead of a cascade.
 	declBroken := false
 	if snippet := p.condDeclAttempt(); snippet != "" {
-		errMsg := fmt.Sprintf("`when` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
+		errMsg := fmt.Sprintf("`if` conditions cannot declare or assign (%s); bind it first (`user: ...`), then test the name", snippet)
 		if p.LintMode {
 			p.recordError(errMsg)
 			// Recover with a dummy condition and parse the real
@@ -589,6 +612,17 @@ func (p *Parser) parseIfStatement() *ASTNode {
 		p.advance() // consume pass
 		condition = p.newNode(ASTNode{Type: NODE_UNARY_OP, Value: "not", Children: []*ASTNode{condition}, Line: startLine})
 		passThrough = true
+	} else if p.current().Type == TOKEN_LBRACE {
+		// C/JS-style brace block after `if COND { ... }`: say the Ahoy
+		// spelling once and skip the balanced block.
+		msg := "Ahoy blocks use `then ... $`, not `{ }` braces; write `if COND then ... $`"
+		if p.LintMode {
+			p.recordError(msg)
+		} else {
+			panic(msg)
+		}
+		p.skipBalancedBraces()
+		return p.newNode(ASTNode{Type: NODE_IF_STATEMENT, Line: startLine, Children: []*ASTNode{condition, p.newNode(ASTNode{Type: NODE_BLOCK, Line: p.current().Line})}})
 	} else {
 		current := p.current()
 		errMsg := fmt.Sprintf("Expected 'then', got %s at line %d:%d",
@@ -766,33 +800,67 @@ func (p *Parser) parseIfStatement() *ASTNode {
 	// if would claim an else that belongs to an outer if - and the block
 	// counting would then be off by one.
 	if p.current().Type == TOKEN_ELSE && p.current().Indent == ifIndent {
+		elseLine := p.current().Line
 		p.advance()
 
-		if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_THEN {
-			p.elseWordError()
-			p.advance()
+		if p.current().Type == TOKEN_IF && p.current().Line == elseLine {
+			// `else if` is not an Ahoy spelling. It means exactly `elif`,
+			// so recover by parsing this arm as another condition/body
+			// pair and report just the one spelling error.
+			if p.LintMode {
+				p.recordErrorFix("Ahoy has no `else if`; write `elif COND then ... $`", p.tokenReplaceFix(2, "elif", "Use 'elif'"))
+			} else {
+				panic("Ahoy has no `else if`; write `elif COND then ... $`")
+			}
+			p.advance() // consume `if`
+			elseifCondition := p.parseConditionExpression()
+			if p.current().Type == TOKEN_THEN {
+				p.advance()
+			} else if p.LintMode {
+				p.recordError(fmt.Sprintf("Expected 'then', got %s at line %d:%d",
+					tokenTypeName(p.current().Type), p.current().Line, p.current().Column))
+			}
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+			p.skipWhitespace()
+			p.blockDepth++
+			sawElse = true
+			if p.LintMode {
+				savedVars = p.declaredVars
+				savedFVars = p.functionScope
+				savedAliased = p.scopeAliased
+				p.scopeAliased = true
+			}
+			elseifBody := p.parseBlockUntilEnd("elif", startLine)
+			ifStmt.Children = append(ifStmt.Children, elseifCondition, elseifBody)
+		} else {
+			if p.current().Type == TOKEN_ASSIGN || p.current().Type == TOKEN_THEN {
+				p.elseWordError()
+				p.advance()
+			}
+
+			// Both inline and multiline now require $ to close
+			// Skip optional newlines after else
+			for p.current().Type == TOKEN_NEWLINE {
+				p.advance()
+			}
+
+			p.skipWhitespace()
+			p.blockDepth++ // Opening a block (inline or multiline)
+
+			// The else arm re-arms the alias on the restored parent maps.
+			sawElse = true
+			if p.LintMode {
+				savedVars = p.declaredVars
+				savedFVars = p.functionScope
+				savedAliased = p.scopeAliased
+				p.scopeAliased = true
+			}
+			elseBody := p.parseBlockUntilEnd("else", startLine)
+
+			ifStmt.Children = append(ifStmt.Children, elseBody)
 		}
-
-		// Both inline and multiline now require $ to close
-		// Skip optional newlines after else
-		for p.current().Type == TOKEN_NEWLINE {
-			p.advance()
-		}
-
-		p.skipWhitespace()
-		p.blockDepth++ // Opening a block (inline or multiline)
-
-		// The else arm re-arms the alias on the restored parent maps.
-		sawElse = true
-		if p.LintMode {
-			savedVars = p.declaredVars
-			savedFVars = p.functionScope
-			savedAliased = p.scopeAliased
-			p.scopeAliased = true
-		}
-		elseBody := p.parseBlockUntilEnd("else", startLine)
-
-		ifStmt.Children = append(ifStmt.Children, elseBody)
 	}
 
 	// Restore parent scope after all branches. functionScope keeps the else
@@ -2497,6 +2565,12 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 
 	arms := make([]*WhenArm, 0, 1)
 	var elseBody *ASTNode
+	// Compile-time arms are mutually exclusive: declarations made in one arm
+	// must not look like redeclarations in the next. Each arm parses against
+	// the pre-#if snapshot, and the union of all arms' declarations is
+	// restored afterwards so references after the block resolve.
+	whenBase := p.captureWhenState()
+	whenUnion := p.captureWhenState()
 
 	for {
 		negated := false
@@ -2528,8 +2602,10 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 		p.blockDepth++
 		savedConstructIndent := p.constructIndent
 		p.constructIndent = whenIndent
+		p.restoreWhenState(whenBase)
 		body := p.parseBlockUntilEnd("#if", startLine)
 		p.constructIndent = savedConstructIndent
+		whenUnion.mergeWhenDelta(whenBase, p.captureWhenState())
 		arms = append(arms, &WhenArm{Condition: condExpr, Flag: condValue, Body: body})
 
 		for p.current().Type == TOKEN_NEWLINE || p.current().Type == TOKEN_DEDENT || p.current().Type == TOKEN_SEMICOLON {
@@ -2551,13 +2627,16 @@ func (p *Parser) parseWhenStatement() *ASTNode {
 			}
 			p.skipWhitespace()
 			p.blockDepth++
+			p.restoreWhenState(whenBase)
 			elseBody = p.parseBlockUntilEnd("else", startLine)
+			whenUnion.mergeWhenDelta(whenBase, p.captureWhenState())
 			break
 		}
 
 		break
 	}
 
+	p.restoreWhenState(whenUnion)
 	children := make([]*ASTNode, 0, len(arms)+1)
 	for _, arm := range arms {
 		children = append(children, arm.Body)
@@ -2621,6 +2700,11 @@ func (p *Parser) ahoyIsPrintCall() bool {
 
 func (p *Parser) parseAhoyStatement() *ASTNode {
 	if p.ahoyIsPrintCall() {
+		msg := "`ahoy(...)` print shorthand was removed; use `print(...)` instead"
+		if !p.LintMode {
+			panic(msg)
+		}
+		p.recordErrorFix(msg, p.tokenReplaceFix(4, "print", "Use print(...)"))
 		p.expect(TOKEN_AHOY)
 		return p.parsePrintLikeCall("print")
 	}
@@ -2648,9 +2732,9 @@ func (p *Parser) parseAhoySpawnNode() *ASTNode {
 		call = p.parsePrimaryExpression()
 	default:
 		if p.LintMode {
-			p.recordError("'ahoy' starts a task and needs a call: ahoy f(args) (or use ahoy(...) to print)")
+			p.recordError("'ahoy' starts a task and needs a call: ahoy f(args); use print(...) to print")
 		} else {
-			panic(fmt.Sprintf("'ahoy' starts a task and needs a call: ahoy f(args) at line %d", ahoyToken.Line))
+			panic(fmt.Sprintf("'ahoy' starts a task and needs a call: ahoy f(args); use print(...) to print at line %d", ahoyToken.Line))
 		}
 	}
 
@@ -2853,13 +2937,19 @@ func (p *Parser) parseReturnStatement() *ASTNode {
 func (p *Parser) parseAssertStatement() *ASTNode {
 	assertToken := p.expect(TOKEN_ASSERT)
 
+	// Capture the condition's token range so the generated code can report
+	// the Ahoy spelling (not the generated C expression) on failure.
+	startPos := p.pos
+
 	// Parse the condition expression
 	condition := p.parseExpression()
+	endPos := p.pos
 
 	return p.newNode(ASTNode{
-		Type:     NODE_ASSERT_STATEMENT,
-		Line:     assertToken.Line,
-		Children: []*ASTNode{condition},
+		Type:       NODE_ASSERT_STATEMENT,
+		Line:       assertToken.Line,
+		Children:   []*ASTNode{condition},
+		SourceText: tokensText(p.tokens[startPos:endPos]),
 	})
 }
 
@@ -3329,4 +3419,174 @@ func (p *Parser) parseWalrusAssignment() *ASTNode {
 		Children: []*ASTNode{value},
 		Line:     line,
 	})
+}
+
+// recordForeignConstruct reports a foreign-language construct, skipping its
+// whole block so the remaining file still lints normally.
+func (p *Parser) recordForeignConstruct(msg string) {
+	if !p.LintMode {
+		panic(msg)
+	}
+	p.recordError(msg)
+	p.skipForeignConstruct()
+}
+
+// skipForeignConstruct advances past the current statement line and any
+// indented body, plus a single closing `$` at the statement's indent when the
+// foreign block used Ahoy's do/`$` shape. It never consumes the next
+// same-indent statement.
+func (p *Parser) skipForeignConstruct() {
+	startIndent := p.current().Indent
+	for p.current().Type != TOKEN_NEWLINE && p.current().Type != TOKEN_EOF {
+		p.advance()
+	}
+	if p.current().Type == TOKEN_NEWLINE {
+		p.advance()
+	}
+	sawBody := false
+	for p.current().Type != TOKEN_EOF {
+		switch p.current().Type {
+		case TOKEN_NEWLINE, TOKEN_SEMICOLON, TOKEN_INDENT, TOKEN_DEDENT:
+			p.advance()
+			continue
+		case TOKEN_END:
+			if p.current().Indent == startIndent {
+				p.advance()
+				return
+			}
+			p.advance()
+			continue
+		}
+		ind := p.current().Indent
+		if ind <= startIndent {
+			if sawBody || ind < startIndent {
+				return
+			}
+			// Same-indent next statement (empty body).
+			return
+		}
+		sawBody = true
+		p.advance()
+	}
+}
+
+// skipBalancedBraces consumes from an opening `{` to its matching `}`.
+func (p *Parser) skipBalancedBraces() {
+	depth := 0
+	for p.current().Type != TOKEN_EOF {
+		switch p.current().Type {
+		case TOKEN_LBRACE:
+			depth++
+		case TOKEN_RBRACE:
+			depth--
+			if depth <= 0 {
+				p.advance()
+				return
+			}
+		}
+		p.advance()
+	}
+}
+
+// parserWhenSnapshot is the set of declaration tables a compile-time `#if`
+// arm must not share with its sibling arms.
+type parserWhenSnapshot struct {
+	constants       map[string]int
+	constantsInMain map[string]bool
+	constantUsages  map[string][]int
+	declaredVars    map[string]int
+	variableTypes   map[string]string
+	functionScope   map[string]string
+	functions       map[string]*FunctionSignature
+	structs         map[string]*StructDefinition
+	enums           map[string]*EnumDefinition
+	sums            map[string]bool
+	sumDefs         map[string]*SumDefinition
+	typeAliases     map[string]string
+	distinctTypes   map[string]string
+	soaStructs      map[string]bool
+	contracts       map[string]*ContractDefinition
+}
+
+func whenCopyMap[K comparable, V any](m map[K]V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func whenMergeMap[K comparable, V any](base, cur, acc map[K]V) map[K]V {
+	if cur == nil {
+		return acc
+	}
+	if acc == nil {
+		acc = make(map[K]V, len(cur))
+	}
+	for k, v := range cur {
+		if bv, ok := base[k]; ok && reflect.DeepEqual(bv, v) {
+			continue
+		}
+		acc[k] = v
+	}
+	return acc
+}
+
+func (p *Parser) captureWhenState() *parserWhenSnapshot {
+	return &parserWhenSnapshot{
+		constants:       whenCopyMap(p.constants),
+		constantsInMain: whenCopyMap(p.constantsInMain),
+		constantUsages:  whenCopyMap(p.constantUsages),
+		declaredVars:    whenCopyMap(p.declaredVars),
+		variableTypes:   whenCopyMap(p.variableTypes),
+		functionScope:   whenCopyMap(p.functionScope),
+		functions:       whenCopyMap(p.functions),
+		structs:         whenCopyMap(p.structs),
+		enums:           whenCopyMap(p.enums),
+		sums:            whenCopyMap(p.sums),
+		sumDefs:         whenCopyMap(p.sumDefs),
+		typeAliases:     whenCopyMap(p.typeAliases),
+		distinctTypes:   whenCopyMap(p.distinctTypes),
+		soaStructs:      whenCopyMap(p.soaStructs),
+		contracts:       whenCopyMap(p.contracts),
+	}
+}
+
+func (p *Parser) restoreWhenState(s *parserWhenSnapshot) {
+	p.constants = whenCopyMap(s.constants)
+	p.constantsInMain = whenCopyMap(s.constantsInMain)
+	p.constantUsages = whenCopyMap(s.constantUsages)
+	p.declaredVars = whenCopyMap(s.declaredVars)
+	p.variableTypes = whenCopyMap(s.variableTypes)
+	p.functionScope = whenCopyMap(s.functionScope)
+	p.functions = whenCopyMap(s.functions)
+	p.structs = whenCopyMap(s.structs)
+	p.enums = whenCopyMap(s.enums)
+	p.sums = whenCopyMap(s.sums)
+	p.sumDefs = whenCopyMap(s.sumDefs)
+	p.typeAliases = whenCopyMap(s.typeAliases)
+	p.distinctTypes = whenCopyMap(s.distinctTypes)
+	p.soaStructs = whenCopyMap(s.soaStructs)
+	p.contracts = whenCopyMap(s.contracts)
+}
+
+func (s *parserWhenSnapshot) mergeWhenDelta(base, cur *parserWhenSnapshot) {
+	s.constants = whenMergeMap(base.constants, cur.constants, s.constants)
+	s.constantsInMain = whenMergeMap(base.constantsInMain, cur.constantsInMain, s.constantsInMain)
+	s.constantUsages = whenMergeMap(base.constantUsages, cur.constantUsages, s.constantUsages)
+	s.declaredVars = whenMergeMap(base.declaredVars, cur.declaredVars, s.declaredVars)
+	s.variableTypes = whenMergeMap(base.variableTypes, cur.variableTypes, s.variableTypes)
+	s.functionScope = whenMergeMap(base.functionScope, cur.functionScope, s.functionScope)
+	s.functions = whenMergeMap(base.functions, cur.functions, s.functions)
+	s.structs = whenMergeMap(base.structs, cur.structs, s.structs)
+	s.enums = whenMergeMap(base.enums, cur.enums, s.enums)
+	s.sums = whenMergeMap(base.sums, cur.sums, s.sums)
+	s.sumDefs = whenMergeMap(base.sumDefs, cur.sumDefs, s.sumDefs)
+	s.typeAliases = whenMergeMap(base.typeAliases, cur.typeAliases, s.typeAliases)
+	s.distinctTypes = whenMergeMap(base.distinctTypes, cur.distinctTypes, s.distinctTypes)
+	s.soaStructs = whenMergeMap(base.soaStructs, cur.soaStructs, s.soaStructs)
+	s.contracts = whenMergeMap(base.contracts, cur.contracts, s.contracts)
 }

@@ -6,6 +6,9 @@ import (
 )
 
 func freeWarnings(src string) []string {
+	old := StrictLint
+	StrictLint = true
+	defer func() { StrictLint = old }()
 	_, errs := ParseLintWithPath(Tokenize(src), "flow.ahoy")
 	out := make([]string, 0, len(errs))
 	for _, err := range errs {

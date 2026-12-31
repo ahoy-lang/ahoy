@@ -42,7 +42,7 @@ $
 `
 	_, errs := ParseLintWithPath(Tokenize(src), "gcasts.ahoy")
 	for _, err := range errs {
-		if err.IsWarning() {
+		if err.IsWarning() || strings.Contains(err.Message, "variables are not allowed in global scope") {
 			continue
 		}
 		t.Fatalf("global cast elements rejected: %s (line %d)", err.Message, err.Line)

@@ -20,7 +20,7 @@ var builtinMethodNames = map[string]bool{}
 func init() {
 	// stdlib.go, Category "builtin".
 	for _, name := range []string{
-		"assert", "exit", "float", "free", "input", "int", "len", "log",
+		"assert", "exit", "float", "free", "input", "int", "log",
 		"panic", "print", "rand", "rand_range", "randi", "randf", "read_json", "sleep", "str",
 		"typeof", "write_json", "f32",
 		// concurrency: joins every task spawned by the current function
@@ -97,6 +97,11 @@ func init() {
 		builtinMethodNames[name] = true
 	}
 
+	// Call-only helpers: dbg(x) returns x and logs its source/value to
+	// stderr; test_seed() is the AHOY_TEST_SEED value for seeded test runs.
+	builtinCallNames["dbg"] = true
+	builtinCallNames["test_seed"] = true
+
 	// Explicit checked-arithmetic builtins (15.6): checked_add for int plus
 	// checked_<op>_<width> for i8/u8/i16/u16/i32/u32/i64/u64.
 	for _, op := range []string{"add", "sub", "mul", "div", "mod"} {
@@ -138,7 +143,7 @@ func init() {
 
 	// Handled directly by the code generator rather than by stdlib.go.
 	for _, name := range []string{
-		"ahoy",      // alias for print
+		"ahoy",      // task spawn keyword (print shorthand was removed; use print)
 		"sprintf",   // C (dynamic sizing; see format)
 		"format",    // safe dynamic formatter (snprintf probe + malloc)
 		"from_code", // UTF-8 encode of a codepoint (Tier-3 Feature 2)

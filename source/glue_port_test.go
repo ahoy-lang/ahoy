@@ -126,19 +126,19 @@ const gluePortHarness = `
   print(str_hash("scene:name:42"))
   a: string = ahoy_str_append_char("abc", 100)
   print(a)
-  print(len(a))
+  print(length(a))
   b: string = ahoy_str_backspace("abcd")
   print(b)
-  print(len(b))
+  print(length(b))
   e: string = ahoy_str_backspace("")
-  print(len(e))
+  print(length(e))
   s2: string = "aéb"
   print(s2.byte_len())
   q: string = ahoy_read_quiet(inpath)
   print(q)
-  print(len(q))
+  print(length(q))
   missing: string = ahoy_read_quiet("/nonexistent/glue_port_missing.txt")
-  print(len(missing))
+  print(length(missing))
 $
 `
 

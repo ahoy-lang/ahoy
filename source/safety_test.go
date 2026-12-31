@@ -80,7 +80,7 @@ $
 	}
 }
 
-func TestSafetyDupDeprecatedWarns(t *testing.T) {
+func TestSafetyDupAliasRemoved(t *testing.T) {
 	src := `@ main || do
 	a: [1, 2, 3]
 	b: a.dup()
@@ -89,12 +89,12 @@ $
 `
 	found := false
 	for _, e := range allDiagnosticsFor(src) {
-		if e.IsWarning() && strings.Contains(e.Message, "dup' is deprecated") {
+		if !e.IsWarning() && strings.Contains(e.Message, "'.dup()' was removed; use '.dupe()'") {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("expected dup-deprecated warning, got %v", allDiagnosticsFor(src))
+		t.Errorf("expected dup-removed error, got %v", allDiagnosticsFor(src))
 	}
 }
 
@@ -289,7 +289,7 @@ func TestSafetyDivByZeroIsError(t *testing.T) {
 	print(y)
 $
 `
-	msgs := diagnosticsFor(src)
+	msgs := strictDiagnosticsFor(src)
 	found := false
 	for _, m := range msgs {
 		if strings.Contains(m, "Division by zero") {

@@ -18,6 +18,16 @@ func diagnosticsFor(src string) []string {
 	return fatalMessages(errs)
 }
 
+// strictDiagnosticsFor is diagnosticsFor with the opt-in strict lint tier on
+// (used by checks that are themselves strict-only, such as literal / 0).
+func strictDiagnosticsFor(src string) []string {
+	old := ahoy.StrictLint
+	ahoy.StrictLint = true
+	defer func() { ahoy.StrictLint = old }()
+	_, errs := ahoy.ParseLintWithPath(ahoy.Tokenize(src), "test.ahoy")
+	return fatalMessages(errs)
+}
+
 func fatalMessages(errs []ahoy.ParseError) []string {
 	out := make([]string, 0, len(errs))
 	for _, e := range errs {
@@ -104,8 +114,8 @@ func TestBuiltinsAndCastsAreNotReported(t *testing.T) {
 	msgs := diagnosticsFor(`program p
 @ main || do
 	items: [1, 2, 3]
-	ahoy ("hi")
-	n: len(items)
+	print("hi")
+	n: length(items)
 	i: int("5")
 	f: float("1.5")
 	items.push(4)
@@ -324,8 +334,12 @@ $
 	wantNoError(t, fatalMessages(errs), "is not defined")
 }
 
-// allDiagnosticsFor returns every diagnostic, warnings included.
+// allDiagnosticsFor returns every diagnostic, warnings included, so it turns
+// on the opt-in strict lint tier for the duration of the parse.
 func allDiagnosticsFor(src string) []ahoy.ParseError {
+	old := ahoy.StrictLint
+	ahoy.StrictLint = true
+	defer func() { ahoy.StrictLint = old }()
 	_, errs := ahoy.ParseLintWithPath(ahoy.Tokenize(src), "test.ahoy")
 	return errs
 }

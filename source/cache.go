@@ -27,6 +27,7 @@ type FileCache struct {
 	// parse, and therefore skips validation too. Without this, compiling with
 	// -cache would silently drop every diagnostic after the first run.
 	SemanticErrors []ahoy.ParseError
+	LexicalErrors  []ahoy.ParseError
 	// Tokens is the parsed token stream. Cached so a per-file validation
 	// cache miss never has to tokenize unchanged files again.
 	Tokens []ahoy.Token
@@ -181,7 +182,7 @@ type CacheData struct {
 // the bump an older cached AST would decode them as zero and generic calls
 // would skip monomorphization.
 // v5 added FileCache.Tokens and per-file FileValidations.
-const cacheFormatVersion = 5
+const cacheFormatVersion = 7
 
 // getCacheFileName returns the cache file name for the current program
 func (bc *BuildCache) getCacheFileName() string {
@@ -369,6 +370,7 @@ func (bc *BuildCache) GetCachedFile(filePath string) (*PackageFile, bool) {
 		AST:            cached.AST,
 		Content:        cached.Content,
 		SemanticErrors: cached.SemanticErrors,
+		LexicalErrors:  cached.LexicalErrors,
 		Tokens:         cached.Tokens,
 	}, true
 }
@@ -399,6 +401,7 @@ func (bc *BuildCache) CacheFile(pf *PackageFile) {
 		Content:        pf.Content,
 		ProgramName:    pf.ProgramName,
 		SemanticErrors: pf.SemanticErrors,
+		LexicalErrors:  pf.LexicalErrors,
 		Tokens:         pf.Tokens,
 	}
 	bc.dirty = true

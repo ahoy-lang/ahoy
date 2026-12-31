@@ -954,18 +954,21 @@ func TestConvertXorAssignDifferential(t *testing.T) {
 const fnTypedefParamFixture = `#include <stdio.h>
 typedef void sink_fn(void *ctx, void *data, int size);
 struct Ctx { sink_fn *fp; void *ctx; unsigned char buf[64]; int n; };
-static void emit(struct Ctx *s, unsigned char c) { s->buf[s->n++] = c; }
+static void emit(void *ctx, void *data, int size) {
+    struct Ctx *s = (struct Ctx *)ctx;
+    (void)data;
+    s->buf[s->n++] = (unsigned char)size;
+}
 static void start(struct Ctx *s, sink_fn *fp, void *ctx) { s->fp = fp; s->ctx = ctx; }
 static void callit(sink_fn *fp, void *ctx) { fp(ctx, 0, 3); }
-static int sink(void *ctx, void *data, int size) { (void)ctx; (void)data; return size; }
 int main(void) {
     struct Ctx s = {0};
-    start(&s, emit, 0);
+    start(&s, emit, &s);
     s.fp(&s, 0, 65);
     s.fp(&s, 0, 66);
-    printf("%d %d %d\n", s.buf[0], s.buf[1], sink(0, 0, 7));
-    callit(sink, 0);
-    printf("ok\n");
+    printf("%d %d\n", s.buf[0], s.buf[1]);
+    callit(emit, &s);
+    printf("%d\n", s.buf[2]);
     return 0;
 }
 `
@@ -1998,7 +2001,7 @@ int main(void) {
 	float sc = scaleRow(&arr[1], 2.0f);
 	printf("scaled %f %f %f %f\n", (double)sc, (double)arr[1][0], (double)arr[1][1], (double)arr[1][2]);
 	struct Item items[4] = {{10,100},{20,200},{30,300},{40,400}};
-	printf("keys %d %d\n", firstKey(items), secondVal(items));
+	printf("keys %d %d\n", firstKey((struct Item (*)[4])items), secondVal((struct Item (*)[4])items));
 	printf("rowsum %f\n", (double)rowSum(arr, 1));
 	return 0;
 }
@@ -2083,7 +2086,7 @@ int main(void) {
 	printf("scaled %f %f %f %f\n", (double)sc, (double)arr[1][0], (double)arr[1][1], (double)arr[1][2]);
 	printf("first %f %f\n", (double)sumFirst(&arr[1]), (double)sumFirst(&arr[2]));
 	struct Item items[4] = {{10,100},{20,200},{30,300},{40,400}};
-	int bv = bumpItems(items);
+	int bv = bumpItems((struct Item (*)[4])items);
 	printf("bump %d %d %d\n", bv, items[0].key, items[1].val);
 	float av = scaleAssign(&arr[3], 3.0f);
 	printf("assign %f %f\n", (double)av, (double)arr[3][2]);
@@ -2148,7 +2151,7 @@ int main(void) {
 	scaleFirstRow(arr, 10.0f);
 	printf("scaled %f %f\n", (double)before, (double)arr[0][1]);
 	printf("outer %f %f\n", (double)sumOuter(arr, 4), (double)sumOuter(&arr[0], 4));
-	printf("whole %f\n", (double)sumWhole(&arr[0]));
+	printf("whole %f\n", (double)sumWhole((float (*)[4][3])&arr[0]));
 	printf("rowsum %f\n", (double)sumFirstRow(&arr[2]));
 	return 0;
 }
@@ -2200,7 +2203,7 @@ int main(void) {
 	float v = viaScale(&arr[1], 2.0f);
 	printf("scale %f %f %f %f\n", (double)v, (double)arr[1][0], (double)arr[1][1], (double)arr[1][2]);
 	struct Item items[3] = {{3,30},{1,10},{2,20}};
-	int b = viaBump(items);
+	int b = viaBump((struct Item (*)[3])items);
 	printf("bump %d %d %d\n", b, items[1].val, items[2].key);
 	printf("local %f\n", (double)viaLocal());
 	return 0;
@@ -2269,7 +2272,7 @@ int main(void) {
 	float v = wrapAdd(&arr[1], 2.0f);
 	printf("add %f %f %f %f\n", (double)v, (double)arr[1][0], (double)arr[1][1], (double)arr[1][2]);
 	struct Item items[3] = {{3,30},{1,10},{2,20}};
-	int b = wrapBump(items);
+	int b = wrapBump((struct Item (*)[3])items);
 	printf("bump %d %d %d\n", b, items[1].val, items[2].key);
 	float c = wrapCmp(&arr[2], 1.0f);
 	printf("cmp %f %f\n", (double)c, (double)arr[2][0]);
@@ -2422,7 +2425,7 @@ int main(void) {
 	float *m = viaMutRow(&arr[3]);
 	printf("mutrow %f %f\n", (double)arr[3][1], (double)m[0]);
 	struct Item items[3] = {{3,30},{1,10},{2,20}};
-	struct Item *iq = viaIdentStruct(items);
+	struct Item *iq = viaIdentStruct((struct Item (*)[3])items);
 	iq[1].val = 55;
 	iq[0].key = 33;
 	printf("struct %d %d %d\n", items[0].key, items[1].val, items[2].val);
@@ -2490,7 +2493,7 @@ static float forwardMixed2(float (*pts)[3]) {
 }
 static float forwardDecay(float (*pts)[3]) {
 	float *r = pts[1];
-	return mixedSum(r);
+	return mixedSum((float (*)[3])r);
 }
 static float forwardScale(float (*pts)[3], float f) {
 	return mixedScale(&pts[1], f);
@@ -2683,7 +2686,7 @@ int main(void) {
 	float *m = viaPickMut(&arr[2], 0);
 	printf("mut %f %f %f\n", (double)arr[2][1], (double)m[0], (double)arr[2][2]);
 	struct Item items[3] = {{10,100},{20,200},{30,300}};
-	struct Item *iq = viaPickStruct(items);
+	struct Item *iq = viaPickStruct((struct Item (*)[3])items);
 	iq[0].val = 55;
 	printf("struct %d %d %d\n", items[1].val, items[0].val, items[2].val);
 	float *q3 = viaPick(&arr[0], 0);
@@ -2834,7 +2837,7 @@ int main(void) {
 	}
 	float b0[3] = {1,2,3};
 	struct Node nodes[2] = {{b0, 100}, {b0, 200}};
-	float *q = viaField(nodes);
+	float *q = viaField((struct Node (*)[2])nodes);
 	q[1] = 99.0f;
 	printf("field %d %f %f\n", nodes[0].val, b0[1], q[0]);
 	if (viaNull(&arr[0])) {
@@ -2898,7 +2901,7 @@ int main(void) {
 	}
 	struct Item items[3] = {{10,100},{20,200},{30,300}};
 	struct Item srcItems[3] = {{11,111},{22,222},{33,333}};
-	struct Item *iq = viaMemcpyS(items, srcItems);
+	struct Item *iq = viaMemcpyS((struct Item (*)[3])items, srcItems);
 	printf("struct %d %d\n", items[1].val, iq[1].key);
 	iq[2].val = 55;
 	printf("structw %d %d\n", items[2].val, iq[2].val);
@@ -2975,10 +2978,10 @@ int main(void) {
 	}
 	struct Item ia[2] = {{10,100},{20,200}};
 	struct Item ib[2] = {{30,300},{40,400}};
-	struct Item *iq = viaPickS(ia, ib, 0);
+	struct Item *iq = viaPickS((struct Item (*)[2])ia, (struct Item (*)[2])ib, 0);
 	iq[0].val = 55;
 	printf("struct %d %d %d\n", ib[0].val, ia[0].val, iq[0].key);
-	if (viaPickS(ia, ib, 1)) {
+	if (viaPickS((struct Item (*)[2])ia, (struct Item (*)[2])ib, 1)) {
 		printf("scond %d\n", ia[1].key);
 	}
 	return 0;
@@ -3119,7 +3122,7 @@ int main(void) {
 	}
 	struct Item ia[2] = {{10,100},{20,200}};
 	struct Item ib[2] = {{30,300},{40,400}};
-	struct Item *iq = via2S(ia, ib, 1);
+	struct Item *iq = via2S((struct Item (*)[2])ia, (struct Item (*)[2])ib, 1);
 	iq[0].val = 55;
 	printf("struct %d %d %d\n", ia[1].val, ib[0].val, iq[0].key);
 	return 0;
@@ -3167,13 +3170,13 @@ static float *viaBuf2(struct Node (*p)[2], int flag) {
 }
 int main(void) {
 	struct Node nodes[2] = {{{1,2,3},100}, {{4,5,6},200}};
-	float *q = viaBuf(nodes);
+	float *q = viaBuf((struct Node (*)[2])nodes);
 	q[1] = 99.0f;
 	printf("buf %d %f %f\n", nodes[0].val, nodes[0].buf[1], q[0]);
-	float *q2 = viaBuf2(nodes, 1);
+	float *q2 = viaBuf2((struct Node (*)[2])nodes, 1);
 	q2[0] = 77.0f;
 	printf("buf2 %d %f %f\n", nodes[0].val, nodes[0].buf[2], q2[1]);
-	if (viaBuf(nodes)) {
+	if (viaBuf((struct Node (*)[2])nodes)) {
 		printf("cond %d %f\n", nodes[0].val, nodes[0].buf[1]);
 	}
 	return 0;
@@ -3605,17 +3608,17 @@ static float *viaBufPick(struct Node (*p)[2], int f) {
 }
 int main(void) {
 	struct Node nodes[2] = {{{1,2,3},100}, {{4,5,6},200}};
-	float *q = viaBufAt(nodes, 2);
+	float *q = viaBufAt((struct Node (*)[2])nodes, 2);
 	q[0] = 99.0f;
 	printf("at2 %f %f %d\n", nodes[0].buf[2], nodes[0].buf[0], nodes[0].val);
-	float *q2 = viaBufPick(nodes, 0);
+	float *q2 = viaBufPick((struct Node (*)[2])nodes, 0);
 	q2[0] = 88.0f;
 	printf("pick0 %f %f\n", nodes[0].buf[1], nodes[0].buf[0]);
-	float *q3 = viaBufPick(nodes, 1);
+	float *q3 = viaBufPick((struct Node (*)[2])nodes, 1);
 	q3[2] = 77.0f;
 	printf("pick1 %f %f\n", nodes[0].buf[2], nodes[0].buf[1]);
 	float *cq;
-	if ((cq = viaBufAt(nodes, 1))) cq[0] = 55.0f;
+	if ((cq = viaBufAt((struct Node (*)[2])nodes, 1))) cq[0] = 55.0f;
 	printf("cond %f %f\n", nodes[0].buf[1], nodes[0].buf[2]);
 	return 0;
 }
@@ -4083,7 +4086,7 @@ int main(void) {
 	float *q4 = memberAddr(&nodes[0], 2);
 	q4[0] = 66.0f;
 	printf("memb %f %f %d\n", (double)nodes[0].buf[2], (double)nodes[0].buf[0], nodes[0].val);
-	float *q5 = viaMemberAddr(nodes, 1);
+	float *q5 = viaMemberAddr((struct Node (*)[2])nodes, 1);
 	q5[0] = 55.0f;
 	printf("viamemb %f %f\n", (double)nodes[0].buf[1], (double)nodes[0].buf[0]);
 	return 0;

@@ -24,7 +24,7 @@ import (
 //
 // This complements (and never replaces) the generated-C cache: a full hit is
 // still cheaper because it skips emission too.
-const typedIRCacheVersion = "3"
+const typedIRCacheVersion = "4"
 
 func typedIRCacheProgramName(programName, sourceFile, target string) string {
 	return codegenCacheProgramName(programName, sourceFile, target)
@@ -36,6 +36,10 @@ func typedIRCacheKey(packages []*Package, defines []string) string {
 	b.WriteString(typedIRCacheVersion)
 	b.WriteString("\x00validation:")
 	b.WriteString(validationFingerprint(packages, defines))
+	// Checked-arithmetic mode changes lowering/optimization (no constant
+	// folding of trapping integer ops), so it is part of the IR identity.
+	b.WriteString("\x00flags:")
+	b.WriteString(typedIRCheckedFlagKey())
 	b.WriteString("\x00go:")
 	b.WriteString(runtime.Version())
 	appendCompilerIdentity(&b)

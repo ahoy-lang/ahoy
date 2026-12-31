@@ -12,6 +12,27 @@ import (
 
 func setTypedIRDefines(defines []string) { typedir.SetDefines(defines) }
 
+// setTypedIRRuntimeOptions publishes the codegen flags that change typed-IR
+// lowering, optimization or emission (dbg logging, checked arithmetic).
+// Lowering/optimizing consume CheckedArith (constant ops must not fold away a
+// trap); emission consumes both.
+func setTypedIRRuntimeOptions() {
+	typedir.SetRuntimeOptions(typedir.RuntimeOptions{
+		Dbg:          !releaseCodegen,
+		CheckedArith: checkedArithmetic,
+	})
+}
+
+// typedIRCheckedFlagKey is folded into the lowered-IR and lower-cache keys so
+// checked and unchecked runs never share a cached IR (constant folding and
+// assert-driven NoFold differ).
+func typedIRCheckedFlagKey() string {
+	if checkedArithmetic {
+		return "chk=1"
+	}
+	return "chk=0"
+}
+
 // Reload modes run their own codegen outside the main compile pipeline. These
 // globals carry the backend choice and already-resolved inputs into those
 // paths; they are written once at startup and read only while the mode runs.
@@ -33,11 +54,12 @@ func typedIRLowerCache(program, context string, enabled bool) typedir.LowerCache
 	if err != nil || base == "" {
 		base = os.TempDir()
 	}
-	dir := filepath.Join(base, "ahoy", "build", "typedir-lower", program+"-"+computeChecksum(context))
+	dir := filepath.Join(base, "ahoy", "build", "typedir-lower", program+"-"+computeChecksum(context+"\x00"+typedIRCheckedFlagKey()))
 	return typedir.NewDiskLowerCache(dir)
 }
 
 func buildTypedIRProgramWithCache(ast *ahoy.ASTNode, sourceFile string, cache typedir.LowerCache, packageASTs []*ahoy.ASTNode) (*typedir.Program, error) {
+	setTypedIRRuntimeOptions()
 	program, err := typedir.BuildWithCache(ast, sourceFile, cache, packageASTs...)
 	if err != nil {
 		return nil, err
@@ -88,6 +110,7 @@ func emitTypedIRC(program *typedir.Program) (string, map[string]string, error) {
 }
 
 func emitTypedIRCWithCache(program *typedir.Program, cache typedir.EmitterCache) (string, map[string]string, error) {
+	setTypedIRRuntimeOptions()
 	c, err := typedir.EmitC11WithCache(program, cache)
 	if err != nil {
 		return "", nil, err

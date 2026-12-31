@@ -44,7 +44,7 @@ $
 	c: string = "seed"
 	c = a + b
 	d: string = f"v-{a}"
-	e: string = a.dup()
+	e: string = a.dupe()
 	f: string = mk()
 	f = mk() + e
 	print(c)
