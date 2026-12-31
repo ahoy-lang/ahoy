@@ -460,8 +460,11 @@ func TestTypedIRTaskGroupReportParity(t *testing.T) {
 	source := "parity_tasks.ahoy"
 	src := `program parity_tasks
 @ slow |xs:array[int]| void do
-	sleep(1)
-	xs[0] = 7
+	total: int = 0
+	loop i:0 to 50000000 do
+		total += i & 1
+	$
+	xs[0] = total
 $
 
 @ main || do
