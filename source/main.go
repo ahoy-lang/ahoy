@@ -412,7 +412,11 @@ func findSeaCompiler() (string, error) {
 			return dest, nil
 		}
 		fmt.Printf("Building sea compiler from %s ...\n", repoDir)
-		cmd := exec.Command(goBin, "build", "-o", dest, ".")
+		buildPkg := "."
+		if _, err := os.Stat(filepath.Join(repoDir, "cmd", "ccompiler", "main.go")); err == nil {
+			buildPkg = "./cmd/ccompiler"
+		}
+		cmd := exec.Command(goBin, "build", "-o", dest, buildPkg)
 		cmd.Dir = repoDir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("building sea compiler: %w\n%s", err, out)
@@ -3052,7 +3056,7 @@ func main() {
 			}
 			seaBackendFlag := ""
 			seaFallback := false
-			seaArgs := []string{combined, "-o", executable}
+			seaArgs := []string{combined, "-o", executable, "-no-default-raylib"}
 			if tokenFirst {
 				seaBackendFlag = "-token-pass"
 				seaArgs = append(seaArgs, "-token-pass")

@@ -991,6 +991,9 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("char* ahoy_arena_sprintf(AhoyArena* a, const char* fmt, ...);\n")
 	gen.header.WriteString("char* ahoy_owned_sprintf(const char* fmt, ...);\n")
 	gen.header.WriteString("size_t ahoy_arena_high_water(AhoyArena* a);\n\n")
+	// POSIX helpers (sleep/usleep/read/write/...) are used by generated
+	// code and runtime helpers in every translation unit, not only main.c.
+	gen.header.WriteString("#ifndef _WIN32\n#include <unistd.h>\n#endif\n")
 	for _, include := range systemIncludes {
 		if strings.HasSuffix(include, ".h") && (strings.HasPrefix(include, "/") || strings.HasPrefix(include, ".")) {
 			gen.header.WriteString("#include \"")
