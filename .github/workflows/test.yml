@@ -33,6 +33,10 @@ jobs:
           cd source
           go build -o ahoy-compiler .
 
+      - name: Documentation code snippets
+        run: |
+          python3 scripts/check_doc_snippets.py --compiler source/ahoy-compiler
+
       - name: Parser and checker tests
         run: |
           cd pkg
