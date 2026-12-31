@@ -70,7 +70,7 @@ $
 	expected.push("8000000000")
 
 	? f-strings print the full width
-	ahoy (f"inline={big}")
+	print(f"inline={big}")
 	expected.push("inline=3000000000")
 
 	print(expected)

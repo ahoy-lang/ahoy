@@ -21,7 +21,7 @@ print("Sum:", x + y)
 expected.push("Sum: 30")
 
 ? test ahoy
-ahoy("Sum:", x + y)
+print("Sum:", x + y)
 expected.push("Sum: 30")
 
 ? Print expected

@@ -131,7 +131,7 @@ func TestLoopWithAllocationKeepsArenaMark(t *testing.T) {
 	total: int = 0
 	loop i:0 to 100 do
 		s: f"x{i}"
-		total = total + len(s)
+		total = total + length(s)
 	$
 	print(total)
 $

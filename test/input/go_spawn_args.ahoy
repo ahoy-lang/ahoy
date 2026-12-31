@@ -5,13 +5,13 @@ program go_spawn_args
 ? the task runs.
 
 @ mix |i:int, f:float, s:string, g:f32, out:array[int]| void do
-	code: len(s)
+	code: length(s)
 	out[0] = i + int(f) + int(g) + code
 $
 
 @ sizer |s:string, out:array[int]| void do
 	sleep(1)
-	out[0] = int(len(s))
+	out[0] = int(length(s))
 $
 
 @ main || do

@@ -137,7 +137,7 @@ $
 	total: int = 0
 	loop i:0 to 5000 do
 		s: string = make(i)
-		total = total + len(s)
+		total = total + length(s)
 	$
 	print(total)
 $

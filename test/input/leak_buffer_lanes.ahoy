@@ -33,7 +33,7 @@ program leak_buffer_lanes
 	g: grow(ids, 6)
 	print(g[2])
 	expected.push("16777217")
-	gl: len(g)
+	gl: length(g)
 	print(gl)
 	expected.push("6")
 	print(g[5])
@@ -57,12 +57,12 @@ program leak_buffer_lanes
 	print(fimg[4])
 	expected.push("0")
 	xb: from_bytes_int(fimg)
-	xl: len(xb)
+	xl: length(xb)
 	print(xl)
 	expected.push("0")
 	? ...and int image into the f32 reader
 	xf: from_bytes(img)
-	xfl: len(xf)
+	xfl: length(xf)
 	print(xfl)
 	expected.push("0")
 

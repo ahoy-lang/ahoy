@@ -18,7 +18,7 @@ program leak_bytes_roundtrip
 
 	? image shape: 5 + 3*4 = 17 bytes, LE count 3, lane tag 0 (f32)
 	img: to_bytes(b)
-	il: len(img)
+	il: length(img)
 	print(il)
 	expected.push("17")
 	print(img[0])
@@ -33,7 +33,7 @@ program leak_bytes_roundtrip
 	print(ok)
 	expected.push("1")
 	back: from_bytes(img)
-	bl: len(back)
+	bl: length(back)
 	print(bl)
 	expected.push("3")
 	print(back[0])
@@ -50,7 +50,7 @@ program leak_bytes_roundtrip
 	print(eok)
 	expected.push("1")
 	eback: from_bytes(eimg)
-	el: len(eback)
+	el: length(eback)
 	print(el)
 	expected.push("0")
 
@@ -61,7 +61,7 @@ program leak_bytes_roundtrip
 	print(sok)
 	expected.push("0")
 	sback: from_bytes(trunc)
-	sl: len(sback)
+	sl: length(sback)
 	print(sl)
 	expected.push("0")
 
@@ -91,7 +91,7 @@ program leak_bytes_roundtrip
 	print(hok)
 	expected.push("0")
 	hback: from_bytes(huge)
-	hl: len(hback)
+	hl: length(hback)
 	print(hl)
 	expected.push("0")
 
@@ -104,7 +104,7 @@ program leak_bytes_roundtrip
 	print(rok)
 	expected.push("1")
 	rback: from_bytes(relane)
-	rl: len(rback)
+	rl: length(rback)
 	print(rl)
 	expected.push("0")
 

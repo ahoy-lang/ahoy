@@ -6,7 +6,7 @@ program string_dup
 @ main || do
 	expected: []
 	s: "hello"
-	t: s.dup()
+	t: s.dupe()
 	print(t)
 	expected.push("hello")
 	u: t + "!"

@@ -1225,7 +1225,7 @@ func TestTypedIRBufferAndViewParity(t *testing.T) {
 	b: buffer[int] = buffer_int(3)
 	b[0] = 7
 	b[1] = 9
-	nl: len(b)
+	nl: length(b)
 	n: int = int(nl)
 	print(b[0], n)
 	xs: array[int] = [1, 2, 3, 4]

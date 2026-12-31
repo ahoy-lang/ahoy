@@ -7,7 +7,7 @@ program go_spawn_strings
 	total: int = 0
 	loop i:0 to n do
 		s: f"value {i}"
-		total = total + len(s)
+		total = total + length(s)
 	$
 	out[0] = total
 $

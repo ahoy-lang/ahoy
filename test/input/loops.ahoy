@@ -12,7 +12,7 @@ expected.push("3")
 numbers: [10, 20, 30, 40];
 
 loop num in numbers do
-  ahoy(num) ? should print: 10, 20 (then halt)
+  print(num) ? should print: 10, 20 (then halt)
   if num is 20 then
 			halt
   $
@@ -64,7 +64,7 @@ expected.push("Value: 4")
 ? Loop conditional with symbol operators
 number:2
 loop while number <= 5 do
-    ahoy(f"Count {number}")
+    print(f"Count {number}")
     number= number + 1
 $
 expected.push("Count 2")
@@ -91,7 +91,7 @@ expected.push("Value: 9")
 
 ? Alternative syntax (also works)
 loop i:0 while i < 5 do
-    ahoy(f"Count {i}")
+    print(f"Count {i}")
 $
 expected.push("Count 0")
 expected.push("Count 1")
@@ -101,7 +101,7 @@ expected.push("Count 4")
 
 ? Alternative syntax (also works)
 loop i:0 while i < 2 do
-  ahoy(f"Count {i}")
+  print(f"Count {i}")
 $
 expected.push("Count 0")
 expected.push("Count 1")
@@ -140,7 +140,7 @@ expected.push("[11, 21, 31]")
 
 i=0
 loop while i <= 5 do
-    ahoy(f"Count {i}")
+    print(f"Count {i}")
     i+=1
 $
 expected.push("Count 0")
@@ -152,7 +152,7 @@ expected.push("Count 5")
 
 i=0
 loop while i >= -5 do
-    ahoy(f"Count {i}")
+    print(f"Count {i}")
     i-=1
 $
 expected.push("Count 0")

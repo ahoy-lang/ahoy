@@ -10,7 +10,7 @@ struct Card2:
 $
 
 @ make_card |n:string, t:string| Card2 do
-	c: Card2{name: n.dup(), text: t.dup()}
+	c: Card2{name: n.dupe(), text: t.dupe()}
 	return c
 $
 
