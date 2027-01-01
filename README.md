@@ -8,7 +8,7 @@ A language designed for games.
 
 | Language | Memory | Safety | Debug compile | C interop | Performance | Types | Tooling | Ecosystem | Paradigm | Concurrency | Metaprogramming | Cross-platform | Stability | Misc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, monomorphized generics | 🟡 **3.5/5**<br>LSP, Zed+tree-sitter, DWARF debugger, `-profile`; ecosystem still young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks, `-race`. No channels yet. GL on main thread like most engines | 🟡 **2/5**<br>`#if` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` / `/? ... ?/` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
+| Ahoy 🏴‍☠️ | 🟢 **4/5**<br>Scope autofree + frame/scene arenas. No GC. Hard escapes leak instead of dangling, so not perfect | 🟡 **3.5/5**<br>Bounds-checked. Escapes and `unsafe free` can still UAF | 🟢 **4.5/5** 🚀<br>~65ms for ~6k lines + `tcc`. About half of C. `-cache` helps | 🟢 **5/5**<br>`import "raylib.h"`, call it. C callbacks take Ahoy fns | 🟢 **4.5/5** 🚀<br>Emits C. Bounds checks cost a little. `-release -O3` closes it | 🟢 **4/5**<br>Optional annotations + inference. Sum types, monomorphized generics | 🟡 **3.5/5**<br>LSP, Zed+tree-sitter, DWARF debugger, `-profile`; ecosystem still young | 🟢 **4/5**<br>C libs work direct, no bindings to write. Native Ahoy libs and community still tiny | ⚪ Procedural + structs<br>Go-style methods, closures, Renderer tables. No inheritance | 🟢 **4/5**<br>`ahoy f()` tasks + implicit wait groups, compile-time ownership/race checks (incl. module globals), `-race`, jobs/parloop, channel/mutex/atomic builtins. GL on main thread like most engines | 🟡 **2/5**<br>`#if` constant expressions + compile-time reflection. No comptime exec | 🟢 **5/5**<br>Outputs C. Goes where C goes. Consoles need SDK + engine work, untested | 🟡 **2.5/5**<br>Pre-1.0. Syntax settling, low churn | ⚪ `?` / `/? ... ?/` comments, `$` ends blocks, `halt`/`next`, `is` / `is not`, 0-based |
 | C | 🟡 **3/5**<br>`malloc`/`free` by hand. Full control, your leaks | 🔴 **1/5** 💀<br>No checks. UAF and overflows are on you | 🟢 **5/5** 🚀🚀<br>`tcc` is instant. The baseline | 🟢 **5/5**<br>It is C | 🟢 **5/5** 🚀<br>No overhead. No guardrails either | 🟡 **3/5**<br>Static, weak. Lots of `void*` casts | 🟢 **4/5**<br>`gdb`, `valgrind`, `perf`. Old but complete | 🟢 **5/5**<br>`SDL3`/`raylib` are written in C | ⚪ Procedural<br>Functions + structs | 🟡 **2/5**<br>`pthreads` by hand. Works, all DIY | 🟡 **2.5/5**<br>`#define` / `#ifdef`. Crude, gets the job done | 🟢 **5/5**<br>PS5, Switch, Xbox, WASM. Everywhere | 🟢 **5/5**<br>Stable for decades | ⚪ Headers, `segfault`, no bounds checks |
 | C++ | 🟡 **3/5**<br>Manual + RAII/smart pointers. Better than C | 🔴 **2/5**<br>RAII helps, UB still bites | 🔴 **1.5/5** 🐢💀<br>Headers + templates. Slow iteration | 🟢 **4/5**<br>`extern "C"`. Fine apart from name mangling | 🟢 **5/5** 🚀<br>Zero-cost if it compiles | 🟢 **4/5**<br>Strong. Template errors are rough | 🟢 **4.5/5**<br>CLion, clangd, sanitizers | 🟢 **5/5**<br>Unreal, AAA, all the middleware | ⚪ Multi, OO-heavy<br>Classes, RAII, templates | 🟢 **4/5**<br>`std::thread`, `async`, atomics. Powerful, easy to misuse | 🟢 **4/5**<br>Templates + `constexpr`. Strong, painful errors | 🟢 **5/5**<br>Same reach as C plus console SDKs | 🟢 **5/5**<br>Stable, backwards compatible | ⚪ Header hell, `std::` soup |
 | Rust | 🟢 **4/5**<br>Borrow checker. Safe but you fight it | 🟢 **5/5**<br>No UAF in safe code | 🔴 **1/5** 🐢💀<br>Borrow check + LLVM. Slowest here | 🟡 **2.5/5**<br>`bindgen` + `unsafe`. Works, friction | 🟢 **5/5** 🚀<br>C-like once optimized | 🟢 **5/5 safety, 3.5 productivity**<br>Strict. Slow to write | 🟢 **5/5**<br>`cargo`, `rust-analyzer`, `clippy` | 🟡 **3.5/5**<br>`bevy`, `wgpu`. No AAA yet | ⚪ Multi, ownership<br>Traits, ADTs | 🟢 **5/5**<br>`Send`/`Sync`, `rayon`, `tokio`. Best safety story | 🟢 **4.5/5**<br>Declarative + proc macros, `const fn` | 🟢 **4/5**<br>WASM good. Consoles DIY | 🟢 **5/5**<br>Stable since 1.0, editions | ⚪ Borrow checker fights, `unwrap` spam |
@@ -673,8 +673,11 @@ The compiler proves or rejects shared-memory access, and orders the
 conflicts that remain with an internal readers/writer graph. You never write
 a channel, a select, or a lock:
 
-- a spawned task may **read** globals (Ahoy has no mutable module globals,
-  but static struct fields are tracked), never write them;
+- a spawned task may **read** globals, never write them. Shared storage is
+  tracked for module-level variables (top-level declarations promoted to
+  package globals, e.g. `g: int = 0` beside `@ main`), static struct fields
+  and function-local `static` variables. A parent write while a task reads
+  a global gets an implicit join before the statement;
 - shared arguments are tracked as owned objects. If several spawns touch the
   same object, the runtime orders them: a reader waits for the preceding
   writer, and a writer waits for the preceding writer plus any readers since
@@ -691,6 +694,19 @@ a channel, a select, or a lock:
   rules;
 - a spawning function must receive distinct mutable arguments: `work(x, x)`
   is rejected because its two parameter names would alias one array.
+
+`parloop` / `parloop_retry` chunks and `p.run` / `p.go` / `p.submit` pool
+tasks are checked under the same global-write rule even when the program has
+no `ahoy` spawns. The chunk/task function itself may not write module globals
+or promoted globals, static struct fields, or function-local `static`
+variables; helpers reachable only from task/chunk call sites are checked
+transitively too (`parloop chunk 'x' writes global 'g'...` / `pool task 'x'
+writes global 'g'...`). Helpers that ordinary main-thread code also calls are
+treated as shared helpers (the engine freezes shared state before sharding and
+relies on that caller contract). Mutating shared containers passed through
+arguments or `ctx` (for example writing a chunk's own index range of an array)
+is allowed: ownership of those containers is the caller's responsibility to
+partition and join correctly.
 
 The result is ordinary fork/join parallelism with no user-level locks, no
 runtime ownership checks, and no GIL/GC. Values are copied into the task
@@ -875,7 +891,10 @@ their bit pattern through a generated marshal thunk (exact for
 representable values). Arity is checked: `submit` takes the function and
 at most one argument, and `p.run(fn, a0..a3)` (up to four arguments, with
 `p.result_int/float/ptr` readers) must match the task's parameter count —
-anything else is a compile error, not a crash.
+anything else is a compile error, not a crash. `p.go(fn, a0..a3)` is the
+non-blocking twin: it returns a `job` handle, and `p.join(job)` waits for it
+and stages its result for the same `p.result_*` readers (results are
+thread-local, so concurrent callers do not clobber each other).
 
 ```ahoy
 @ square |n:int| int do
@@ -919,6 +938,70 @@ Jobs are owned by the pool until they are consumed: `wait` consumes its job,
 `drain` consumes each job it hands out, and jobs nobody consumed are freed when
 the pool is destroyed (its variable leaves scope). Do not use a job handle
 after `wait` or after its drain handler has run.
+
+Pool task functions (`submit`/`run`/`go`) and `parloop`/`parloop_retry` chunk
+functions follow the same global-write rule as spawned tasks: direct writes to
+module globals, static struct fields and function-local `static` variables are
+rejected, as are writes in helpers that only task/chunk code calls. Shared
+helpers also called from main-thread code are allowed and are the caller's
+contract; mutating arrays or structs passed through arguments/`ctx` is allowed
+(the caller owns the partition).
+
+### Synchronization primitives
+
+The compiler orders `ahoy` task accesses for you, so these are escape hatches
+for hand-written worker loops, FFI/C code, or long-lived state shared outside
+the task model. Handles are opaque `intptr_t` values allocated with `*_new`
+and must be released with the matching `*_free` (they are not scope-owned):
+
+- **Mutex** — `mutex_new()`, `mutex_lock(m)`, `mutex_unlock(m)`,
+  `mutex_trylock(m) -> bool`, `mutex_free(m)` (non-recursive).
+- **Atomic** — `atomic_new(initial:i64)`, `atomic_load`, `atomic_store`,
+  `atomic_add`, `atomic_sub`, `atomic_exchange -> old`,
+  `atomic_compare_exchange(expected, desired) -> bool`, `atomic_free`.
+  Values are signed 64-bit; the implementation is mutex-backed (correct, not
+  lock-free).
+- **Channel** — `channel_new(capacity)`, `channel_send(c) -> bool` (blocks
+  while full; false if closed), `channel_try_send`, `channel_recv() -> i64`
+  (blocks while empty; returns 0 when closed and empty), `channel_try_recv`
+  (true then read with `channel_last()`), `channel_len`, `channel_is_closed`,
+  `channel_close`, `channel_free`. Payloads are `i64` (cast pointers/handles);
+  bounded capacity; there is no select or timeout.
+
+#### Runtime thread safety, PRNG and hot reload
+
+The generated C runtime is safe to call from `ahoy` tasks, parloop workers and
+jobs-pool workers:
+
+- per-struct slab pools (`ahoy_alloc_*` / `free` / release) guard their free
+  lists and counters with a per-struct mutex; declared default field
+  initializers run after unlocking so a recursive initializer cannot
+  deadlock;
+- `sb_*` text builders keep process-global handles behind a mutex (leaf
+  functions lock, so `sb_add_int`/`sb_add_float` do not recursively lock);
+  JSON parse error/depth state is thread-local where TLS exists and
+  `read_json` is also serialized for tcc/sea; `fs_list` scratch and
+  `clock_string`'s `localtime` are mutex-guarded;
+- `rand()`/`randi()`/`randf()`/`rand_range()` and the array
+  `shuffle`/`pick` helpers use a per-thread xorshift64* stream seeded from a
+  process seed set by `srand` (also routed from C `srand` calls through a
+  macro) plus a per-thread id. `srand(x)` resets streams so a fixed seed is
+  repeatable on the main thread, while workers get independent sequences.
+  `AHOY_TLS` provides the thread-local state on gcc/clang/MSVC; tcc/sea use
+  pthread keys (or a lock-protected state on tcc-win);
+- `arena_*` compiler-arena and `flags.*` tables are thread-local where
+  `AHOY_TLS` exists. Under tcc/sea `AHOY_TLS` is empty, so those tables are
+  process-global and main-thread-only — do not use compiler-arena handles from
+  multiple threads on those backends.
+
+Each module exports an idempotent `ahoy_runtime_shutdown()` that stops and
+joins its worker pools (task pool, persistent parloop pool, and every live
+jobs pool). The hot-reload host resolves it from the old library and calls it
+before swapping in the new build (and on the current library at normal
+shutdown), so each reload no longer leaks a thread set even though old
+`dlopen` handles stay mapped for cached code pointers. After shutdown, stale
+jobs/parloop calls fall back to inline execution and the task pool restarts on
+the next `ahoy` spawn, so cached old code pointers still work.
 
 ### Assert Statements (NEW!)
 

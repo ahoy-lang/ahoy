@@ -63,12 +63,12 @@ var ArrayMethods = map[string]StdlibFunc{
 	"shuffle": {
 		Name: "ahoy_array_shuffle", Category: "array", MethodName: "shuffle", ReturnType: "array",
 		Params: "arr:array", Doc: "Randomly shuffles the array",
-		Code: "AhoyArray* ahoy_array_shuffle(AhoyArray* arr) {\n    if (arr == NULL || arr->length < 2) return arr;\n    for (size_t i = arr->length - 1; i > 0; i--) {\n        size_t j = rand() % (i + 1);\n        intptr_t temp = arr->data[i];\n        arr->data[i] = arr->data[j];\n        arr->data[j] = temp;\n    }\n    return arr;\n}\n",
+		Code: "AhoyArray* ahoy_array_shuffle(AhoyArray* arr) {\n    if (arr == NULL || arr->length < 2) return arr;\n    for (size_t i = arr->length - 1; i > 0; i--) {\n        size_t j = (size_t)ahoy_rand() % (i + 1);\n        intptr_t temp = arr->data[i];\n        arr->data[i] = arr->data[j];\n        arr->data[j] = temp;\n    }\n    return arr;\n}\n",
 	},
 	"pick": {
 		Name: "ahoy_array_pick", Category: "array", MethodName: "pick", ReturnType: "intptr_t",
 		Params: "arr:array", Doc: "Returns a random element from the array",
-		Code: "intptr_t ahoy_array_pick(AhoyArray* arr) {\n    if (arr->length == 0) return 0;\n    return arr->data[rand() % arr->length];\n}\n",
+		Code: "intptr_t ahoy_array_pick(AhoyArray* arr) {\n    if (arr->length == 0) return 0;\n    return arr->data[ahoy_rand() % arr->length];\n}\n",
 	},
 	"fill": {
 		Name: "ahoy_array_fill", Category: "array", MethodName: "fill", ReturnType: "array",

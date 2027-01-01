@@ -129,6 +129,38 @@ $
 $
 `, "writes global")
 
+	expectCompileError(t, "task_writes_module_global", `
+program globalwrite
+
+total: int = 0
+
+@ bump || void do
+	total = total + 1
+$
+
+@ main || do
+	ahoy bump()
+	ahoy_wait()
+	print(total)
+$
+`, "writes global 'total'")
+
+	expectCompileError(t, "task_mutates_module_global_array", `
+program globalwrite2
+
+items: array[int] = []
+
+@ fill || void do
+	items.push(1)
+$
+
+@ main || do
+	ahoy fill()
+	ahoy_wait()
+	print(items.length)
+$
+`, "writes global 'items'")
+
 	// A spawn target must be a named Ahoy function, not a builtin.
 	expectCompileError(t, "spawn_builtin", `
 @ main || do
@@ -416,6 +448,63 @@ $
 
 // TestConcurrencyExplicitWaitAllowsReuse documents the escape hatch: after
 // ahoy_wait() the parent may read and write values the task owned.
+func TestConcurrencyStaticInitializerGuard(t *testing.T) {
+	src := `
+@ get_static || int do
+	static a: array[int] = [10, 20, 30]
+	return a[2]
+$
+@ worker |out:array[int]| void do
+	loop i:0 to 200 do
+		out[0] = get_static()
+	$
+$
+@ main || do
+	a: array[int] = [0]
+	b: array[int] = [0]
+	ahoy worker(a)
+	ahoy worker(b)
+	print(a[0])
+	print(b[0])
+$
+`
+	out, err := compileSource(t, src, "-r")
+	if err != nil {
+		t.Fatalf("expected success, got %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "30\n30") {
+		t.Fatalf("expected both tasks to see the initialized static, got:\n%s", out)
+	}
+}
+
+func TestConcurrencyGlobalAutoJoinOnParentWrite(t *testing.T) {
+	src := `
+program globalautojoin
+
+value: int = 0
+
+@ peek |out:array[int]| void do
+	sleep(1)
+	out[0] = value
+$
+@ main || do
+	out: array[int] = []
+	out.push(99)
+	ahoy peek(out)
+	value = 9
+	print(out[0])
+	print(value)
+$
+`
+	out, err := compileSource(t, src, "-r")
+	if err != nil {
+		t.Fatalf("expected success, got %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "0\n9") {
+		t.Fatalf("expected task to read module global 0 before the parent write, got:\n%s", out)
+	}
+}
+
 func TestConcurrencyExplicitWaitAllowsReuse(t *testing.T) {
 	src := `
 @ fill |a:array[int]| void do
@@ -623,4 +712,145 @@ $
 	print(ok)
 $
 `, "must return bool")
+}
+
+// TestConcurrencyParforScopes: parloop chunks may mutate their own range and
+// shared containers passed through ctx, but writing module/static globals is
+// rejected. Shared helpers also called from main-thread code are allowed (the
+// engine freezes shared state before sharding and relies on that contract).
+func TestConcurrencyParforScopes(t *testing.T) {
+	out, err := compileSource(t, `
+program parloop_ctx_ok
+@ chunk |start:int, end:int, ctx:array[int]| void do
+	loop i:start to end do
+		ctx[i] = i * 2
+	$
+$
+@ main || do
+	p: pool = jobs(4)
+	vals: array[int] = []
+	loop i:0 to 100 do vals.push(0) $
+	p.parloop(0, 100, &chunk, vals)
+	sum: 0
+	loop i:0 to 100 do sum = sum + vals[i] $
+	print(sum)
+	p.stop()
+$
+`, "-r")
+	if err != nil {
+		t.Fatalf("accepted parloop ctx chunk failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "9900") {
+		t.Fatalf("parloop ctx chunk output missing 9900:\n%s", out)
+	}
+
+	expectCompileError(t, "parloop_chunk_writes_module_global", `
+program parloop_bad_global
+total: int = 0
+@ chunk |start:int, end:int| void do
+	total = total + 1
+$
+@ main || do
+	p: pool = jobs(2)
+	p.parloop(0, 10, &chunk)
+	p.stop()
+$
+`, "parloop chunk 'chunk' writes global 'total'")
+
+	expectCompileError(t, "parloop_chunk_writes_static_local", `
+program parloop_bad_static
+@ chunk |start:int, end:int| void do
+	static calls: int = 0
+	calls = calls + 1
+$
+@ main || do
+	p: pool = jobs(2)
+	p.parloop(0, 10, &chunk)
+	p.stop()
+$
+`, "writes global 'static-local:chunk.calls'")
+
+	expectCompileError(t, "parloop_task_only_helper_writes_global", `
+program parloop_bad_helper
+total: int = 0
+@ bump || void do
+	total = total + 1
+$
+@ chunk |start:int, end:int| void do
+	bump()
+$
+@ main || do
+	p: pool = jobs(2)
+	p.parloop(0, 10, &chunk)
+	p.stop()
+$
+`, "parloop chunk 'chunk' writes global 'total'")
+
+	// The helper is also called from main-thread code, so it is a shared
+	// helper and not attributed to the chunk (engine xform/anim pattern).
+	out, err = compileSource(t, `
+program parloop_shared_helper
+total: int = 0
+@ bump || void do
+	total = total + 1
+$
+@ chunk |start:int, end:int| void do
+	bump()
+$
+@ main || do
+	bump()
+	p: pool = jobs(2)
+	p.parloop(0, 10, &chunk)
+	p.stop()
+$
+`)
+	if err != nil {
+		t.Fatalf("shared helper should be allowed: %v\n%s", err, out)
+	}
+
+	expectCompileError(t, "pool_submit_task_writes_global", `
+program pool_bad_task
+total: int = 0
+@ bump |n:int| int do
+	total = total + 1
+	return n
+$
+@ main || do
+	p: pool = jobs(2)
+	j: job = p.submit(&bump, 1)
+	r: p.wait(j)
+	print(r)
+	p.stop()
+$
+`, "pool task 'bump' writes global 'total'")
+
+	expectCompileError(t, "pool_go_task_writes_global", `
+program pool_bad_go
+total: int = 0
+@ bump |n:int| int do
+	total = total + 1
+	return n
+$
+@ main || do
+	p: pool = jobs(2)
+	j: job = p.go(&bump, 1)
+	p.join(j)
+	print(p.result_int())
+	p.stop()
+$
+`, "pool task 'bump' writes global 'total'")
+
+	// Spawn checks are unchanged: a spawned task still cannot write a global.
+	expectCompileError(t, "spawn_task_still_rejects_global", `
+program spawn_still_checked
+total: int = 0
+@ bump || void do
+	total = total + 1
+$
+@ main || do
+	ahoy bump()
+	ahoy_wait()
+	print(total)
+$
+`, "spawned task 'bump' writes global 'total'")
 }

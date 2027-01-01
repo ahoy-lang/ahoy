@@ -57,6 +57,7 @@ func (gen *CodeGenerator) scanSpawnIn(node *ahoy.ASTNode, currentFunc string, in
 		return
 	case ahoy.NODE_SPAWN:
 		gen.useSpawn = true
+		gen.useConcurrency = true
 		if inLambda {
 			gen.concurrencyError(node, "ahoy spawn cannot be used inside a lambda: the closure can outlive the function that would join it; use a named function")
 			return
@@ -100,6 +101,44 @@ type concCall struct {
 	line     int
 }
 
+// poolMethodCallKind recognizes pool task/chunk calls whose task function is
+// written as a named function reference (`&f`): p.parloop(lo, hi, &chunk, ...),
+// p.parloop_retry(lo, hi, &chunk, attempts[, ctx]), p.run(&f, ...),
+// p.go(&f, ...), p.submit(&f, ...). Returns the kind label and the `&f` node.
+func poolMethodCallKind(node *ahoy.ASTNode) (kind string, task *ahoy.ASTNode, ok bool) {
+	if node == nil || node.Type != ahoy.NODE_METHOD_CALL || len(node.Children) < 2 {
+		return "", nil, false
+	}
+	argsNode := node.Children[1]
+	if argsNode == nil {
+		return "", nil, false
+	}
+	args := argsNode.Children
+	fnRef := func(n *ahoy.ASTNode) bool {
+		return n != nil && n.Type == ahoy.NODE_UNARY_OP && n.Value == "&" &&
+			len(n.Children) == 1 && n.Children[0] != nil &&
+			n.Children[0].Type == ahoy.NODE_IDENTIFIER
+	}
+	switch node.Value {
+	case "parloop", "parloop_retry":
+		if len(args) >= 3 && fnRef(args[2]) {
+			return node.Value + " chunk", args[2], true
+		}
+	case "run", "go", "submit":
+		if len(args) >= 1 && fnRef(args[0]) {
+			return "pool task", args[0], true
+		}
+	}
+	return "", nil, false
+}
+
+type concPoolTask struct {
+	label  string
+	callee string
+	node   *ahoy.ASTNode
+	line   int
+}
+
 type concFunc struct {
 	name       string
 	node       *ahoy.ASTNode
@@ -108,11 +147,13 @@ type concFunc struct {
 	paramSet   map[string]bool
 	body       *ahoy.ASTNode
 
-	writesGlobals map[string]bool
-	readsGlobals  map[string]bool
-	mutates       map[string]bool // param name -> true (pointee/field written)
-	calls         []concCall
-	spawns        []concCall
+	writesGlobals       map[string]bool
+	directWritesGlobals map[string]bool // writes in this body only (before callee union)
+	readsGlobals        map[string]bool
+	mutates             map[string]bool // param name -> true (pointee/field written)
+	calls               []concCall
+	spawns              []concCall
+	poolTasks           []concPoolTask
 }
 
 type concLive struct {
@@ -131,10 +172,11 @@ type concScope struct {
 // concWalker collects effects and, in check mode, enforces ownership. The
 // same traversal is used for both so the two views cannot drift.
 type concWalker struct {
-	gen     *CodeGenerator
-	info    *concFunc
-	globals map[string]bool
-	funcs   map[string]*concFunc
+	gen      *CodeGenerator
+	info     *concFunc
+	globals  map[string]bool
+	funcs    map[string]*concFunc
+	topLevel bool // synthetic top-level function: its declarations ARE globals
 
 	scopes       []concScope
 	staticLocals map[string]bool // function-local `static x`: process-wide storage
@@ -160,6 +202,7 @@ func newConcWalker(gen *CodeGenerator, info *concFunc, globals map[string]bool, 
 		claims:       make(map[string]*concClaim),
 		errs:         make(map[string]bool),
 		staticLocals: make(map[string]bool),
+		topLevel:     info.name == "<top-level>",
 	}
 	w.pushScope()
 	for i, p := range info.params {
@@ -501,7 +544,10 @@ func (w *concWalker) globalKey(name string) (string, bool) {
 	if strings.HasPrefix(name, "static:") {
 		return name, true
 	}
-	if w.globals[name] {
+	// A local/parameter shadowing a module global is that local, not the
+	// global. In the synthetic top-level function the declarations ARE the
+	// globals, so they stay shared there.
+	if w.globals[name] && (w.topLevel || !w.isLocal(name)) {
 		return name, true
 	}
 	if w.staticLocals[name] {
@@ -516,12 +562,25 @@ func (w *concWalker) readGlobal(name string) {
 	}
 }
 
+// recordGlobalWrite adds a write to this function's effect set and to its
+// direct-only set (used by the pool-task checker to distinguish writes in the
+// task body from writes in shared helpers it happens to call).
+func (w *concWalker) recordGlobalWrite(key string) {
+	if key == "" {
+		return
+	}
+	w.info.writesGlobals[key] = true
+	if w.info.directWritesGlobals != nil {
+		w.info.directWritesGlobals[key] = true
+	}
+}
+
 func (w *concWalker) mutateRoot(root string) {
 	if root == "" {
 		return
 	}
 	if key, ok := w.globalKey(root); ok {
-		w.info.writesGlobals[key] = true
+		w.recordGlobalWrite(key)
 		w.info.readsGlobals[key] = true
 		return
 	}
@@ -667,7 +726,7 @@ func (w *concWalker) walkStmt(node *ahoy.ASTNode) {
 			// mutation, so a task owning the old value is unaffected.
 			root := w.resolveAlias(node.Value)
 			if key, ok := w.globalKey(root); ok {
-				w.info.writesGlobals[key] = true
+				w.recordGlobalWrite(key)
 				w.writeGlobal(key, node)
 			}
 			w.setAlias(node.Value, w.aliasFor(node.Children[0]))
@@ -682,7 +741,7 @@ func (w *concWalker) walkStmt(node *ahoy.ASTNode) {
 			if target != nil && target.Type == ahoy.NODE_IDENTIFIER {
 				root := w.resolveAlias(target.Value)
 				if key, ok := w.globalKey(root); ok {
-					w.info.writesGlobals[key] = true
+					w.recordGlobalWrite(key)
 					w.writeGlobal(key, node)
 				}
 				w.setAlias(target.Value, w.aliasFor(node.Children[1]))
@@ -1517,6 +1576,32 @@ func (w *concWalker) walkCall(node *ahoy.ASTNode) {
 	}
 }
 
+// recordPoolTask notes a pool task/chunk call during the effect pass so the
+// check pass can validate the referenced function's global writes. Shared
+// argument/container mutation is deliberately NOT rejected for pool tasks:
+// chunks and pool tasks legitimately mutate arrays passed via ctx/arguments;
+// ownership of those containers is the caller's contract.
+func (w *concWalker) recordPoolTask(node *ahoy.ASTNode) {
+	if w.check {
+		return
+	}
+	label, task, ok := poolMethodCallKind(node)
+	if !ok || task == nil || len(task.Children) == 0 {
+		return
+	}
+	callee := task.Children[0].Value
+	if w.funcs[callee] == nil {
+		return
+	}
+	if len(node.Children) > 0 {
+		rt := w.exprType(node.Children[0])
+		if rt != "" && rt != "pool" {
+			return
+		}
+	}
+	w.info.poolTasks = append(w.info.poolTasks, concPoolTask{label: label, callee: callee, node: node, line: node.Line})
+}
+
 func (w *concWalker) walkMethodCall(node *ahoy.ASTNode) {
 	if len(node.Children) == 0 {
 		return
@@ -1528,6 +1613,7 @@ func (w *concWalker) walkMethodCall(node *ahoy.ASTNode) {
 			w.walkExpr(arg)
 		}
 	}
+	w.recordPoolTask(node)
 	// User-defined method: lower it to a normal call with the receiver as
 	// the first argument so its effects participate in the fixpoint.
 	if node.RecvType() != "" {
@@ -1646,16 +1732,25 @@ func mergeLive(a, b []*concLive) []*concLive {
 // Whole-program driver
 
 func (gen *CodeGenerator) collectGlobalNames(ast *ahoy.ASTNode) map[string]bool {
-	// Ahoy deliberately has no module-level mutable variables: top-level
-	// code is the body of main, and module scope only holds constants
-	// (which cannot be written). So ordinary names are locals of the
-	// synthetic top-level function, never shared globals. The one shared
-	// storage form the checker tracks is a static struct field, which is
-	// detected as a `static:` key where it is accessed.
-	//
-	// C globals reached through FFI/unsafe are outside the static model;
+	// Top-level variable declarations with an @ main become package globals
+	// (codegen.collectGlobalVariables promotes them to C globals initialized
+	// at ahoy_main entry). They are shared storage for the concurrency
+	// checker exactly like function-local statics: tasks may read them but
+	// not write them, and a parent write while a task reads gets an implicit
+	// join. Without this map a spawned task could write module state with no
+	// diagnostic (the old "no module-level mutable variables" assumption was
+	// wrong once promotion landed).
+	globals := make(map[string]bool)
+	if ast != nil && ast.Type == ahoy.NODE_PROGRAM {
+		for _, child := range ast.Children {
+			if child != nil && child.Type == ahoy.NODE_VARIABLE_DECLARATION && child.Value != "" {
+				globals[child.Value] = true
+			}
+		}
+	}
+	// C globals reached through FFI/unsafe remain outside the static model;
 	// -race is the tool for those.
-	return make(map[string]bool)
+	return globals
 }
 
 // funcParams returns the declared parameter names of a function node.
@@ -1678,7 +1773,7 @@ func concFuncParams(node *ahoy.ASTNode) ([]string, []string) {
 }
 
 func (gen *CodeGenerator) checkConcurrency(ast *ahoy.ASTNode) {
-	if !gen.useSpawn {
+	if !gen.useSpawn && !gen.useConcurrency {
 		return
 	}
 	globals := gen.collectGlobalNames(ast)
@@ -1696,15 +1791,16 @@ func (gen *CodeGenerator) checkConcurrency(ast *ahoy.ASTNode) {
 			if len(n.Children) > 1 {
 				names, types := concFuncParams(n)
 				info := &concFunc{
-					name:          n.Value,
-					node:          n,
-					params:        names,
-					paramTypes:    types,
-					paramSet:      make(map[string]bool),
-					body:          n.Children[1],
-					writesGlobals: make(map[string]bool),
-					readsGlobals:  make(map[string]bool),
-					mutates:       make(map[string]bool),
+					name:                n.Value,
+					node:                n,
+					params:              names,
+					paramTypes:          types,
+					paramSet:            make(map[string]bool),
+					body:                n.Children[1],
+					writesGlobals:       make(map[string]bool),
+					directWritesGlobals: make(map[string]bool),
+					readsGlobals:        make(map[string]bool),
+					mutates:             make(map[string]bool),
 				}
 				for _, p := range names {
 					info.paramSet[p] = true
@@ -1744,12 +1840,13 @@ func (gen *CodeGenerator) checkConcurrency(ast *ahoy.ASTNode) {
 	if gen.topLevelHasSpawnAST(ast) {
 		body := &ahoy.ASTNode{Type: ahoy.NODE_BLOCK, Children: topStmts}
 		funcs["<top-level>"] = &concFunc{
-			name:          "<top-level>",
-			paramSet:      make(map[string]bool),
-			body:          body,
-			writesGlobals: make(map[string]bool),
-			readsGlobals:  make(map[string]bool),
-			mutates:       make(map[string]bool),
+			name:                "<top-level>",
+			paramSet:            make(map[string]bool),
+			body:                body,
+			writesGlobals:       make(map[string]bool),
+			directWritesGlobals: make(map[string]bool),
+			readsGlobals:        make(map[string]bool),
+			mutates:             make(map[string]bool),
 		}
 	}
 
@@ -1757,6 +1854,72 @@ func (gen *CodeGenerator) checkConcurrency(ast *ahoy.ASTNode) {
 	for _, info := range funcs {
 		w := newConcWalker(gen, info, globals, funcs, false)
 		w.walkStmt(info.body)
+	}
+
+	// Pool/parloop-only programs (no `ahoy` spawns) skip the ownership pass
+	// and its whole-program fixpoint: only the task/chunk global-write rule
+	// applies, and it needs just the single effect pass above plus the call
+	// graph reachability filter below. This keeps the checker cheap on large
+	// programs that use tasks pools without spawning.
+	if !gen.useSpawn {
+		poolRoots := make(map[string]bool)
+		for _, info := range funcs {
+			for _, pt := range info.poolTasks {
+				if funcs[pt.callee] != nil {
+					poolRoots[pt.callee] = true
+				}
+			}
+		}
+		poolReach := make(map[string]bool)
+		var markPoolReach func(string)
+		markPoolReach = func(name string) {
+			if name == "" || poolReach[name] || funcs[name] == nil {
+				return
+			}
+			poolReach[name] = true
+			for _, c := range funcs[name].calls {
+				markPoolReach(c.callee)
+			}
+		}
+		for name := range poolRoots {
+			markPoolReach(name)
+		}
+		nonTask := make(map[string]bool)
+		var markNonTask func(string)
+		markNonTask = func(name string) {
+			if name == "" || nonTask[name] || funcs[name] == nil {
+				return
+			}
+			nonTask[name] = true
+			for _, c := range funcs[name].calls {
+				markNonTask(c.callee)
+			}
+		}
+		markNonTask("main")
+		markNonTask("<top-level>")
+		for name := range funcs {
+			if !poolReach[name] {
+				markNonTask(name)
+			}
+		}
+		for _, info := range funcs {
+			for _, pt := range info.poolTasks {
+				if funcs[pt.callee] == nil {
+					continue
+				}
+				offending := taskCallWrites(pt.callee, funcs, nonTask)
+				if len(offending) == 0 {
+					continue
+				}
+				var names []string
+				for g := range offending {
+					names = append(names, g)
+				}
+				sort.Strings(names)
+				gen.concurrencyError(pt.node, "%s '%s' writes global '%s'; pass shared state through the context/arguments or protect it with a mutex/atomic (globals are shared across workers and would race)", pt.label, pt.callee, strings.Join(names, "', '"))
+			}
+		}
+		return
 	}
 
 	// Fixpoint: calls and spawns pull in callee globals and parameter
@@ -1809,11 +1972,64 @@ func (gen *CodeGenerator) checkConcurrency(ast *ahoy.ASTNode) {
 		}
 	}
 
-	// Check pass. Check every function that can spawn (and every function
-	// called by one, via the effect union) so the diagnostics point at the
-	// actual unsafe line.
+	// Pool task/chunk validation uses a task-aware reachability filter:
+	// direct writes in the task function are always rejected, and writes in
+	// helpers are rejected only when those helpers are reachable exclusively
+	// from task/chunk call sites. Helpers that ordinary main-thread code also
+	// calls (engine node/xform/anim helpers) are the caller's contract.
+	taskRoots := make(map[string]bool)
 	for _, info := range funcs {
-		if len(info.spawns) == 0 && !gen.funcSpawns[info.name] && info.name != "<top-level>" {
+		for _, sp := range info.spawns {
+			if funcs[sp.callee] != nil {
+				taskRoots[sp.callee] = true
+			}
+		}
+		for _, pt := range info.poolTasks {
+			if funcs[pt.callee] != nil {
+				taskRoots[pt.callee] = true
+			}
+		}
+	}
+	taskReach := make(map[string]bool)
+	var markTaskReach func(string)
+	markTaskReach = func(name string) {
+		if name == "" || taskReach[name] || funcs[name] == nil {
+			return
+		}
+		taskReach[name] = true
+		for _, c := range funcs[name].calls {
+			markTaskReach(c.callee)
+		}
+	}
+	for name := range taskRoots {
+		markTaskReach(name)
+	}
+	nonTaskReach := make(map[string]bool)
+	var markNonTaskReach func(string)
+	markNonTaskReach = func(name string) {
+		if name == "" || nonTaskReach[name] || funcs[name] == nil {
+			return
+		}
+		nonTaskReach[name] = true
+		for _, c := range funcs[name].calls {
+			markNonTaskReach(c.callee)
+		}
+	}
+	// Ordinary entry points and every function outside task reach are
+	// non-task roots; anything they reach is a shared helper.
+	markNonTaskReach("main")
+	markNonTaskReach("<top-level>")
+	for name := range funcs {
+		if !taskReach[name] {
+			markNonTaskReach(name)
+		}
+	}
+
+	// Check pass. Check every function that can spawn/run pool tasks (and
+	// every function called by one, via the effect union) so the diagnostics
+	// point at the actual unsafe line.
+	for _, info := range funcs {
+		if len(info.spawns) == 0 && !gen.funcSpawns[info.name] && len(info.poolTasks) == 0 && info.name != "<top-level>" {
 			// Still check functions called from spawns: their global writes
 			// were already rejected at the spawn site, but their own spawns
 			// need the same rules.
@@ -1822,8 +2038,59 @@ func (gen *CodeGenerator) checkConcurrency(ast *ahoy.ASTNode) {
 			}
 		}
 		w := newConcWalker(gen, info, globals, funcs, true)
+		// Pool task/chunk functions run on workers just like spawned tasks:
+		// reject writes to shared globals/static storage. Shared container
+		// mutation through arguments/ctx is allowed (caller's contract).
+		for _, pt := range info.poolTasks {
+			if funcs[pt.callee] == nil {
+				continue
+			}
+			offending := taskCallWrites(pt.callee, funcs, nonTaskReach)
+			if len(offending) == 0 {
+				continue
+			}
+			var names []string
+			for g := range offending {
+				names = append(names, g)
+			}
+			sort.Strings(names)
+			w.concErr(pt.node, "%s '%s' writes global '%s'; pass shared state through the context/arguments or protect it with a mutex/atomic (globals are shared across workers and would race)", pt.label, pt.callee, strings.Join(names, "', '"))
+		}
 		w.walkStmt(info.body)
 	}
+}
+
+// taskCallWrites returns the globals a pool task/chunk function may write on
+// any worker path: direct writes in the task body, plus direct writes in
+// helpers reachable exclusively from task/chunk call sites (not reachable
+// from ordinary main-thread code). A shared helper's writes are not attributed
+// to the task; the engine's frozen-memo/xform and FSM guards rely on the caller
+// contract for those shared helpers.
+func taskCallWrites(entry string, funcs map[string]*concFunc, nonTaskReach map[string]bool) map[string]bool {
+	out := make(map[string]bool)
+	visited := make(map[string]bool)
+	var walk func(name string, isEntry bool)
+	walk = func(name string, isEntry bool) {
+		if name == "" || visited[name] {
+			return
+		}
+		info := funcs[name]
+		if info == nil {
+			return
+		}
+		if !isEntry && nonTaskReach[name] {
+			return
+		}
+		visited[name] = true
+		for g := range info.directWritesGlobals {
+			out[g] = true
+		}
+		for _, c := range info.calls {
+			walk(c.callee, false)
+		}
+	}
+	walk(entry, true)
+	return out
 }
 
 // topLevelHasSpawnAST reports whether the program has spawn statements outside
@@ -1844,6 +2111,13 @@ func (gen *CodeGenerator) topLevelHasSpawnAST(ast *ahoy.ASTNode) bool {
 				found = true
 			}
 			return
+		case ahoy.NODE_METHOD_CALL:
+			if !inFunc {
+				if _, _, ok := poolMethodCallKind(n); ok {
+					found = true
+					return
+				}
+			}
 		case ahoy.NODE_LAMBDA:
 			for _, c := range n.Children {
 				walk(c, true)

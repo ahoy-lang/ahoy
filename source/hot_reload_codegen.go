@@ -100,6 +100,14 @@ int ahoy_check_reload(void);
 	modifiedCode = strings.ReplaceAll(modifiedCode,
 		"int ahoy_game_main(int argc, char** argv)",
 		"__attribute__((visibility(\"default\")))\nint ahoy_game_main(int argc, char** argv)")
+	// Export the generated runtime shutdown if the emitter did not already
+	// annotate it (the legacy emitter does; keep this for other backends).
+	if strings.Contains(modifiedCode, "void ahoy_runtime_shutdown(void) {") &&
+		!strings.Contains(modifiedCode, "__attribute__((visibility(\"default\")))\nvoid ahoy_runtime_shutdown(void) {") {
+		modifiedCode = strings.ReplaceAll(modifiedCode,
+			"void ahoy_runtime_shutdown(void) {",
+			"__attribute__((visibility(\"default\")))\nvoid ahoy_runtime_shutdown(void) {")
+	}
 
 	result.WriteString(modifiedCode)
 
@@ -245,6 +253,7 @@ typedef struct {
     void (*clear_reload)(void);
     void (*set_state)(AhoyHotReloadState*);
     AhoyHotReloadState* (*get_state)(void);
+    void (*runtime_shutdown)(void);
     const char* version;
     long long last_modified;
     char loaded_path[800];
@@ -411,6 +420,17 @@ int load_game_library(const char* lib_path, int is_reload) {
         return -1;
     }
 
+    /* Optional: stop/join the old module's worker pools before swapping, so
+       each reload does not leak a thread set (old dlopen handles stay mapped
+       for stale code pointers, but their pools are stopped). Older modules
+       without the symbol are skipped. */
+    dlerror();
+    void (*runtime_shutdown)(void) = dlsym(handle, "ahoy_runtime_shutdown");
+    (void)dlerror();
+    if (is_reload && g_lib.handle && g_lib.runtime_shutdown) {
+        g_lib.runtime_shutdown();
+    }
+
     /* Swap in the new library. Old modules stay mapped: contract vtables,
        callback tables and stored function values cache raw code pointers
        into the module that created them. dlclose would leave those pointers
@@ -427,6 +447,7 @@ int load_game_library(const char* lib_path, int is_reload) {
     g_lib.clear_reload = clear_reload;
     g_lib.set_state = set_state;
     g_lib.get_state = get_state;
+    g_lib.runtime_shutdown = runtime_shutdown;
     g_lib.version = version;
     g_lib.last_modified = current_mtime;
     snprintf(g_lib.loaded_path, sizeof(g_lib.loaded_path), "%s", unique_path);
@@ -579,6 +600,10 @@ int main(int argc, char** argv) {
     pthread_join(watcher_thread, NULL);
 
     if (g_lib.handle) {
+        if (g_lib.runtime_shutdown) {
+            g_lib.runtime_shutdown();
+            g_lib.runtime_shutdown = NULL;
+        }
         dlclose(g_lib.handle);
         g_lib.handle = NULL;
         if (g_lib.loaded_path[0]) remove(g_lib.loaded_path);
@@ -657,7 +682,12 @@ int main(int argc, char** argv) {
     pthread_join(watcher_thread, NULL);
 
     if (g_lib.handle) {
+        if (g_lib.runtime_shutdown) {
+            g_lib.runtime_shutdown();
+            g_lib.runtime_shutdown = NULL;
+        }
         dlclose(g_lib.handle);
+        g_lib.handle = NULL;
     }
 
     if (g_raylib_handle) {
@@ -783,10 +813,15 @@ func extractConstantInits(code string) []string {
 		// Pattern: type name = value;
 		// Already had 'const' removed, so looking for simple assignments
 		if !inFunction && strings.Contains(trimmed, "=") && strings.HasSuffix(trimmed, ";") {
-			// Skip if it's a typedef, struct, enum, or function pointer
+			// Skip if it's a typedef, struct, enum, or function pointer.
+			// Static runtime state (locks, TLS tables, parsed caches) is
+			// freshly initialised in every loaded library and may live
+			// behind #if branches; scraping it into reinit assignments
+			// breaks mutex initializers and references missing symbols.
 			if strings.HasPrefix(trimmed, "typedef") ||
 				strings.HasPrefix(trimmed, "struct") ||
 				strings.HasPrefix(trimmed, "enum") ||
+				strings.HasPrefix(trimmed, "static ") ||
 				strings.Contains(trimmed, "(*") {
 				continue
 			}

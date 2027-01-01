@@ -214,6 +214,7 @@ type CodeGenerator struct {
 	useJSON                       bool                                     // Track if JSON functions are used
 	useJobs                       bool                                     // Track if the job system is used
 	useSpawn                      bool                                     // Track if `ahoy f(...)` tasks are used
+	useConcurrency                bool                                     // Track if spawns or pool/parloop tasks are used (drives concurrency checker)
 	funcSpawns                    map[string]bool                          // Ahoy function name -> contains a spawn statement
 	topLevelSpawn                 bool                                     // Top-level code contains a spawn statement
 	currentGoGroupVar             string                                   // C local holding the active implicit wait group ("" if none)
@@ -921,9 +922,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("#include <stddef.h>\n")
 	gen.header.WriteString("#include <stdint.h>\n")
 	// Crash-location tracking globals (defined in main.c via getSignalHandler).
-	gen.header.WriteString("extern const char* volatile __ahoy_file;\n")
-	gen.header.WriteString("extern volatile int __ahoy_line;\n")
-	gen.header.WriteString("extern const char* volatile __ahoy_func;\n\n")
+	// Declared after AHOY_TLS so workers get their own location (no false
+	// sharing, and a crashing worker reports its own statement).
 	// Command line. main() copies its C argc/argv here before any Ahoy code
 	// runs, so argc()/argv(i) work from any function or translation unit.
 	gen.header.WriteString("extern int __ahoy_argc;\n")
@@ -939,7 +939,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("void ahoy_assert_fail_float(const char* expr, const char* file, int line, const char* func, double left, double right);\n")
 	gen.header.WriteString("void ahoy_assert_fail_str(const char* expr, const char* file, int line, const char* func, const char* left, const char* right);\n")
 	gen.header.WriteString("int ahoy_test_seed(void);\n")
-	gen.header.WriteString("int ahoy_bool_test(_Bool value);\n\n")
+	gen.header.WriteString("int ahoy_bool_test(_Bool value);\n")
+	gen.header.WriteString("void ahoy_runtime_shutdown(void);\n\n")
 	// Arena globals (defined in main.c).
 	gen.header.WriteString("typedef struct AhoyArena AhoyArena;\n")
 	// tcc (the embedded backend used by `ahoy -r` / atoy/run.sh) implements
@@ -948,6 +949,21 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	// Give tcc an empty qualifier: its builds were single-threaded before the
 	// TLS conversion anyway. gcc/clang keep real thread-local arenas.
 	gen.header.WriteString("#if defined(_MSC_VER)\n#define AHOY_TLS __declspec(thread)\n#elif defined(__TINYC__)\n// tcc has no TLS model: AHOY_TLS stays empty; the per-thread arena\n// slots below use pthread keys instead.\n#define AHOY_TLS\n#elif defined(__SEA__)\n// sea has no ELF TLS backend yet; the arena slots go through pthread keys.\n#define AHOY_TLS\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define AHOY_TLS _Thread_local\n#else\n#define AHOY_TLS __thread\n#endif\n")
+	// Lightweight static lock for generated runtime tables (per-struct slab
+	// pools, sb_* builders, JSON parse state, fs listing cache, PRNG seed).
+	// POSIX uses pthread_mutex_t with a static initializer (pthreads are
+	// linked on native builds); Windows uses an Interlocked spinlock or a
+	// serial fallback under tcc-win, which has no static mutex initializer.
+	gen.header.WriteString("#if defined(_WIN32)\n")
+	gen.header.WriteString("#if defined(_MSC_VER)\n#include <intrin.h>\ntypedef volatile long AhoyRuntimeLock;\n#define AHOY_RUNTIME_LOCK_INIT 0\nstatic inline void ahoy_runtime_lock(AhoyRuntimeLock* l) { while (_InterlockedExchange(l, 1)) { } }\nstatic inline void ahoy_runtime_unlock(AhoyRuntimeLock* l) { _InterlockedExchange(l, 0); }\n")
+	gen.header.WriteString("#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\ntypedef volatile int AhoyRuntimeLock;\n#define AHOY_RUNTIME_LOCK_INIT 0\nstatic inline void ahoy_runtime_lock(AhoyRuntimeLock* l) { while (__sync_lock_test_and_set(l, 1)) { } }\nstatic inline void ahoy_runtime_unlock(AhoyRuntimeLock* l) { __sync_lock_release(l); }\n")
+	gen.header.WriteString("#else\n/* tcc-win has no static-init mutex; table updates are serial there. */\ntypedef int AhoyRuntimeLock;\n#define AHOY_RUNTIME_LOCK_INIT 0\nstatic inline void ahoy_runtime_lock(AhoyRuntimeLock* l) { (void)l; }\nstatic inline void ahoy_runtime_unlock(AhoyRuntimeLock* l) { (void)l; }\n#endif\n")
+	gen.header.WriteString("#else\n#include <pthread.h>\ntypedef pthread_mutex_t AhoyRuntimeLock;\n#define AHOY_RUNTIME_LOCK_INIT PTHREAD_MUTEX_INITIALIZER\nstatic inline void ahoy_runtime_lock(AhoyRuntimeLock* l) { pthread_mutex_lock(l); }\nstatic inline void ahoy_runtime_unlock(AhoyRuntimeLock* l) { pthread_mutex_unlock(l); }\n#endif\n")
+	// One-time initializer guard for function-local `static` declarations
+	// whose initializer is not a C constant (arrays/dicts/calls): an atomic
+	// 0 -> 1 claim, initializer, then release-store 2; other threads spin
+	// until 2 instead of racing the write. TCC/sea keep the old plain guard.
+	gen.header.WriteString("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__SEA__)\nstatic int ahoy_static_enter(int* s) {\n    int expect = 0;\n    if (__atomic_load_n(s, __ATOMIC_ACQUIRE) == 2) return 0;\n    if (__atomic_compare_exchange_n(s, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;\n    while (__atomic_load_n(s, __ATOMIC_ACQUIRE) != 2) { }\n    return 0;\n}\nstatic void ahoy_static_leave(int* s) { __atomic_store_n(s, 2, __ATOMIC_RELEASE); }\n#else\nstatic int ahoy_static_enter(int* s) { if (*s) return 0; *s = 1; return 1; }\nstatic void ahoy_static_leave(int* s) { *s = 2; }\n#endif\n")
 	gen.header.WriteString("void ahoy_alloc_fail(const char* what);\n")
 	gen.header.WriteString("size_t ahoy_checked_mul(size_t a, size_t b);\n")
 	gen.header.WriteString("size_t ahoy_checked_add(size_t a, size_t b);\n")
@@ -978,6 +994,13 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_scene_arena;\n")
 	gen.header.WriteString("extern AHOY_TLS AhoyArena* __ahoy_scene_arena_next;\n")
 	gen.header.WriteString("#endif\n\n")
+	// Crash-location globals (thread-local where TLS exists; defined in
+	// main.c via getSignalHandler). Declared after AHOY_TLS so workers keep
+	// their own location: no false sharing, and a crashing worker reports its
+	// own statement instead of the main thread's.
+	gen.header.WriteString("extern AHOY_TLS const char* volatile __ahoy_file;\n")
+	gen.header.WriteString("extern AHOY_TLS volatile int __ahoy_line;\n")
+	gen.header.WriteString("extern AHOY_TLS const char* volatile __ahoy_func;\n\n")
 	// Arena runtime prototypes (definitions live in main.c).
 	gen.header.WriteString("AhoyArena* ahoy_arena_new(size_t blockSize);\n")
 	gen.header.WriteString("void* ahoy_arena_alloc(AhoyArena* a, size_t size);\n")
@@ -1648,8 +1671,8 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		dump.WriteString("    if (!label) label = \"pool\";\n")
 		for _, suffix := range gen.poolSuffixes {
 			fmt.Fprintf(&dump,
-				"    fprintf(stderr, \"POOL %%s %s live=%%d high=%%d chunks=%%d rel=%%d\\n\", label, AhoyPoolLive_%s, AhoyPoolHigh_%s, AhoyPoolChunkCount_%s, AhoyPoolRelease_%s);\n",
-				suffix, suffix, suffix, suffix, suffix)
+				"    { int __live, __high, __chunks, __rel; ahoy_runtime_lock(&AhoyPoolLock_%s); __live = AhoyPoolLive_%s; __high = AhoyPoolHigh_%s; __chunks = AhoyPoolChunkCount_%s; __rel = AhoyPoolRelease_%s; ahoy_runtime_unlock(&AhoyPoolLock_%s); fprintf(stderr, \"POOL %%s %s live=%%d high=%%d chunks=%%d rel=%%d\\n\", label, __live, __high, __chunks, __rel); }\n",
+				suffix, suffix, suffix, suffix, suffix, suffix, suffix)
 		}
 		dump.WriteString("}\n\n")
 		gen.funcForwardDecls.WriteString("void ahoy_pool_dump(const char* label);\n")
@@ -1679,6 +1702,21 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("\n")
 	}
 
+	// Exported runtime shutdown: stops and joins this module's worker pools.
+	// Idempotent and safe when a runtime was never started; the hot-reload
+	// host calls it on the old library before swapping. Later calls from a
+	// stale module fall back to inline execution (jobs/parloop) or restart
+	// the task pool (go).
+	result.WriteString("void ahoy_runtime_shutdown(void) {\n")
+	if gen.useSpawn {
+		result.WriteString("    ahoy_go_shutdown();\n")
+	}
+	if gen.useJobs {
+		result.WriteString("    ahoy_parpool_shutdown();\n")
+		result.WriteString("    ahoy_jobs_shutdown_all();\n")
+	}
+	result.WriteString("}\n\n")
+
 	// main() stays in .c. Keep the ordinary C signature so argc()/argv(i)
 	// have real arguments to read; hot-reload rewrites this very spelling
 	// to ahoy_game_main(int argc, char** argv).
@@ -1687,7 +1725,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("int main(int argc, char** argv) {\n")
 		result.WriteString("    __ahoy_argc = argc;\n")
 		result.WriteString("    __ahoy_argv = argv;\n")
-		result.WriteString("    srand((unsigned)time(NULL));\n")
+		result.WriteString("    ahoy_srand((unsigned)time(NULL));\n")
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
 		}
@@ -1711,7 +1749,7 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		result.WriteString("int main(int argc, char** argv) {\n")
 		result.WriteString("    __ahoy_argc = argc;\n")
 		result.WriteString("    __ahoy_argv = argv;\n")
-		result.WriteString("    srand((unsigned)time(NULL));\n")
+		result.WriteString("    ahoy_srand((unsigned)time(NULL));\n")
 		if gen.enableSignalHandler {
 			result.WriteString("    ahoy_setup_signal_handlers();\n")
 		}
@@ -1768,6 +1806,10 @@ func generateC(ast *ahoy.ASTNode, filename string) (string, map[string]string) {
 		gen.header.WriteString("\n// package globals\n")
 		gen.header.WriteString(gen.globalExterns.String())
 	}
+	// Route user/FFI srand calls through the per-thread PRNG seed. Standard
+	// headers were included above, so this only rewrites call sites.
+	gen.header.WriteString("\n// Seed the generated per-thread PRNG (srand compatibility).\n")
+	gen.header.WriteString("#ifndef AHOY_NO_SRAND_MACRO\n#define srand(seed) ahoy_srand((unsigned int)(seed))\n#endif\n")
 	gen.header.WriteString("#endif // AHOY_MAIN_H\n")
 
 	files := make(map[string]string)
@@ -2140,7 +2182,7 @@ char* ahoy_array_pop_string(AhoyArray* arr, int free_old) {
 
 char* ahoy_array_pick_string(AhoyArray* arr) {
     if (arr == NULL || arr->length == 0) return NULL;
-    size_t i = (size_t)(rand() % arr->length);
+    size_t i = (size_t)(ahoy_rand() % arr->length);
     return arr->data[i] ? strdup((char*)(intptr_t)arr->data[i]) : NULL;
 }
 
@@ -2154,7 +2196,7 @@ double ahoy_array_pop_float(AhoyArray* arr) {
 
 double ahoy_array_pick_float(AhoyArray* arr) {
     if (arr == NULL || arr->length == 0) return 0.0;
-    size_t i = (size_t)(rand() % arr->length);
+    size_t i = (size_t)(ahoy_rand() % arr->length);
     return arr->data[i] ? *(double*)(intptr_t)arr->data[i] : 0.0;
 }
 
@@ -4346,6 +4388,14 @@ func (gen *CodeGenerator) scanCallUsageIn(node *ahoy.ASTNode, currentFunc string
 		len(node.Children) > 0 && node.Children[0] != nil &&
 		node.Children[0].Type == ahoy.NODE_OBJECT_LITERAL {
 		gen.funcHasStructLiteral[currentFunc] = true
+	}
+
+	// Pool/parloop tasks make the program concurrent too: the concurrency
+	// checker validates their task/chunk functions against global writes.
+	if node.Type == ahoy.NODE_METHOD_CALL {
+		if _, _, ok := poolMethodCallKind(node); ok {
+			gen.useConcurrency = true
+		}
 	}
 
 	// Job tasks: pool.submit|&f, ...| / pool.run|...| use f as a task.
@@ -12107,12 +12157,9 @@ func (gen *CodeGenerator) emitGuardedStaticDeclaration(node *ahoy.ASTNode, cType
 	gen.output.WriteString("static int ")
 	gen.output.WriteString(init)
 	gen.output.WriteString(" = 0;\n")
-	gen.output.WriteString("if (!")
+	gen.output.WriteString("if (ahoy_static_enter(&")
 	gen.output.WriteString(init)
-	gen.output.WriteString(") {\n")
-	gen.output.WriteString("    ")
-	gen.output.WriteString(init)
-	gen.output.WriteString(" = 1;\n")
+	gen.output.WriteString(")) {\n")
 	gen.output.WriteString("    ")
 	gen.output.WriteString(name)
 	gen.output.WriteString(" = ")
@@ -12135,6 +12182,9 @@ func (gen *CodeGenerator) emitGuardedStaticDeclaration(node *ahoy.ASTNode, cType
 			gen.promoteOwnedStringArrayLiteral(name, value)
 		}
 	}
+	gen.output.WriteString("    ahoy_static_leave(&")
+	gen.output.WriteString(init)
+	gen.output.WriteString(");\n")
 	gen.output.WriteString("}\n")
 }
 
@@ -17109,6 +17159,20 @@ func (gen *CodeGenerator) generateMethodCall(node *ahoy.ASTNode) {
 			// result_bits() read it back. Up to 4 intptr_t arguments.
 			gen.emitJobRun(object.Value, args)
 			return
+		case "go":
+			// p.go|fn, a0, ...| starts a v2 task without waiting and
+			// returns its job handle; p.join|job| waits and stages the
+			// result for p.result_* (thread-local, so concurrent callers
+			// do not clobber each other). Up to 4 arguments.
+			gen.emitJobGo(object.Value, args)
+			return
+		case "join":
+			if len(args.Children) > 0 {
+				gen.output.WriteString("ahoy_jobs_join((void*)(")
+				gen.generateNode(args.Children[0])
+				gen.output.WriteString("))")
+			}
+			return
 		case "submit":
 			// submit|fn| or submit|fn, arg|: anything else is a call-site
 			// error, not silently dropped arguments (extra args used to
@@ -21755,6 +21819,10 @@ func (gen *CodeGenerator) inferType(node *ahoy.ASTNode) string {
 			objectType == "pool" {
 			return "job"
 		}
+		if node.Value == "go" && len(node.Children) > 0 &&
+			objectType == "pool" {
+			return "job"
+		}
 		if node.Value == "parloop_retry" && len(node.Children) > 0 &&
 			objectType == "pool" {
 			return "bool"
@@ -24418,7 +24486,9 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 			fmt.Fprintf(&release, "if (%s && %s[0]) free(%s); ", fieldExpr, fieldExpr, fieldExpr)
 		}
 	}
-	release.WriteString("AhoyPoolRelease_")
+	release.WriteString("ahoy_runtime_lock(&AhoyPoolLock_")
+	release.WriteString(poolSuffix)
+	release.WriteString("); AhoyPoolRelease_")
 	release.WriteString(poolSuffix)
 	release.WriteString("++; if (AhoyPoolLive_")
 	release.WriteString(poolSuffix)
@@ -24432,7 +24502,15 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 	release.WriteString(poolSuffix)
 	release.WriteString("; AhoyPoolFree_")
 	release.WriteString(poolSuffix)
-	release.WriteString(" = __s; }\n")
+	release.WriteString(" = __s; ahoy_runtime_unlock(&AhoyPoolLock_")
+	release.WriteString(poolSuffix)
+	release.WriteString("); }\n")
+	// One per-struct lock guards the free list and counters shared by both
+	// allocators and release. Defaults are applied after unlocking so a user
+	// initializer that allocates the same struct cannot deadlock.
+	gen.funcDecls.WriteString("static AhoyRuntimeLock AhoyPoolLock_")
+	gen.funcDecls.WriteString(poolSuffix)
+	gen.funcDecls.WriteString(" = AHOY_RUNTIME_LOCK_INIT;\n")
 	gen.funcDecls.WriteString(release.String())
 	gen.funcForwardDecls.WriteString(cStructName)
 	gen.funcForwardDecls.WriteString("* ")
@@ -24449,6 +24527,14 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		gen.funcDecls.WriteString("* ")
 		gen.funcDecls.WriteString(alloc.name)
 		gen.funcDecls.WriteString("(void) {\n")
+		gen.funcDecls.WriteString("    AhoyPoolSlot_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("* __s;\n    ")
+		gen.funcDecls.WriteString(cStructName)
+		gen.funcDecls.WriteString("* __v;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&AhoyPoolLock_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(");\n")
 		gen.funcDecls.WriteString("    if (AhoyPoolFree_")
 		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString(" == NULL) {\n")
@@ -24459,7 +24545,9 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		gen.funcDecls.WriteString("*)malloc(sizeof(AhoyPoolChunk_")
 		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString("));\n")
-		gen.funcDecls.WriteString("        if (__c == NULL) return NULL;\n")
+		gen.funcDecls.WriteString("        if (__c == NULL) { ahoy_runtime_unlock(&AhoyPoolLock_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString("); return NULL; }\n")
 		gen.funcDecls.WriteString("        __c->next = AhoyPoolChunks_")
 		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString(";\n")
@@ -24476,9 +24564,7 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString(" = &__c->items[__i]; }\n")
 		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    AhoyPoolSlot_")
-		gen.funcDecls.WriteString(poolSuffix)
-		gen.funcDecls.WriteString("* __s = AhoyPoolFree_")
+		gen.funcDecls.WriteString("    __s = AhoyPoolFree_")
 		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString(";\n")
 		gen.funcDecls.WriteString("    AhoyPoolFree_")
@@ -24497,9 +24583,10 @@ func (gen *CodeGenerator) generateStruct(node *ahoy.ASTNode) {
 		gen.funcDecls.WriteString(" = AhoyPoolLive_")
 		gen.funcDecls.WriteString(poolSuffix)
 		gen.funcDecls.WriteString(";\n")
-		gen.funcDecls.WriteString("    ")
-		gen.funcDecls.WriteString(cStructName)
-		gen.funcDecls.WriteString("* __v = &__s->item;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&AhoyPoolLock_")
+		gen.funcDecls.WriteString(poolSuffix)
+		gen.funcDecls.WriteString(");\n")
+		gen.funcDecls.WriteString("    __v = &__s->item;\n")
 		gen.funcDecls.WriteString("    memset(__v, 0, sizeof(")
 		gen.funcDecls.WriteString(cStructName)
 		gen.funcDecls.WriteString("));\n")
@@ -25462,11 +25549,11 @@ func (gen *CodeGenerator) getSignalHandler() string {
 	return `// Crash-location tracking: generated code stores the current Ahoy file/line/
 // function here before every statement (debug builds only). Volatile so the C
 // compiler can neither eliminate the stores nor reorder them past each other.
-// NOTE: these are process-global, so a crash in a job thread may report the
-// wrong thread's last statement. Main-thread crashes (the common case) are exact.
-const char* volatile __ahoy_file = "";
-volatile int __ahoy_line = 0;
-const char* volatile __ahoy_func = "";
+// AHOY_TLS gives every thread its own slot where TLS exists (gcc/clang/MSVC);
+// tcc/sea expand it empty and keep the old process-global behaviour.
+AHOY_TLS const char* volatile __ahoy_file = "";
+AHOY_TLS volatile int __ahoy_line = 0;
+AHOY_TLS const char* volatile __ahoy_func = "";
 
 #include <signal.h>
 #include <stdlib.h>
@@ -26174,8 +26261,12 @@ struct AhoyJSON {
     enum { JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER, JSON_BOOL, JSON_NULL } type;
 };
 
-static const char* __ahoy_json_error = NULL;
-static int __ahoy_json_depth = 0;
+/* Per-thread parse state where AHOY_TLS exists (gcc/clang/MSVC). Under
+   tcc/sea AHOY_TLS is empty, so the lock below serialises ahoy_json_read's
+   use of these globals across threads. */
+static AHOY_TLS const char* __ahoy_json_error = NULL;
+static AHOY_TLS int __ahoy_json_depth = 0;
+static AhoyRuntimeLock __ahoy_json_parse_lock = AHOY_RUNTIME_LOCK_INIT;
 
 static void ahoy_json_fail(const char* msg) {
     if (__ahoy_json_error == NULL) __ahoy_json_error = msg;
@@ -26455,6 +26546,7 @@ json_read_return ahoy_json_read(const char* filename) {
     fclose(f);
     if (got != (size_t)size) { free(content); result.ret1 = strdup("failed to read JSON file"); return result; }
     content[size] = 0;
+    ahoy_runtime_lock(&__ahoy_json_parse_lock);
     __ahoy_json_error = NULL;
     __ahoy_json_depth = 0;
     const char* p = content;
@@ -26466,6 +26558,7 @@ json_read_return ahoy_json_read(const char* filename) {
         if (result.ret0) ahoy_json_free(result.ret0);
         result.ret0 = NULL;
         result.ret1 = strdup(__ahoy_json_error);
+        ahoy_runtime_unlock(&__ahoy_json_parse_lock);
         return result;
     }
     if (*p != 0) {
@@ -26473,8 +26566,10 @@ json_read_return ahoy_json_read(const char* filename) {
         ahoy_json_free(result.ret0);
         result.ret0 = NULL;
         result.ret1 = strdup("trailing data after JSON value");
+        ahoy_runtime_unlock(&__ahoy_json_parse_lock);
         return result;
     }
+    ahoy_runtime_unlock(&__ahoy_json_parse_lock);
     free(content);
     return result;
 }
@@ -27828,15 +27923,151 @@ func (gen *CodeGenerator) writeStructHelperFunctions() {
 // written here in the final assembly phase instead — writing them at the
 // call site nests them inside the caller's body.
 func (gen *CodeGenerator) writeRandHelperFunctions() {
-	if !gen.randHelperEmitted {
-		return
-	}
+	// Per-thread PRNG behind rand()/rand_range()/randi()/randf() and the
+	// array shuffle/pick helpers. The core (including ahoy_srand, which the
+	// generated main and the `srand` macro call) is always emitted: array
+	// shuffle/pick and user FFI srand calls may be present without a direct
+	// rand() builtin call.
+	gen.funcForwardDecls.WriteString("void ahoy_srand(unsigned int seed);\n")
 	gen.funcForwardDecls.WriteString("int ahoy_rand(void);\n")
 	gen.funcForwardDecls.WriteString("int ahoy_rand_range(int lo, int hi);\n")
 	gen.funcForwardDecls.WriteString("double ahoy_rand_float(double lo, double hi);\n")
-	gen.funcDecls.WriteString("int ahoy_rand(void) { return rand(); }\n\n")
-	gen.funcDecls.WriteString("int ahoy_rand_range(int lo, int hi) { if (hi <= lo) return lo; return lo + rand() % (hi - lo + 1); }\n\n")
-	gen.funcDecls.WriteString("double ahoy_rand_float(double lo, double hi) { if (hi <= lo) return lo; return lo + ((double)rand() / (double)RAND_MAX) * (hi - lo); }\n\n")
+	gen.funcDecls.WriteString(`// Per-thread PRNG (xorshift64*). srand/ahoy_srand stores a process seed;
+// each thread initialises its own stream from seed + a per-thread id and
+// reseeds when the epoch changes. AHOY_TLS gives per-thread state on
+// gcc/clang/MSVC; tcc/sea use pthread keys (or a lock-protected state on
+// tcc-win, which has no static-init TLS). randi/randf callers never share
+// libc's process-global rand() state.
+typedef struct {
+    unsigned long long state;
+    unsigned long long epoch;
+    unsigned int id;
+    int ready;
+} AhoyRandState;
+
+static volatile unsigned long long ahoy_rand_seed = 0x9e3779b97f4a7c15ULL;
+static volatile unsigned long long ahoy_rand_epoch = 1ULL;
+static unsigned int ahoy_rand_next_id = 0;
+static AhoyRuntimeLock ahoy_rand_seed_lock = AHOY_RUNTIME_LOCK_INIT;
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__SEA__)
+#define AHOY_RAND_LOAD_EPOCH() __atomic_load_n(&ahoy_rand_epoch, __ATOMIC_ACQUIRE)
+#define AHOY_RAND_STORE_EPOCH(v) __atomic_store_n(&ahoy_rand_epoch, (v), __ATOMIC_RELEASE)
+#define AHOY_RAND_STORE_SEED(v) __atomic_store_n(&ahoy_rand_seed, (v), __ATOMIC_RELEASE)
+#define AHOY_RAND_LOAD_SEED() __atomic_load_n(&ahoy_rand_seed, __ATOMIC_ACQUIRE)
+#else
+#define AHOY_RAND_LOAD_EPOCH() ahoy_rand_epoch
+#define AHOY_RAND_STORE_EPOCH(v) (ahoy_rand_epoch = (v))
+#define AHOY_RAND_STORE_SEED(v) (ahoy_rand_seed = (v))
+#define AHOY_RAND_LOAD_SEED() ahoy_rand_seed
+#define AHOY_RAND_LOCK_EVERY_CALL 1
+#endif
+
+#if defined(__TINYC__) || defined(__SEA__)
+#if !defined(_WIN32)
+static pthread_key_t ahoy_rand_tls_key;
+static pthread_once_t ahoy_rand_tls_once = PTHREAD_ONCE_INIT;
+static void ahoy_rand_tls_free(void* p) { free(p); }
+static void ahoy_rand_tls_init(void) { pthread_key_create(&ahoy_rand_tls_key, ahoy_rand_tls_free); }
+static AhoyRandState* ahoy_rand_state_slot(void) {
+    AhoyRandState* st;
+    pthread_once(&ahoy_rand_tls_once, ahoy_rand_tls_init);
+    st = (AhoyRandState*)pthread_getspecific(ahoy_rand_tls_key);
+    if (!st) {
+        st = (AhoyRandState*)calloc(1, sizeof(AhoyRandState));
+        if (st) pthread_setspecific(ahoy_rand_tls_key, st);
+    }
+    return st;
+}
+#else
+/* tcc-win: no static-init per-thread storage; one lock-protected state. */
+static AhoyRandState ahoy_rand_global_state;
+static AhoyRuntimeLock ahoy_rand_global_lock = AHOY_RUNTIME_LOCK_INIT;
+static AhoyRandState* ahoy_rand_state_slot(void) { return &ahoy_rand_global_state; }
+#define AHOY_RAND_SERIAL 1
+#endif
+#else
+static AHOY_TLS AhoyRandState ahoy_rand_thread_state;
+static AhoyRandState* ahoy_rand_state_slot(void) { return &ahoy_rand_thread_state; }
+#endif
+
+void ahoy_srand(unsigned int seed) {
+    ahoy_runtime_lock(&ahoy_rand_seed_lock);
+    AHOY_RAND_STORE_SEED((unsigned long long)seed);
+    AHOY_RAND_STORE_EPOCH(AHOY_RAND_LOAD_EPOCH() + 1ULL);
+    ahoy_runtime_unlock(&ahoy_rand_seed_lock);
+}
+
+static unsigned int ahoy_rand_next(void) {
+    AhoyRandState* st;
+    unsigned long long epoch, z;
+    unsigned int id;
+#ifdef AHOY_RAND_SERIAL
+    ahoy_runtime_lock(&ahoy_rand_global_lock);
+#endif
+#ifdef AHOY_RAND_LOCK_EVERY_CALL
+    ahoy_runtime_lock(&ahoy_rand_seed_lock);
+#endif
+    st = ahoy_rand_state_slot();
+    epoch = AHOY_RAND_LOAD_EPOCH();
+    if (st != NULL && (!st->ready || st->epoch != epoch)) {
+#ifndef AHOY_RAND_LOCK_EVERY_CALL
+        ahoy_runtime_lock(&ahoy_rand_seed_lock);
+        epoch = AHOY_RAND_LOAD_EPOCH();
+        if (!st->ready || st->epoch != epoch) {
+#endif
+            if (st->ready) {
+                id = st->id;
+            } else {
+                id = ahoy_rand_next_id++;
+                st->id = id;
+            }
+            z = AHOY_RAND_LOAD_SEED() + 0x9e3779b97f4a7c15ULL * (unsigned long long)(id + 1);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= z >> 31;
+            if (z == 0) z = 0x9e3779b97f4a7c15ULL;
+            st->state = z;
+            st->epoch = epoch;
+            st->ready = 1;
+#ifndef AHOY_RAND_LOCK_EVERY_CALL
+        }
+        ahoy_runtime_unlock(&ahoy_rand_seed_lock);
+#endif
+    }
+    if (st == NULL) {
+#ifdef AHOY_RAND_LOCK_EVERY_CALL
+        ahoy_runtime_unlock(&ahoy_rand_seed_lock);
+#endif
+#ifdef AHOY_RAND_SERIAL
+        ahoy_runtime_unlock(&ahoy_rand_global_lock);
+#endif
+        return 0;
+    }
+    z = st->state;
+    z ^= z >> 12; z ^= z << 25; z ^= z >> 27;
+    st->state = z;
+    z = (z * 2685821657736338717ULL) >> 33;
+#ifdef AHOY_RAND_LOCK_EVERY_CALL
+    ahoy_runtime_unlock(&ahoy_rand_seed_lock);
+#endif
+#ifdef AHOY_RAND_SERIAL
+    ahoy_runtime_unlock(&ahoy_rand_global_lock);
+#endif
+    return (unsigned int)(z & 0x7fffffffU);
+}
+
+int ahoy_rand(void) { return (int)(ahoy_rand_next()); }
+int ahoy_rand_range(int lo, int hi) {
+    if (hi <= lo) return lo;
+    return lo + (int)(ahoy_rand_next() % (unsigned int)(hi - lo + 1));
+}
+double ahoy_rand_float(double lo, double hi) {
+    if (hi <= lo) return lo;
+    return lo + ((double)ahoy_rand_next() / (double)0x7fffffff) * (hi - lo);
+}
+
+`)
 }
 
 func (gen *CodeGenerator) writeMathHelperFunctions() {
@@ -28176,8 +28407,10 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 	// ---- listing: names only, directories first, then A-Z ci ----
 	if use("fs_list") {
 		gen.funcDecls.WriteString("#define AHOY_STD_LIST_MAX 8192\n")
+		gen.funcDecls.WriteString("/* Shared scratch for fs_list; ahoy_std_fs_list holds the lock across\n   directory read + qsort + copy, so concurrent callers serialise. */\n")
 		gen.funcDecls.WriteString("static char ahoy_std_list_names[AHOY_STD_LIST_MAX][256];\n")
 		gen.funcDecls.WriteString("static int ahoy_std_list_dirs[AHOY_STD_LIST_MAX];\n")
+		gen.funcDecls.WriteString("static AhoyRuntimeLock ahoy_std_list_lock = AHOY_RUNTIME_LOCK_INIT;\n")
 		gen.funcDecls.WriteString("int ahoy_std_list_cmp(const void* a, const void* b) {\n")
 		gen.funcDecls.WriteString("    int ia = *(const int*)a, ib = *(const int*)b;\n")
 		gen.funcDecls.WriteString("    size_t i;\n")
@@ -28205,6 +28438,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("    if (!dir || !dir[0]) return arr;\n")
 		gen.funcDecls.WriteString("    d = opendir(dir);\n")
 		gen.funcDecls.WriteString("    if (!d) return arr;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_list_lock);\n")
 		gen.funcDecls.WriteString("    while ((entry = readdir(d)) != NULL && count < AHOY_STD_LIST_MAX) {\n")
 		gen.funcDecls.WriteString("        const char* name = entry->d_name;\n")
 		gen.funcDecls.WriteString("        size_t n = strlen(name);\n")
@@ -28230,6 +28464,7 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 		gen.funcDecls.WriteString("        arr->types[arr->length] = AHOY_TYPE_STRING;\n")
 		gen.funcDecls.WriteString("        arr->length++;\n")
 		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_list_lock);\n")
 		gen.funcDecls.WriteString("    return arr;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
@@ -28329,12 +28564,18 @@ func (gen *CodeGenerator) writeFsStdlibHelpers() {
 
 	// ---- clock ----
 	if use("clock_string") {
+		gen.funcDecls.WriteString("static AhoyRuntimeLock ahoy_std_clock_lock = AHOY_RUNTIME_LOCK_INIT;\n")
 		gen.funcDecls.WriteString("char* ahoy_std_clock_string(void) {\n")
 		gen.funcDecls.WriteString("    char buf[16];\n")
 		gen.funcDecls.WriteString("    time_t t = time(NULL);\n")
-		gen.funcDecls.WriteString("    struct tm* lt = localtime(&t);\n")
+		gen.funcDecls.WriteString("    struct tm* lt;\n")
+		gen.funcDecls.WriteString("    int hh = 0, mm = 0, ss = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_clock_lock);\n")
+		gen.funcDecls.WriteString("    lt = localtime(&t);\n")
+		gen.funcDecls.WriteString("    if (lt) { hh = lt->tm_hour; mm = lt->tm_min; ss = lt->tm_sec; }\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_clock_lock);\n")
 		gen.funcDecls.WriteString("    if (!lt) return strdup(\"--:--:--\");\n")
-		gen.funcDecls.WriteString("    snprintf(buf, sizeof(buf), \"%02d:%02d:%02d\", lt->tm_hour, lt->tm_min, lt->tm_sec);\n")
+		gen.funcDecls.WriteString("    snprintf(buf, sizeof(buf), \"%02d:%02d:%02d\", hh, mm, ss);\n")
 		gen.funcDecls.WriteString("    return strdup(buf);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
@@ -28673,6 +28914,9 @@ func (gen *CodeGenerator) writeArenaStdlibHelpers() {
 	// Thread-local tables: each spawned worker gets its own slot 0 compiler
 	// arena, so independent compiler tasks cannot clobber each other's data.
 	// Handles are therefore thread-local too — do not pass them to a task.
+	// NOTE: AHOY_TLS expands empty under tcc/sea, so there these tables are
+	// process-global (main-thread only; concurrent arena_* calls would race).
+	gen.funcDecls.WriteString("/* tcc/sea: AHOY_TLS is empty, so these tables are process-global\n   (main-thread only). gcc/clang/MSVC get per-thread tables. */\n")
 	gen.funcDecls.WriteString("static AHOY_TLS AhoyArena* ahoy_std_arenas[AHOY_STD_ARENA_MAX];\n")
 	gen.funcDecls.WriteString("typedef struct { AhoyArenaMark m; int used; } AhoyStdArenaMark;\n")
 	gen.funcDecls.WriteString("static AHOY_TLS AhoyStdArenaMark ahoy_std_arena_marks[AHOY_STD_ARENA_MARK_MAX];\n")
@@ -28803,6 +29047,10 @@ typedef struct {
 	int ival;
 	double fval;
 } AhoyStdFlag;
+/* Per-thread where TLS exists; under tcc/sea AHOY_TLS is empty so the flag
+   tables are process-global. Flags are a main-thread startup concern: parse
+   and read them on the main thread (worker threads get a fresh empty table on
+   gcc/clang and share the main table on tcc/sea). */
 static AHOY_TLS AhoyStdFlag ahoy_std_flags[AHOY_FLAGS_MAX];
 static AHOY_TLS int ahoy_std_flag_count = 0;
 static AHOY_TLS const char* ahoy_std_flag_pos[AHOY_FLAGS_POS_MAX];
@@ -29059,32 +29307,43 @@ func (gen *CodeGenerator) writeSbStdlibHelpers() {
 	gen.funcDecls.WriteString("static char* ahoy_std_sb_buf[AHOY_STD_SB_MAX];\n")
 	gen.funcDecls.WriteString("static int ahoy_std_sb_len[AHOY_STD_SB_MAX];\n")
 	gen.funcDecls.WriteString("static int ahoy_std_sb_cap[AHOY_STD_SB_MAX];\n")
+	// Builder handles are process-global by design; one lock guards the table
+	// and buffer growth. Leaf functions lock, so sb_add_int/sb_add_float can
+	// call ahoy_std_sb_add without recursive locking.
+	gen.funcDecls.WriteString("static AhoyRuntimeLock ahoy_std_sb_lock = AHOY_RUNTIME_LOCK_INIT;\n")
 	if gen.sbBuiltins["sb_new"] {
 		gen.funcDecls.WriteString("int ahoy_std_sb_new(void) {\n")
-		gen.funcDecls.WriteString("    int i;\n")
+		gen.funcDecls.WriteString("    int i, out = -1;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
 		gen.funcDecls.WriteString("    for (i = 0; i < AHOY_STD_SB_MAX; i++) {\n")
 		gen.funcDecls.WriteString("        if (!ahoy_std_sb_buf[i]) {\n")
-		gen.funcDecls.WriteString("            ahoy_std_sb_cap[i] = 1024;\n")
 		gen.funcDecls.WriteString("            ahoy_std_sb_buf[i] = (char*)malloc(1024);\n")
+		gen.funcDecls.WriteString("            if (!ahoy_std_sb_buf[i]) break;\n")
+		gen.funcDecls.WriteString("            ahoy_std_sb_cap[i] = 1024;\n")
 		gen.funcDecls.WriteString("            ahoy_std_sb_buf[i][0] = 0;\n")
 		gen.funcDecls.WriteString("            ahoy_std_sb_len[i] = 0;\n")
-		gen.funcDecls.WriteString("            return i;\n")
+		gen.funcDecls.WriteString("            out = i;\n")
+		gen.funcDecls.WriteString("            break;\n")
 		gen.funcDecls.WriteString("        }\n")
 		gen.funcDecls.WriteString("    }\n")
-		gen.funcDecls.WriteString("    return -1;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    return out;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if gen.sbBuiltins["sb_add"] || gen.sbBuiltins["sb_add_int"] || gen.sbBuiltins["sb_add_float"] {
 		gen.funcDecls.WriteString("void ahoy_std_sb_add(int h, const char* text) {\n")
 		gen.funcDecls.WriteString("    size_t need;\n")
-		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h] || !text) return;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h] || !text) { ahoy_runtime_unlock(&ahoy_std_sb_lock); return; }\n")
 		gen.funcDecls.WriteString("    need = (size_t)ahoy_std_sb_len[h] + strlen(text) + 1;\n")
 		gen.funcDecls.WriteString("    while ((int)need > ahoy_std_sb_cap[h]) {\n")
 		gen.funcDecls.WriteString("        ahoy_std_sb_cap[h] *= 2;\n")
 		gen.funcDecls.WriteString("        ahoy_std_sb_buf[h] = (char*)realloc(ahoy_std_sb_buf[h], (size_t)ahoy_std_sb_cap[h]);\n")
+		gen.funcDecls.WriteString("        if (!ahoy_std_sb_buf[h]) { ahoy_runtime_unlock(&ahoy_std_sb_lock); return; }\n")
 		gen.funcDecls.WriteString("    }\n")
 		gen.funcDecls.WriteString("    strcat(ahoy_std_sb_buf[h], text);\n")
 		gen.funcDecls.WriteString("    ahoy_std_sb_len[h] = (int)strlen(ahoy_std_sb_buf[h]);\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if gen.sbBuiltins["sb_add_int"] {
@@ -29105,37 +29364,53 @@ func (gen *CodeGenerator) writeSbStdlibHelpers() {
 	}
 	if gen.sbBuiltins["sb_text"] {
 		gen.funcDecls.WriteString("char* ahoy_std_sb_text(int h) {\n")
-		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h]) return \"\";\n")
-		gen.funcDecls.WriteString("    return ahoy_std_sb_buf[h];\n")
+		gen.funcDecls.WriteString("    char* out = \"\";\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    if (h >= 0 && h < AHOY_STD_SB_MAX && ahoy_std_sb_buf[h]) out = ahoy_std_sb_buf[h];\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    return out;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if gen.sbBuiltins["sb_length"] {
 		gen.funcDecls.WriteString("int ahoy_std_sb_length(int h) {\n")
-		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX) return 0;\n")
-		gen.funcDecls.WriteString("    return ahoy_std_sb_len[h];\n")
+		gen.funcDecls.WriteString("    int n = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    if (h >= 0 && h < AHOY_STD_SB_MAX) n = ahoy_std_sb_len[h];\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    return n;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if gen.sbBuiltins["sb_clear"] {
 		gen.funcDecls.WriteString("void ahoy_std_sb_clear(int h) {\n")
-		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h]) return;\n")
-		gen.funcDecls.WriteString("    ahoy_std_sb_buf[h][0] = 0; ahoy_std_sb_len[h] = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    if (h >= 0 && h < AHOY_STD_SB_MAX && ahoy_std_sb_buf[h]) { ahoy_std_sb_buf[h][0] = 0; ahoy_std_sb_len[h] = 0; }\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if gen.sbBuiltins["sb_free"] {
 		gen.funcDecls.WriteString("void ahoy_std_sb_free(int h) {\n")
-		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX) return;\n")
-		gen.funcDecls.WriteString("    free(ahoy_std_sb_buf[h]); ahoy_std_sb_buf[h] = 0;\n")
-		gen.funcDecls.WriteString("    ahoy_std_sb_len[h] = 0; ahoy_std_sb_cap[h] = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    if (h >= 0 && h < AHOY_STD_SB_MAX) {\n")
+		gen.funcDecls.WriteString("        free(ahoy_std_sb_buf[h]); ahoy_std_sb_buf[h] = 0;\n")
+		gen.funcDecls.WriteString("        ahoy_std_sb_len[h] = 0; ahoy_std_sb_cap[h] = 0;\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 	if gen.sbBuiltins["sb_save"] {
 		gen.funcDecls.WriteString("int ahoy_std_sb_save(int h, const char* path) {\n")
-		gen.funcDecls.WriteString("    FILE* f; size_t len, wrote;\n")
-		gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_SB_MAX || !ahoy_std_sb_buf[h] || !path) return 0;\n")
-		gen.funcDecls.WriteString("    f = fopen(path, \"wb\"); if (!f) return 0;\n")
-		gen.funcDecls.WriteString("    len = strlen(ahoy_std_sb_buf[h]);\n")
-		gen.funcDecls.WriteString("    wrote = fwrite(ahoy_std_sb_buf[h], 1, len, f);\n")
-		gen.funcDecls.WriteString("    fclose(f); return (wrote == len) ? 1 : 0;\n")
+		gen.funcDecls.WriteString("    FILE* f; size_t len, wrote; int ok = 0;\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_lock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    if (h >= 0 && h < AHOY_STD_SB_MAX && ahoy_std_sb_buf[h] && path) {\n")
+		gen.funcDecls.WriteString("        f = fopen(path, \"wb\");\n")
+		gen.funcDecls.WriteString("        if (f) {\n")
+		gen.funcDecls.WriteString("            len = strlen(ahoy_std_sb_buf[h]);\n")
+		gen.funcDecls.WriteString("            wrote = fwrite(ahoy_std_sb_buf[h], 1, len, f);\n")
+		gen.funcDecls.WriteString("            fclose(f); ok = (wrote == len) ? 1 : 0;\n")
+		gen.funcDecls.WriteString("        }\n")
+		gen.funcDecls.WriteString("    }\n")
+		gen.funcDecls.WriteString("    ahoy_runtime_unlock(&ahoy_std_sb_lock);\n")
+		gen.funcDecls.WriteString("    return ok;\n")
 		gen.funcDecls.WriteString("}\n\n")
 	}
 }
@@ -30808,7 +31083,17 @@ func (gen *CodeGenerator) generateSpawnEx(node *ahoy.ASTNode, resultVar, resultC
 // p.result_ptr() / p.result_int() / p.result_bits() (float bits) -- all
 // deterministic, since results stage in submit order.
 func (gen *CodeGenerator) emitJobRun(poolName string, args *ahoy.ASTNode) {
-	gen.output.WriteString("ahoy_jobs_run(" + poolName + ", ")
+	gen.emitJobRunLike(poolName, args, "ahoy_jobs_run")
+}
+
+// emitJobGo is the non-blocking twin of emitJobRun: p.go starts the task and
+// returns the job handle; p.join waits for it and stages the result.
+func (gen *CodeGenerator) emitJobGo(poolName string, args *ahoy.ASTNode) {
+	gen.emitJobRunLike(poolName, args, "ahoy_jobs_go")
+}
+
+func (gen *CodeGenerator) emitJobRunLike(poolName string, args *ahoy.ASTNode, callName string) {
+	gen.output.WriteString(callName + "(" + poolName + ", ")
 	argTypes := []string{}
 	retType := ""
 	if len(args.Children) > 0 {
@@ -31153,6 +31438,13 @@ func getJobRuntime() string {
 	return `#include <pthread.h>
 
 
+/* Last v2 result (p.run / p.result_*). Thread-local so two threads calling
+   p.run on the same pool cannot clobber each other; tcc/sea expand AHOY_TLS
+   to empty and keep the old process-global behaviour. */
+static AHOY_TLS intptr_t ahoy_jobs_tls_ptr;
+static AHOY_TLS intptr_t ahoy_jobs_tls_bits;
+static AHOY_TLS intptr_t ahoy_jobs_tls_int;
+
 struct AhoyJob {
     AhoyFn fn;
     intptr_t arg;
@@ -31197,7 +31489,14 @@ struct AhoyPool {
     intptr_t last_ptr;
     intptr_t last_bits;
     intptr_t last_int;
+    struct AhoyPool* next_live;  /* registry for ahoy_runtime_shutdown */
 };
+
+/* Live pool registry so ahoy_runtime_shutdown can stop/join every pool the
+   module created (hot reload calls it before swapping libraries). Pools are
+   unlinked in destroy; stop is idempotent. */
+static struct AhoyPool* ahoy_jobs_live_head = NULL;
+static pthread_mutex_t ahoy_jobs_live_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Remove a job from the completion queue. The caller holds pool->mutex. */
 static void ahoy_jobs_unlink_completed(struct AhoyPool* pool, struct AhoyJob* job) {
@@ -31311,6 +31610,10 @@ AhoyPool* ahoy_jobs_new(int count) {
     pthread_cond_init(&pool->work, NULL);
     pool->thread_count = count;
     pool->threads = (pthread_t*)calloc(count, sizeof(pthread_t));
+    pthread_mutex_lock(&ahoy_jobs_live_mutex);
+    pool->next_live = ahoy_jobs_live_head;
+    ahoy_jobs_live_head = pool;
+    pthread_mutex_unlock(&ahoy_jobs_live_mutex);
     {
         int created = 0;
         for (int i = 0; i < count; i++) {
@@ -31334,21 +31637,26 @@ AhoyPool* ahoy_jobs_new(int count) {
 
 AhoyJob* ahoy_jobs_submit(AhoyPool* pool, AhoyFn fn, intptr_t arg) {
     AhoyJob* job = (AhoyJob*)calloc(1, sizeof(AhoyJob));
+    int inline_run = 0;
     job->fn = fn;
     job->arg = arg;
     job->pool = pool;
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
     pthread_mutex_lock(&pool->mutex);
-    if (pool->thread_count != 0) {
+    if (!pool->stopped && pool->thread_count != 0) {
         if (pool->tail) pool->tail->next = job; else pool->head = job;
         pool->tail = job;
         pthread_cond_signal(&pool->work);
+    } else {
+        /* No workers, or the pool was stopped: run inline so wait() and
+           result() still work instead of hanging. */
+        inline_run = 1;
     }
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
     pthread_mutex_unlock(&pool->mutex);
-    if (pool->thread_count == 0) ahoy_job_execute(pool, job);
+    if (inline_run) ahoy_job_execute(pool, job);
     return job;
 }
 
@@ -31365,14 +31673,25 @@ intptr_t ahoy_jobs_wait(AhoyJob* job) {
     return result;
 }
 
-/* Non-blocking read; the handle stays valid until waited for or drained. */
+/* Non-blocking read; the handle stays valid until waited for or drained.
+   Both take the job mutex: the worker writes result/done while holding it,
+   so an unsynchronized poll could observe done before result or tear. */
 intptr_t ahoy_jobs_result(AhoyJob* job) {
-    if (job == NULL || !job->done) return 0;
-    return job->result;
+    intptr_t result = 0;
+    if (job == NULL) return 0;
+    pthread_mutex_lock(&job->mutex);
+    if (job->done) result = job->result;
+    pthread_mutex_unlock(&job->mutex);
+    return result;
 }
 
 int ahoy_jobs_done(AhoyJob* job) {
-    return (job != NULL && job->done) ? 1 : 0;
+    int done;
+    if (job == NULL) return 0;
+    pthread_mutex_lock(&job->mutex);
+    done = job->done;
+    pthread_mutex_unlock(&job->mutex);
+    return done ? 1 : 0;
 }
 
 /* Hand every finished job that nobody waited for to handler(job, context),
@@ -31427,6 +31746,17 @@ void ahoy_jobs_stop(AhoyPool* pool) {
 void ahoy_jobs_destroy(AhoyPool* pool) {
     if (pool == NULL) return;
     ahoy_jobs_stop(pool);
+    /* unlink from the live registry before releasing the pool */
+    pthread_mutex_lock(&ahoy_jobs_live_mutex);
+    if (ahoy_jobs_live_head == pool) {
+        ahoy_jobs_live_head = pool->next_live;
+    } else {
+        struct AhoyPool* prev = ahoy_jobs_live_head;
+        while (prev != NULL && prev->next_live != pool) prev = prev->next_live;
+        if (prev != NULL) prev->next_live = pool->next_live;
+    }
+    pool->next_live = NULL;
+    pthread_mutex_unlock(&ahoy_jobs_live_mutex);
     /* every job the pool handed out is owned by it until consumed */
     struct AhoyJob* job = pool->all;
     while (job != NULL) {
@@ -31443,6 +31773,29 @@ void ahoy_jobs_destroy(AhoyPool* pool) {
     free(pool);
 }
 
+/* Stop every live pool (idempotent, safe before any pool exists). Later
+   submit/run/go calls see stopped and run inline, so a stale module can still
+   use its handles without hanging. */
+void ahoy_jobs_shutdown_all(void) {
+    struct AhoyPool** list = NULL;
+    int count = 0, i;
+    struct AhoyPool* p;
+    pthread_mutex_lock(&ahoy_jobs_live_mutex);
+    for (p = ahoy_jobs_live_head; p != NULL; p = p->next_live) count++;
+    if (count > 0) {
+        list = (struct AhoyPool**)calloc((size_t)count, sizeof(struct AhoyPool*));
+        if (list != NULL) {
+            i = 0;
+            for (p = ahoy_jobs_live_head; p != NULL && i < count; p = p->next_live) list[i++] = p;
+        }
+    }
+    pthread_mutex_unlock(&ahoy_jobs_live_mutex);
+    if (list != NULL) {
+        for (i = 0; i < count; i++) ahoy_jobs_stop(list[i]);
+        free(list);
+    }
+}
+
 /* ---- v2 ABI (S3 7.4) ----------------------------------------------------
  * ahoy_jobs_run stages N v2 jobs on the pool and runs them, waiting for all
  * before returning. Tasks receive their arguments and the job handle; a task
@@ -31453,6 +31806,7 @@ void ahoy_jobs_destroy(AhoyPool* pool) {
  * count == 0 is a no-op; count == 1 degenerates to a synchronous call. */
 
 void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t a2, intptr_t a3, int kind) {
+    int inline_run = 0;
     if (pool == NULL) return;
     AhoyJob* job = (AhoyJob*)calloc(1, sizeof(AhoyJob));
     job->fn = fn;
@@ -31465,26 +31819,28 @@ void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
     pthread_mutex_lock(&pool->mutex);
-    if (pool->thread_count != 0) {
+    if (!pool->stopped && pool->thread_count != 0) {
         if (pool->tail) pool->tail->next = job; else pool->head = job;
         pool->tail = job;
         /* Broadcast, not signal: parloop stages N jobs back to back, and a
            signal wakes one waiter while the others may not be waiting yet. */
         pthread_cond_broadcast(&pool->work);
+    } else {
+        inline_run = 1;
     }
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
     pthread_mutex_unlock(&pool->mutex);
-    if (pool->thread_count == 0) ahoy_job_execute(pool, job);
+    if (inline_run) ahoy_job_execute(pool, job);
     {
         /* capture before wait() frees the job */
         AhoyJob* j = job;
         pthread_mutex_lock(&j->mutex);
         while (!j->done) pthread_cond_wait(&j->cond, &j->mutex);
+        ahoy_jobs_tls_ptr = j->ret_ptr;
+        ahoy_jobs_tls_bits = j->ret_bits;
+        ahoy_jobs_tls_int = j->ret_int;
         pthread_mutex_unlock(&j->mutex);
-        pool->last_ptr = j->ret_ptr;
-        pool->last_bits = j->ret_bits;
-        pool->last_int = j->ret_int;
     }
     ahoy_jobs_wait(job);
     (void)kind;
@@ -31495,6 +31851,7 @@ void ahoy_jobs_run(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
  * makes p.parloop actually parallel (each run() waits, so a run-per-chunk
  * loop would serialize). */
 void* ahoy_jobs_go(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t a2, intptr_t a3, int kind) {
+    int inline_run = 0;
     if (pool == NULL) return NULL;
     AhoyJob* job = (AhoyJob*)calloc(1, sizeof(AhoyJob));
     job->fn = fn;
@@ -31507,15 +31864,17 @@ void* ahoy_jobs_go(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
     pthread_mutex_lock(&pool->mutex);
-    if (pool->thread_count != 0) {
+    if (!pool->stopped && pool->thread_count != 0) {
         if (pool->tail) pool->tail->next = job; else pool->head = job;
         pool->tail = job;
-        pthread_cond_signal(&pool->work);
+        pthread_cond_broadcast(&pool->work);
+    } else {
+        inline_run = 1;
     }
     if (pool->all_tail) pool->all_tail->next_all = job; else pool->all = job;
     pool->all_tail = job;
     pthread_mutex_unlock(&pool->mutex);
-    if (pool->thread_count == 0) ahoy_job_execute(pool, job);
+    if (inline_run) ahoy_job_execute(pool, job);
     (void)kind;
     return job;
 }
@@ -31524,64 +31883,183 @@ void* ahoy_jobs_go(AhoyPool* pool, AhoyFn fn, intptr_t a0, intptr_t a1, intptr_t
 void ahoy_jobs_join(void* handle) {
     AhoyJob* job = (AhoyJob*)handle;
     if (job == NULL) return;
-    struct AhoyPool* pool = job->pool;
     pthread_mutex_lock(&job->mutex);
     while (!job->done) pthread_cond_wait(&job->cond, &job->mutex);
+    ahoy_jobs_tls_ptr = job->ret_ptr;
+    ahoy_jobs_tls_bits = job->ret_bits;
+    ahoy_jobs_tls_int = job->ret_int;
     pthread_mutex_unlock(&job->mutex);
-    pool->last_ptr = job->ret_ptr;
-    pool->last_bits = job->ret_bits;
-    pool->last_int = job->ret_int;
     ahoy_jobs_wait(job);
 }
 
-intptr_t ahoy_jobs_last_ptr(AhoyPool* pool) { return pool ? pool->last_ptr : 0; }
-intptr_t ahoy_jobs_last_bits(AhoyPool* pool) { return pool ? pool->last_bits : 0; }
+intptr_t ahoy_jobs_last_ptr(AhoyPool* pool) { (void)pool; return ahoy_jobs_tls_ptr; }
+intptr_t ahoy_jobs_last_bits(AhoyPool* pool) { (void)pool; return ahoy_jobs_tls_bits; }
 /* ---- parloop (S3 7.5) ----------------------------------------------------
- * Chunked data-parallel loop. Deliberately NOT built on the job pool: the
- * pool's shared queue takes a mutex per dequeue and a condvar per wake, which
- * dominated the work and serialized the chunks (measured: 4 workers ran 20x
- * the CPU of 1). Here each worker gets its chunk up front and runs it with no
- * locks at all -- raw threads, joined at the end. Chunks are contiguous and
- * cover [lo,hi) exactly, so a reduction over per-chunk storage is
- * deterministic. Contract: a chunk must only touch its own range (no shared
- * container mutation, no GL). */
+ * Chunked data-parallel loop. A process-global persistent worker pool (grown
+ * on demand; each worker owns a private frame arena) replaces the old
+ * per-call pthread_create/join, so repeated per-frame shards (culling,
+ * animation) do not pay thread creation. Chunks are contiguous and cover
+ * [lo,hi) exactly, so a reduction over per-chunk storage is deterministic.
+ * The calling thread runs the last chunk. Contract: a chunk must only touch
+ * its own range (no shared container mutation, no GL). A parloop call from
+ * inside a chunk runs serial instead of deadlocking on the dispatch slot. */
+
+#define AHOY_PARPOOL_MAX 32
 
 typedef struct {
+    pthread_t threads[AHOY_PARPOOL_MAX];
+    int have;
+    pthread_mutex_t run_mu;   /* serialises external parloop callers */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_cond_t dn;
+    int gen;
+    int done;
+    int stop;
+    int n;
+    int lo, hi;
     AhoyFn fn;
-    int lo, hi;         /* this worker's slice */
     intptr_t ctx;
-} AhoyParLoopChunk;
+} AhoyParPool;
 
-static void* ahoy_parloop_worker(void* data) {
-    AhoyParLoopChunk* c = (AhoyParLoopChunk*)data;
-    if (c->hi > c->lo) ((void(*)(void*, int, int, intptr_t))c->fn.fn)(c->fn.env, c->lo, c->hi, c->ctx);
+static AhoyParPool g_ahoy_parpool;
+static pthread_once_t g_ahoy_parpool_once = PTHREAD_ONCE_INIT;
+/* Set while a parloop chunk runs (main or worker): a nested parloop call
+   from inside a chunk runs serial instead of deadlocking on run_mu. */
+static AHOY_TLS int g_ahoy_parpool_in_chunk;
+
+static void ahoy_parpool_init(void) {
+    pthread_mutex_init(&g_ahoy_parpool.run_mu, NULL);
+    pthread_mutex_init(&g_ahoy_parpool.mu, NULL);
+    pthread_cond_init(&g_ahoy_parpool.cv, NULL);
+    pthread_cond_init(&g_ahoy_parpool.dn, NULL);
+}
+
+static void ahoy_parpool_run_chunk(int chunk, int n, int lo, int hi, AhoyFn fn, intptr_t ctx) {
+    int total, start, end;
+    if (n < 1 || chunk < 0 || chunk >= n) return;
+    total = hi - lo;
+    start = lo + (int)((long long)total * chunk / n);
+    end = lo + (int)((long long)total * (chunk + 1) / n);
+    if (end > start) ((void(*)(void*, int, int, intptr_t))fn.fn)(fn.env, start, end, ctx);
+}
+
+static void* ahoy_parpool_worker(void* arg) {
+    int wid = (int)(intptr_t)arg; /* 1-based: worker wid takes chunk wid-1 */
+    int my = 0;
+    AhoyArena* prev = __ahoy_frame_arena;
+    __ahoy_frame_arena = ahoy_arena_new(1 << 16);
+    for (;;) {
+        int n, lo, hi;
+        AhoyFn fn;
+        intptr_t ctx;
+        pthread_mutex_lock(&g_ahoy_parpool.mu);
+        while (g_ahoy_parpool.gen == my && !g_ahoy_parpool.stop)
+            pthread_cond_wait(&g_ahoy_parpool.cv, &g_ahoy_parpool.mu);
+        if (g_ahoy_parpool.stop && g_ahoy_parpool.gen == my) {
+            pthread_mutex_unlock(&g_ahoy_parpool.mu);
+            break;
+        }
+        my = g_ahoy_parpool.gen;
+        n = g_ahoy_parpool.n;
+        lo = g_ahoy_parpool.lo;
+        hi = g_ahoy_parpool.hi;
+        fn = g_ahoy_parpool.fn;
+        ctx = g_ahoy_parpool.ctx;
+        pthread_mutex_unlock(&g_ahoy_parpool.mu);
+        if (wid - 1 < n - 1) {
+            g_ahoy_parpool_in_chunk = 1;
+            ahoy_parpool_run_chunk(wid - 1, n, lo, hi, fn, ctx);
+            g_ahoy_parpool_in_chunk = 0;
+        }
+        pthread_mutex_lock(&g_ahoy_parpool.mu);
+        g_ahoy_parpool.done++;
+        if (g_ahoy_parpool.done >= g_ahoy_parpool.have)
+            pthread_cond_signal(&g_ahoy_parpool.dn);
+        pthread_mutex_unlock(&g_ahoy_parpool.mu);
+    }
+    ahoy_arena_destroy(__ahoy_frame_arena);
+    __ahoy_frame_arena = prev;
     return NULL;
 }
 
 void ahoy_parloop(int lo, int hi, int count, AhoyFn fn, intptr_t ctx) {
-    int n = count, i, total;
-    AhoyParLoopChunk* chunks;
-    pthread_t* th;
-    if (n < 1) n = 1;
-    total = hi - lo;
-    if (total <= 0) return;
-    if (n > total) n = total;
-    chunks = (AhoyParLoopChunk*)calloc((size_t)n, sizeof(AhoyParLoopChunk));
-    th = (pthread_t*)calloc((size_t)n, sizeof(pthread_t));
-    for (i = 0; i < n; i++) {
-        int start = lo + (int)((long long)total * i / n);
-        int end = lo + (int)((long long)total * (i + 1) / n);
-        chunks[i].fn = fn;
-        chunks[i].lo = start;
-        chunks[i].hi = end;
-        chunks[i].ctx = ctx;
+    int n = count, want, total;
+    if (hi <= lo) return;
+    if (g_ahoy_parpool_in_chunk) {
+        ((void(*)(void*, int, int, intptr_t))fn.fn)(fn.env, lo, hi, ctx);
+        return;
     }
-    /* main thread takes the last chunk; workers take the rest */
-    for (i = 0; i < n - 1; i++) pthread_create(&th[i], NULL, ahoy_parloop_worker, &chunks[i]);
-    ahoy_parloop_worker(&chunks[n - 1]);
-    for (i = 0; i < n - 1; i++) pthread_join(th[i], NULL);
-    free(chunks);
-    free(th);
+    total = hi - lo;
+    if (n < 1) n = 1;
+    if (n > total) n = total;
+    if (n > AHOY_PARPOOL_MAX + 1) n = AHOY_PARPOOL_MAX + 1;
+    if (n == 1) {
+        g_ahoy_parpool_in_chunk = 1;
+        ((void(*)(void*, int, int, intptr_t))fn.fn)(fn.env, lo, hi, ctx);
+        g_ahoy_parpool_in_chunk = 0;
+        return;
+    }
+    pthread_once(&g_ahoy_parpool_once, ahoy_parpool_init);
+    pthread_mutex_lock(&g_ahoy_parpool.run_mu);
+    pthread_mutex_lock(&g_ahoy_parpool.mu);
+    if (g_ahoy_parpool.stop) {
+        pthread_mutex_unlock(&g_ahoy_parpool.mu);
+        pthread_mutex_unlock(&g_ahoy_parpool.run_mu);
+        ((void(*)(void*, int, int, intptr_t))fn.fn)(fn.env, lo, hi, ctx);
+        return;
+    }
+    want = n - 1;
+    if (want > AHOY_PARPOOL_MAX) want = AHOY_PARPOOL_MAX;
+    while (g_ahoy_parpool.have < want) {
+        if (pthread_create(&g_ahoy_parpool.threads[g_ahoy_parpool.have], NULL,
+                           ahoy_parpool_worker,
+                           (void*)(intptr_t)(g_ahoy_parpool.have + 1)) != 0) break;
+        g_ahoy_parpool.have++;
+    }
+    if (g_ahoy_parpool.have + 1 < n) n = g_ahoy_parpool.have + 1;
+    if (n <= 1) {
+        pthread_mutex_unlock(&g_ahoy_parpool.mu);
+        pthread_mutex_unlock(&g_ahoy_parpool.run_mu);
+        ((void(*)(void*, int, int, intptr_t))fn.fn)(fn.env, lo, hi, ctx);
+        return;
+    }
+    g_ahoy_parpool.n = n;
+    g_ahoy_parpool.lo = lo;
+    g_ahoy_parpool.hi = hi;
+    g_ahoy_parpool.fn = fn;
+    g_ahoy_parpool.ctx = ctx;
+    g_ahoy_parpool.done = 0;
+    g_ahoy_parpool.gen++;
+    pthread_cond_broadcast(&g_ahoy_parpool.cv);
+    pthread_mutex_unlock(&g_ahoy_parpool.mu);
+    g_ahoy_parpool_in_chunk = 1;
+    ahoy_parpool_run_chunk(n - 1, n, lo, hi, fn, ctx);
+    g_ahoy_parpool_in_chunk = 0;
+    pthread_mutex_lock(&g_ahoy_parpool.mu);
+    while (g_ahoy_parpool.done < g_ahoy_parpool.have)
+        pthread_cond_wait(&g_ahoy_parpool.dn, &g_ahoy_parpool.mu);
+    pthread_mutex_unlock(&g_ahoy_parpool.mu);
+    pthread_mutex_unlock(&g_ahoy_parpool.run_mu);
+}
+
+/* Stop and join the persistent parloop workers. Idempotent and safe when the
+   pool was never started. Sets stop, so later parloop calls from a stale
+   module run inline instead of spawning new workers. */
+void ahoy_parpool_shutdown(void) {
+    int i, have;
+    pthread_t threads[AHOY_PARPOOL_MAX];
+    pthread_once(&g_ahoy_parpool_once, ahoy_parpool_init);
+    pthread_mutex_lock(&g_ahoy_parpool.run_mu);
+    pthread_mutex_lock(&g_ahoy_parpool.mu);
+    g_ahoy_parpool.stop = 1;
+    pthread_cond_broadcast(&g_ahoy_parpool.cv);
+    have = g_ahoy_parpool.have;
+    for (i = 0; i < have; i++) threads[i] = g_ahoy_parpool.threads[i];
+    g_ahoy_parpool.have = 0;
+    pthread_mutex_unlock(&g_ahoy_parpool.mu);
+    for (i = 0; i < have; i++) pthread_join(threads[i], NULL);
+    pthread_mutex_unlock(&g_ahoy_parpool.run_mu);
 }
 
 /* ---- parloop_retry: supervised chunk retry -------------------------------
@@ -31625,27 +32103,33 @@ int ahoy_parloop_retry(int lo, int hi, int count, AhoyFn fn, intptr_t ctx, int a
         free(th);
         return 0;
     }
+    for (i = 0; i < n; i++) {
+        int start = lo + (int)((long long)total * i / n);
+        int end = lo + (int)((long long)total * (i + 1) / n);
+        chunks[i].fn = fn;
+        chunks[i].lo = start;
+        chunks[i].hi = end;
+        chunks[i].ctx = ctx;
+        chunks[i].ok = 0;
+    }
     for (attempt = 0; attempt < attempts; attempt++) {
         int created;
         all_ok = 1;
-        for (i = 0; i < n; i++) {
-            int start = lo + (int)((long long)total * i / n);
-            int end = lo + (int)((long long)total * (i + 1) / n);
-            chunks[i].fn = fn;
-            chunks[i].lo = start;
-            chunks[i].hi = end;
-            chunks[i].ctx = ctx;
-            chunks[i].ok = 0;
-        }
         created = 0;
+        /* Only re-run the chunks that failed: a chunk that succeeded in an
+           earlier attempt keeps its ok=1 and is skipped. A failed thread
+           create runs that chunk inline on the caller instead of counting
+           as an automatic failure (this also makes parloop_retry work on
+           platforms without pthread_create). */
         for (i = 0; i < n - 1; i++) {
+            if (chunks[i].ok) continue;
             if (pthread_create(&th[created], NULL, ahoy_parloop_retry_worker, &chunks[i]) == 0) {
                 created++;
             } else {
-                chunks[i].ok = 0;  /* could not run: counts as a failed attempt */
+                ahoy_parloop_retry_worker(&chunks[i]);
             }
         }
-        ahoy_parloop_retry_worker(&chunks[n - 1]);
+        if (!chunks[n - 1].ok) ahoy_parloop_retry_worker(&chunks[n - 1]);
         for (i = 0; i < created; i++) pthread_join(th[i], NULL);
         for (i = 0; i < n; i++) {
             if (!chunks[i].ok) all_ok = 0;
@@ -31668,12 +32152,14 @@ int ahoy_parloop_retry(int lo, int hi, int count, AhoyFn fn, intptr_t ctx, int a
 
 int ahoy_jobs_count(AhoyPool* pool) { return pool ? pool->thread_count : 1; }
 double ahoy_jobs_last_float(AhoyPool* pool) {
-    intptr_t b = pool ? pool->last_bits : 0;
+    intptr_t b;
     double d;
+    (void)pool;
+    b = ahoy_jobs_tls_bits;
     memcpy(&d, &b, sizeof(double));
     return d;
 }
-intptr_t ahoy_jobs_last_int(AhoyPool* pool) { return pool ? pool->last_int : 0; }
+intptr_t ahoy_jobs_last_int(AhoyPool* pool) { (void)pool; return ahoy_jobs_tls_int; }
 
 /* Task-side result store (S3 7.4): the generated thunk cannot see the job
  * struct (it is emitted before this runtime), so results travel through this

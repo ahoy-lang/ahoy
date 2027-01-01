@@ -1752,6 +1752,7 @@ func main() {
 	debugInfoFlag := flag.Bool("debug-info", false, "Build with gcc/clang -g -O0 and DWARF source mappings for gdb/lldb")
 	targetFlag := flag.String("target", "", "Cross-compile target: linux, windows, web, macos, or all")
 	incFlag := flag.Bool("cache", false, "Enable incremental builds (cache parsed files)")
+	runCacheFlag := flag.Bool("cache-run", false, "Reuse the previously built executable when inputs are unchanged; on changes compile normally without incremental caches")
 	maxmemFlag := flag.Int("maxmem", defaultMaxCompilerHeapMB, "Abort the build if the compiler heap exceeds this many MB (0 disables)")
 	profCompFlag := flag.Bool("profile_compiler", false, "Enable CPU profiling of compiler (creates pprof file)")
 	profileFlag := flag.Bool("profile", false, "Profile the compiled program with gprof (implies -r; forces gcc/clang -pg)")
@@ -2287,7 +2288,7 @@ func main() {
 		OutputName:     *outputNameFlag,
 		OutputDir:      *outputDirFlag,
 		Target:         *targetFlag,
-		Inc:            *incFlag,
+		Inc:            *incFlag || *runCacheFlag,
 		Run:            runProgram,
 		EmitC:          *emitCFlag,
 		HotReload:      *hotReloadFlag,
@@ -2664,7 +2665,7 @@ func main() {
 					// program-wide preamble are unchanged.
 					headerCode, files, err = emitTypedIRCWithCache(program,
 						typedIRFunctionCache(genProgram, emitterContextFingerprint(genPackages, buildDefines), true))
-					if err == nil {
+					if err == nil && os.Getenv("AHOY_NO_CODEGEN_CACHE") == "" {
 						saveCodegenCache(genProgram, genKey, headerCode, files)
 					}
 				}
@@ -2686,7 +2687,10 @@ func main() {
 			if codegenFatalErrors > 0 {
 				os.Exit(1)
 			}
-			if cCode, ok := files["main.c"]; ok && cCode != "" {
+			// Fast editor/CLI loops use the compact executable cache; skip
+			// writing the multi-MB generated-C cache when requested so a
+			// one-file edit replay does not pay a large disk write.
+			if cCode, ok := files["main.c"]; ok && cCode != "" && os.Getenv("AHOY_NO_CODEGEN_CACHE") == "" {
 				saveCodegenCache(genProgram, genKey, headerCode, files)
 			}
 		}
@@ -4277,6 +4281,7 @@ func showHelp() {
 	fmt.Println("  -Werror       Enable strict lint warnings and fail on them (exit 1 when any are reported)")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
+	fmt.Println("  -cache-run    Reuse the last executable when inputs are unchanged (no incremental build cache)")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
 	fmt.Println("  -typed-ir-backend <name>  Typed IR emitter: c11 (default), llvm-ir, or wasm")
 	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")

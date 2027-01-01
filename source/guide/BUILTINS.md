@@ -141,9 +141,15 @@ randi(lo, hi)        inclusive integer range, int bounds
 randf(lo, hi)        float range [lo, hi], float bounds
 ```
 
-Seeded once at program start, so every call shares one stream.
-`shuffle` and `pick` draw from the same stream too (they used to reseed
-per call, repeating the sequence when called twice in one second).
+Each thread has its own xorshift64* stream: the generated `main` seeds a
+process seed from `time(NULL)` (and C `srand(x)` calls are routed to
+`ahoy_srand(x)`), then each thread initializes its state from that seed plus
+a per-thread id. `srand(x)` resets the seed and epoch, so a fixed seed gives
+a repeatable sequence on the main thread; concurrent workers get independent
+streams instead of sharing libc's process-global `rand()`. `shuffle` and
+`pick` (and the string/float pick helpers) draw from the same per-thread
+stream too. `AHOY_TLS` backs the state on gcc/clang/MSVC; tcc/sea use pthread
+keys (or a lock-protected state on tcc-win).
 
 ## Debug, assertion and test builtins
 
@@ -251,6 +257,9 @@ and `flags.usage` are fresh copies the caller owns. Call every declaration
 before `flags.parse()` — a flag registered afterwards keeps its default.
 Call `flags.parse()` explicitly when you care about the return value; the
 getters and positional accessors parse automatically as a convenience.
+The flag tables are thread-local where TLS exists; under tcc/sea `AHOY_TLS`
+is empty and they are process-global, so parse and read flags on the main
+thread (on gcc/clang workers also see an empty table, not the main one).
 
 ## Compiler arenas
 
@@ -278,8 +287,55 @@ fixed handle table, and a rewind consumes its mark so stale marks cannot
 be replayed after a reset. `arena_destroy` never destroys slot 0 — the
 compiler arena is meant to be reset between compiles and reused. The
 handle and mark tables are thread-local, so each worker gets its own
-compiler arena; do not pass a handle into a spawned task.
+compiler arena; do not pass a handle into a spawned task. Under tcc/sea
+`AHOY_TLS` is empty, so those tables are process-global and main-thread-only
+(concurrent arena calls would race).
 
 Everything allocated in an arena dies in one `arena_reset` (or with the
 private arena's `arena_destroy`), so a compiler can free an entire AST or
 token stream without per-node bookkeeping or task-visible global state.
+
+## Concurrency primitives
+
+Opaque, manually freed handles (`i64` payloads; see the README's
+"Synchronization primitives" section for semantics and examples):
+
+- Mutex: `mutex_new()`, `mutex_lock(m)`, `mutex_unlock(m)`,
+  `mutex_trylock(m) -> bool`, `mutex_free(m)`.
+- Atomic (64-bit signed, mutex-backed): `atomic_new(initial)`, `atomic_load(a)`,
+  `atomic_store(a, v)`, `atomic_add(a, v)`, `atomic_sub(a, v)`,
+  `atomic_exchange(a, v) -> old`, `atomic_compare_exchange(a, expected, desired) -> bool`,
+  `atomic_free(a)`.
+- Channel (bounded ring, i64 only): `channel_new(capacity)`, `channel_send(c, v) -> bool`,
+  `channel_try_send(c, v) -> bool`, `channel_recv(c) -> i64`, `channel_try_recv(c) -> bool`,
+  `channel_last() -> i64`, `channel_len(c)`, `channel_is_closed(c)`, `channel_close(c)`,
+  `channel_free(c)`.
+
+## Runtime thread safety and hot reload
+
+- **Slab pools**: `ahoy_alloc_*` / release guard each struct pool's free list
+  and counters with a per-struct mutex; default field initializers run after
+  unlocking so recursive defaults cannot deadlock.
+- **Text builders (`sb_*`)**: handles are process-global and guarded by a
+  mutex (leaf functions lock, so `sb_add_int`/`sb_add_float` do not
+  recursively lock). `sb_text` returns the live buffer, so copy with
+  `"" + sb_text(h)` when it must survive another append; concurrent mutation
+  of the same handle still interleaves by operation.
+- **Stdlib state**: JSON error/depth state is `AHOY_TLS` where available and
+  `read_json` is mutex-serialized for tcc/sea; `fs_list` scratch and
+  `clock_string`'s `localtime` are mutex-guarded. Arena/flag tables are
+  thread-local where TLS exists; under tcc/sea they are process-global
+  (main-thread only).
+- **PRNG**: see "The random builtins" — per-thread state seeded by
+  `ahoy_srand`/`srand(x)`; workers get independent streams.
+- **`ahoy_runtime_shutdown()`**: each generated module exports an idempotent
+  shutdown that stops/joins the task pool, parloop pool and live jobs pools
+  (safe when never started). The hot-reload host calls it on the old library
+  before swapping and on the current library at exit; later calls from a
+  stale module fall back to inline jobs/parloop or restart the task pool.
+- **Checker**: `parloop` / `parloop_retry` chunks and `run` / `go` / `submit`
+  pool tasks reject direct writes to module globals, static struct fields and
+  function-local statics, plus writes in helpers reachable only from
+  task/chunk sites (shared main-thread helpers are the caller's contract).
+  Mutating containers passed through arguments/`ctx` is allowed; partition
+  ownership is the caller's responsibility.

@@ -1,0 +1,37 @@
+expected: []
+? parloop reuse: the runtime keeps one persistent worker pool, so repeated
+? calls with different chunk counts all cover [lo,hi) exactly and produce
+? the same result (workers are grown on demand, then reused).
+
+@ chunk |start:int, end:int, acc:array[int]| void do
+	loop i:start to end do
+		acc[i] = i * 2
+	$
+$
+
+@ run_once |p:pool, n:int, acc:array[int]| int do
+	loop i:0 to acc.length do acc[i] = 0 $
+	p.parloop(0, n, &chunk, acc)
+	sum: 0
+	loop i:0 to n do sum = sum + acc[i] $
+	return sum
+$
+
+@ main || do
+	p: pool = jobs(4)
+	acc: array[int] = []
+	loop i:0 to 100 do acc.push(0) $
+	s1: int = run_once(p, 100, acc)
+	print(s1)
+	expected.push("9900")
+	s2: int = run_once(p, 57, acc)
+	print(s2)
+	expected.push("3192")
+	p2: pool = jobs(2)
+	s3: int = run_once(p2, 100, acc)
+	print(s3)
+	expected.push("9900")
+	p.stop()
+	p2.stop()
+	print(expected)
+$

@@ -1,0 +1,32 @@
+expected: []
+? Jobs runtime: stop() then submit() runs inline instead of hanging; the
+? non-blocking done()/result() poll sees the published result.
+
+@ sq |n:int| int do return n * n $
+
+@ main || do
+	p: pool = jobs(2)
+	j1: job = p.submit(&sq, 5)
+	r1: p.wait(j1)
+	print(r1)
+	expected.push("25")
+
+	p.stop()
+	j2: job = p.submit(&sq, 6)
+	r2: p.wait(j2)
+	print(r2)
+	expected.push("36")
+
+	p2: pool = jobs(2)
+	j3: job = p2.submit(&sq, 7)
+	loop while j3.done() is not 1 do
+		next
+	$
+	r3: j3.result()
+	print(r3)
+	expected.push("49")
+	p2.wait(j3)
+	p2.stop()
+
+	print(expected)
+$

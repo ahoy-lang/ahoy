@@ -1,0 +1,28 @@
+expected: []
+? p.go starts a multi-argument job without waiting; p.join waits and stages
+? the result for p.result_* (thread-local slots, so concurrent callers do
+? not clobber each other).
+
+@ addmul |a:int, b:int, c:int| int do
+	return a * 100 + b * 10 + c
+$
+
+@ scale |v:float| float do
+	return v * 2.5
+$
+
+@ main || do
+	p: pool = jobs(3)
+	j1: job = p.go(&addmul, 1, 2, 3)
+	j2: job = p.go(&scale, 4.0)
+	p.join(j1)
+	r1: int = p.result_int()
+	print(r1)
+	expected.push("123")
+	p.join(j2)
+	r2: float = p.result_float()
+	print(r2)
+	expected.push("10")
+	p.stop()
+	print(expected)
+$
