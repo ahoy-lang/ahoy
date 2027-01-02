@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Object-file cache.
@@ -125,32 +127,83 @@ func compileObjectsIncrementally(compiler string, baseArgs, extraArgs []string, 
 		}
 	}
 	compileFlags = withDefines(compileFlags)
-	objects := make([]string, 0, len(cSources))
-	usedKeys := make([]string, 0, len(cSources))
-	for _, source := range cSources {
+	objects := make([]string, len(cSources))
+	usedKeys := make([]string, len(cSources))
+	type objJob struct {
+		idx    int
+		source string
+		obj    string
+	}
+	type objOutcome struct {
+		reused   bool
+		compiled bool
+		err      error
+	}
+	outcomes := make([]objOutcome, len(cSources))
+	jobs := make([]objJob, 0, len(cSources))
+	for i, source := range cSources {
 		content, err := os.ReadFile(source)
 		if err != nil {
 			return false, report, err
 		}
 		key := objectCacheKey(program, backend, compiler, compileFlags, defines, string(content))
-		usedKeys = append(usedKeys, key)
+		usedKeys[i] = key
 		dir := objectCacheDir(program, backend, key)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return false, report, err
 		}
 		obj := filepath.Join(dir, "unit.o")
+		objects[i] = obj
 		if _, err := os.Stat(obj); err == nil {
-			objects = append(objects, obj)
-			report.Reused = append(report.Reused, filepath.Base(source))
+			outcomes[i].reused = true
 			continue
 		}
-		args := append(append([]string(nil), compileFlags...), "-c", source, "-o", obj)
-		cmd := exec.Command(compiler, args...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return true, report, fmt.Errorf("compiling %s: %w\n%s", source, err, out)
+		jobs = append(jobs, objJob{idx: i, source: source, obj: obj})
+	}
+	// Compile missing translation units in parallel (multi-TU debug builds
+	// have dozens/hundreds of TUs; sequential gcc -O0 took minutes cold).
+	// Results stay ordered by source index so reports and link order are
+	// deterministic.
+	if len(jobs) > 0 {
+		workers := runtime.NumCPU()
+		if workers < 1 {
+			workers = 1
 		}
-		objects = append(objects, obj)
-		report.Compiled = append(report.Compiled, filepath.Base(source))
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		jobCh := make(chan objJob)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for job := range jobCh {
+					args := append(append([]string(nil), compileFlags...), "-c", job.source, "-o", job.obj)
+					cmd := exec.Command(compiler, args...)
+					if out, err := cmd.CombinedOutput(); err != nil {
+						outcomes[job.idx].err = fmt.Errorf("compiling %s: %w\n%s", job.source, err, out)
+						continue
+					}
+					outcomes[job.idx].compiled = true
+				}
+			}()
+		}
+		for _, job := range jobs {
+			jobCh <- job
+		}
+		close(jobCh)
+		wg.Wait()
+	}
+	for i, source := range cSources {
+		if outcomes[i].err != nil {
+			return true, report, outcomes[i].err
+		}
+		if outcomes[i].reused {
+			report.Reused = append(report.Reused, filepath.Base(source))
+		} else if outcomes[i].compiled {
+			report.Compiled = append(report.Compiled, filepath.Base(source))
+		}
 	}
 	linkArgs := append([]string(nil), baseArgs...)
 	linkArgs = append(linkArgs, "-o", executable)

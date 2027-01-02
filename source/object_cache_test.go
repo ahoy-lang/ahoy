@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -64,5 +66,67 @@ func TestPruneObjectCacheBoundsEntries(t *testing.T) {
 		if _, err := os.Stat(objectCacheDir(prog, backend, k)); err != nil {
 			t.Fatalf("protected object key %s was pruned: %v", k, err)
 		}
+	}
+}
+
+// Parallel object-cache compile: multiple TUs compile concurrently, link in
+// source order, and a second build reuses every unchanged object; editing one
+// TU compiles only that unit.
+func TestCompileObjectsIncrementallyParallelAndReuse(t *testing.T) {
+	gcc, err := exec.LookPath("gcc")
+	if err != nil {
+		t.Skip("gcc not installed")
+	}
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("HOME", cache)
+	dir := t.TempDir()
+	c1 := filepath.Join(dir, "a.c")
+	c2 := filepath.Join(dir, "b.c")
+	c3 := filepath.Join(dir, "c.c")
+	write := func(path, body string) {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(c1, "int a(void) { return 20; }\n")
+	write(c2, "int b(void) { return 20; }\n")
+	write(c3, "int a(void); int b(void); int main(void) { return a() + b() - 40; }\n")
+	sources := []string{c1, c2, c3}
+	exe := filepath.Join(dir, "prog")
+	program := fmt.Sprintf("objcache_parallel_%d", time.Now().UnixNano())
+	baseArgs := []string{"-O0"}
+	extraArgs := []string{"-lm"}
+	handled, report, err := compileObjectsIncrementally(gcc, baseArgs, extraArgs, sources, exe, program, "legacy", nil, true)
+	if err != nil || !handled {
+		t.Fatalf("first compile: handled=%v err=%v", handled, err)
+	}
+	if len(report.Compiled) != 3 || len(report.Reused) != 0 {
+		t.Fatalf("first compile report compiled=%v reused=%v", report.Compiled, report.Reused)
+	}
+	if _, err := os.Stat(exe); err != nil {
+		t.Fatalf("executable missing after link: %v", err)
+	}
+	handled, report, err = compileObjectsIncrementally(gcc, baseArgs, extraArgs, sources, exe, program, "legacy", nil, true)
+	if err != nil || !handled {
+		t.Fatalf("second compile: handled=%v err=%v", handled, err)
+	}
+	if len(report.Compiled) != 0 || len(report.Reused) != 3 {
+		t.Fatalf("second compile should reuse all objects: compiled=%v reused=%v", report.Compiled, report.Reused)
+	}
+	write(c1, "int a(void) { return 21; }\n")
+	write(c3, "int a(void); int b(void); int main(void) { return a() + b() - 41; }\n")
+	handled, report, err = compileObjectsIncrementally(gcc, baseArgs, extraArgs, sources, exe, program, "legacy", nil, true)
+	if err != nil || !handled {
+		t.Fatalf("third compile: handled=%v err=%v", handled, err)
+	}
+	if len(report.Compiled) != 2 || len(report.Reused) != 1 {
+		t.Fatalf("edit should compile 2 units and reuse 1: compiled=%v reused=%v", report.Compiled, report.Reused)
+	}
+	if report.Reused[0] != "b.c" {
+		t.Fatalf("unchanged b.c should be reused, got %v", report.Reused)
+	}
+	if out, err := exec.Command(exe).CombinedOutput(); err != nil {
+		t.Fatalf("linked program failed: %v (%s)", err, out)
 	}
 }

@@ -1752,7 +1752,7 @@ func main() {
 	debugInfoFlag := flag.Bool("debug-info", false, "Build with gcc/clang -g -O0 and DWARF source mappings for gdb/lldb")
 	targetFlag := flag.String("target", "", "Cross-compile target: linux, windows, web, macos, or all")
 	incFlag := flag.Bool("cache", false, "Enable incremental builds (cache parsed files)")
-	runCacheFlag := flag.Bool("cache-run", false, "Reuse the previously built executable when inputs are unchanged; on changes compile normally without incremental caches")
+	runCacheFlag := flag.Bool("cache-run", false, "Reuse the previously built executable when inputs are unchanged; changed sources rebuild incrementally through the object cache")
 	maxmemFlag := flag.Int("maxmem", defaultMaxCompilerHeapMB, "Abort the build if the compiler heap exceeds this many MB (0 disables)")
 	profCompFlag := flag.Bool("profile_compiler", false, "Enable CPU profiling of compiler (creates pprof file)")
 	profileFlag := flag.Bool("profile", false, "Profile the compiled program with gprof (implies -r; forces gcc/clang -pg)")
@@ -3220,10 +3220,14 @@ func main() {
 
 		compileArgs = withDefines(compileArgs)
 		objectsHandled := false
-		// Release builds reuse unchanged translation units by default; the
-		// object key covers source, flags, defines and compiler identity.
-		// AHOY_NO_OBJECT_CACHE=1 restores the one-shot compile-and-link path.
-		objectCacheOn := *incFlag || (*releaseFlag && !*debugFlag && os.Getenv("AHOY_NO_OBJECT_CACHE") != "1")
+		// Release builds, -debug-info gcc builds and editor Play (-cache-run)
+		// reuse unchanged translation units; changed units compile in
+		// parallel. The object key covers source, flags, defines and compiler
+		// identity. AHOY_NO_OBJECT_CACHE=1 restores the one-shot
+		// compile-and-link path.
+		objectCacheOn := *incFlag || *runCacheFlag ||
+			(debugInfo && !raceDetector && os.Getenv("AHOY_NO_OBJECT_CACHE") != "1") ||
+			(*releaseFlag && !*debugFlag && os.Getenv("AHOY_NO_OBJECT_CACHE") != "1")
 		if objectCacheOn {
 			// baseArgs + "-o", executable + cSources precede the link flags.
 			extraArgs := compileArgs[len(baseArgs)+2+len(cSources):]
@@ -4281,7 +4285,7 @@ func showHelp() {
 	fmt.Println("  -Werror       Enable strict lint warnings and fail on them (exit 1 when any are reported)")
 	fmt.Println("  -gen_stdlib_docs   Generate stdlib API reference as .ahoy file")
 	fmt.Println("  -cache        Enable incremental builds (cache parsed files)")
-	fmt.Println("  -cache-run    Reuse the last executable when inputs are unchanged (no incremental build cache)")
+	fmt.Println("  -cache-run    Reuse the last executable when inputs are unchanged; rebuild changed sources incrementally")
 	fmt.Println("  -typed-ir     Use the experimental typed-IR -> portable C11 backend")
 	fmt.Println("  -typed-ir-backend <name>  Typed IR emitter: c11 (default), llvm-ir, or wasm")
 	fmt.Println("  -emit-c       Emit one unity C TU on stdout and exit (no files, no C compile)")
