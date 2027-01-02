@@ -266,6 +266,11 @@ func emitC11(program *Program, cache EmitterCache) (string, error) {
 		for i, call := range spawnCalls {
 			g.spawnIndex[call] = i
 		}
+	} else {
+		// Hot-reload hosts resolve and call ahoy_runtime_shutdown on the old
+		// module unconditionally; a task-free program has nothing to join.
+		g.line("void ahoy_runtime_shutdown(void) {")
+		g.line("}")
 	}
 	dicts := analysis.dicts
 	if len(dicts) > 0 {
@@ -794,13 +799,15 @@ func (g *c11Gen) emitTaskRuntime() {
 	g.line("static ahoy_task_node* ahoy_task_queue_head;")
 	g.line("static ahoy_task_node* ahoy_task_queue_tail;")
 	g.line("static int ahoy_task_workers;")
+	g.line("static int ahoy_task_stop;")
 	g.line("static void* ahoy_task_worker(void* ignored) {")
 	g.indent++
 	g.line("(void)ignored;")
 	g.line("for (;;) {")
 	g.indent++
 	g.line("pthread_mutex_lock(&ahoy_task_mutex);")
-	g.line("while (ahoy_task_queue_head == NULL) pthread_cond_wait(&ahoy_task_work, &ahoy_task_mutex);")
+	g.line("while (ahoy_task_queue_head == NULL && !ahoy_task_stop) pthread_cond_wait(&ahoy_task_work, &ahoy_task_mutex);")
+	g.line("if (ahoy_task_queue_head == NULL && ahoy_task_stop) { ahoy_task_workers--; pthread_cond_broadcast(&ahoy_task_idle); pthread_mutex_unlock(&ahoy_task_mutex); return NULL; }")
 	g.line("ahoy_task_node* task = ahoy_task_queue_head;")
 	g.line("ahoy_task_queue_head = task->next;")
 	g.line("if (ahoy_task_queue_head == NULL) ahoy_task_queue_tail = NULL;")
@@ -830,6 +837,7 @@ func (g *c11Gen) emitTaskRuntime() {
 	g.line("pthread_mutex_lock(&ahoy_task_mutex);")
 	g.line("if (!ahoy_task_workers) {")
 	g.indent++
+	g.line("ahoy_task_stop = 0;")
 	g.line("ahoy_task_workers = 4;")
 	g.line("pthread_t worker;")
 	g.line("int wi;")
@@ -882,6 +890,17 @@ func (g *c11Gen) emitTaskRuntime() {
 	g.line("pthread_mutex_lock(&ahoy_task_mutex);")
 	g.line("int self_count = ahoy_task_self_pending() ? 1 : 0;")
 	g.line("while (ahoy_task_pending - self_count > 0) pthread_cond_wait(&ahoy_task_idle, &ahoy_task_mutex);")
+	g.line("pthread_mutex_unlock(&ahoy_task_mutex);")
+	g.indent--
+	g.line("}")
+	g.line("void ahoy_runtime_shutdown(void) {")
+	g.indent++
+	g.line("pthread_mutex_lock(&ahoy_task_mutex);")
+	g.line("ahoy_task_stop = 1;")
+	g.line("pthread_cond_broadcast(&ahoy_task_work);")
+	g.line("pthread_cond_broadcast(&ahoy_task_idle);")
+	g.line("while (ahoy_task_workers > 0) pthread_cond_wait(&ahoy_task_idle, &ahoy_task_mutex);")
+	g.line("ahoy_task_all_head = NULL;")
 	g.line("pthread_mutex_unlock(&ahoy_task_mutex);")
 	g.indent--
 	g.line("}")

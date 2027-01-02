@@ -27963,7 +27963,7 @@ static AhoyRuntimeLock ahoy_rand_seed_lock = AHOY_RUNTIME_LOCK_INIT;
 #define AHOY_RAND_LOCK_EVERY_CALL 1
 #endif
 
-#if defined(__TINYC__) || defined(__SEA__)
+#if defined(__SEA__) || defined(__TINYC__)
 #if !defined(_WIN32)
 static pthread_key_t ahoy_rand_tls_key;
 static pthread_once_t ahoy_rand_tls_once = PTHREAD_ONCE_INIT;
@@ -28914,12 +28914,33 @@ func (gen *CodeGenerator) writeArenaStdlibHelpers() {
 	// Thread-local tables: each spawned worker gets its own slot 0 compiler
 	// arena, so independent compiler tasks cannot clobber each other's data.
 	// Handles are therefore thread-local too — do not pass them to a task.
-	// NOTE: AHOY_TLS expands empty under tcc/sea, so there these tables are
-	// process-global (main-thread only; concurrent arena_* calls would race).
-	gen.funcDecls.WriteString("/* tcc/sea: AHOY_TLS is empty, so these tables are process-global\n   (main-thread only). gcc/clang/MSVC get per-thread tables. */\n")
-	gen.funcDecls.WriteString("static AHOY_TLS AhoyArena* ahoy_std_arenas[AHOY_STD_ARENA_MAX];\n")
+	// tcc/sea have no usable ELF TLS, so they keep the same per-thread tables
+	// behind a pthread key (like __ahoy_current_arena above), instead of
+	// sharing one process-global table.
 	gen.funcDecls.WriteString("typedef struct { AhoyArenaMark m; int used; } AhoyStdArenaMark;\n")
+	gen.funcDecls.WriteString("#if defined(__SEA__) || defined(__TINYC__)\n")
+	gen.funcDecls.WriteString("typedef struct { AhoyArena* arenas[AHOY_STD_ARENA_MAX]; AhoyStdArenaMark marks[AHOY_STD_ARENA_MARK_MAX]; } AhoyStdArenaTables;\n")
+	gen.funcDecls.WriteString("static pthread_key_t ahoy_std_arena_key;\n")
+	gen.funcDecls.WriteString("static int ahoy_std_arena_key_ready = 0;\n")
+	gen.funcDecls.WriteString("static void ahoy_std_arena_key_init(void) {\n")
+	gen.funcDecls.WriteString("    if (!ahoy_std_arena_key_ready) { (void)pthread_key_create(&ahoy_std_arena_key, NULL); ahoy_std_arena_key_ready = 1; }\n")
+	gen.funcDecls.WriteString("}\n")
+	gen.funcDecls.WriteString("static AhoyStdArenaTables* ahoy_std_arena_tables(void) {\n")
+	gen.funcDecls.WriteString("    AhoyStdArenaTables* t;\n")
+	gen.funcDecls.WriteString("    if (!ahoy_std_arena_key_ready) ahoy_std_arena_key_init();\n")
+	gen.funcDecls.WriteString("    t = (AhoyStdArenaTables*)pthread_getspecific(ahoy_std_arena_key);\n")
+	gen.funcDecls.WriteString("    if (!t) {\n")
+	gen.funcDecls.WriteString("        t = (AhoyStdArenaTables*)calloc(1, sizeof(AhoyStdArenaTables));\n")
+	gen.funcDecls.WriteString("        if (t) (void)pthread_setspecific(ahoy_std_arena_key, t);\n")
+	gen.funcDecls.WriteString("    }\n")
+	gen.funcDecls.WriteString("    return t;\n")
+	gen.funcDecls.WriteString("}\n")
+	gen.funcDecls.WriteString("#define ahoy_std_arenas (ahoy_std_arena_tables()->arenas)\n")
+	gen.funcDecls.WriteString("#define ahoy_std_arena_marks (ahoy_std_arena_tables()->marks)\n")
+	gen.funcDecls.WriteString("#else\n")
+	gen.funcDecls.WriteString("static AHOY_TLS AhoyArena* ahoy_std_arenas[AHOY_STD_ARENA_MAX];\n")
 	gen.funcDecls.WriteString("static AHOY_TLS AhoyStdArenaMark ahoy_std_arena_marks[AHOY_STD_ARENA_MARK_MAX];\n")
+	gen.funcDecls.WriteString("#endif\n")
 	gen.funcDecls.WriteString("static AhoyArena* ahoy_std_arena_get(int h) {\n")
 	gen.funcDecls.WriteString("    if (h < 0 || h >= AHOY_STD_ARENA_MAX) return NULL;\n")
 	gen.funcDecls.WriteString("    return ahoy_std_arenas[h];\n")
@@ -29033,6 +29054,9 @@ func (gen *CodeGenerator) writeFlagsStdlibHelpers() {
 		return
 	}
 	gen.funcDecls.WriteString(flagsRuntimeC)
+	if gen.fsBuiltins["flags_args"] {
+		gen.funcDecls.WriteString(flagsArgsRuntimeC)
+	}
 }
 
 const flagsRuntimeC = `
@@ -29047,39 +29071,73 @@ typedef struct {
 	int ival;
 	double fval;
 } AhoyStdFlag;
-/* Per-thread where TLS exists; under tcc/sea AHOY_TLS is empty so the flag
-   tables are process-global. Flags are a main-thread startup concern: parse
-   and read them on the main thread (worker threads get a fresh empty table on
-   gcc/clang and share the main table on tcc/sea). */
-static AHOY_TLS AhoyStdFlag ahoy_std_flags[AHOY_FLAGS_MAX];
-static AHOY_TLS int ahoy_std_flag_count = 0;
-static AHOY_TLS const char* ahoy_std_flag_pos[AHOY_FLAGS_POS_MAX];
-static AHOY_TLS int ahoy_std_flag_pos_count = 0;
-static AHOY_TLS int ahoy_std_flag_parsed = 0;
-static AHOY_TLS int ahoy_std_flag_ok = 1;
+/* Per-thread tables (pthread-key backed under tcc/sea). Flags are normally a
+   main-thread startup concern; each spawned worker gets a fresh empty table. */
+/* Per-thread state: a pthread key on POSIX (works under gcc/clang and
+   under tcc/sea, which have no usable ELF TLS) and AHOY_TLS on Windows, so a
+   worker always gets a fresh empty table. */
+typedef struct {
+	AhoyStdFlag flags[AHOY_FLAGS_MAX];
+	int count;
+	const char* pos[AHOY_FLAGS_POS_MAX];
+	int pos_count;
+	int parsed;
+	int ok;
+} AhoyStdFlagsState;
+#if defined(_WIN32)
+static AHOY_TLS AhoyStdFlagsState ahoy_std_flags_tls_state;
+static AhoyStdFlagsState* ahoy_std_flags_state(void) {
+	if (!ahoy_std_flags_tls_state.ok) ahoy_std_flags_tls_state.ok = 1;
+	return &ahoy_std_flags_tls_state;
+}
+#else
+static pthread_key_t ahoy_std_flags_key;
+static int ahoy_std_flags_key_ready = 0;
+static void ahoy_std_flags_key_init(void) {
+	if (!ahoy_std_flags_key_ready) {
+		(void)pthread_key_create(&ahoy_std_flags_key, NULL);
+		ahoy_std_flags_key_ready = 1;
+	}
+}
+static AhoyStdFlagsState* ahoy_std_flags_state(void) {
+	AhoyStdFlagsState* s;
+	if (!ahoy_std_flags_key_ready) ahoy_std_flags_key_init();
+	s = (AhoyStdFlagsState*)pthread_getspecific(ahoy_std_flags_key);
+	if (!s) {
+		s = (AhoyStdFlagsState*)calloc(1, sizeof(*s));
+		if (s) {
+			s->ok = 1;
+			(void)pthread_setspecific(ahoy_std_flags_key, s);
+		}
+	}
+	return s;
+}
+#endif
 
 static int ahoy_std_flags_find(const char* name) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	if (!name) return -1;
-	for (i = 0; i < ahoy_std_flag_count; i++) {
-		if (strcmp(ahoy_std_flags[i].name, name) == 0) return i;
+	for (i = 0; i < st->count; i++) {
+		if (strcmp(st->flags[i].name, name) == 0) return i;
 	}
 	return -1;
 }
 
 static int ahoy_std_flags_declare(const char* name, const char* usage, int kind) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	if (!name || !name[0]) return -1;
 	i = ahoy_std_flags_find(name);
 	if (i >= 0) return i;
-	if (ahoy_std_flag_count >= AHOY_FLAGS_MAX) return -1;
-	i = ahoy_std_flag_count++;
-	ahoy_std_flags[i].name = strdup(name);
-	ahoy_std_flags[i].usage = strdup(usage ? usage : "");
-	ahoy_std_flags[i].sval = strdup("");
-	ahoy_std_flags[i].kind = kind;
-	ahoy_std_flags[i].ival = 0;
-	ahoy_std_flags[i].fval = 0;
+	if (st->count >= AHOY_FLAGS_MAX) return -1;
+	i = st->count++;
+	st->flags[i].name = strdup(name);
+	st->flags[i].usage = strdup(usage ? usage : "");
+	st->flags[i].sval = strdup("");
+	st->flags[i].kind = kind;
+	st->flags[i].ival = 0;
+	st->flags[i].fval = 0;
 	return i;
 }
 
@@ -29088,11 +29146,12 @@ static const char* ahoy_std_flags_prog(void) {
 }
 
 static void ahoy_std_flags_print_usage(void) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	char valbuf[80];
 	printf("Usage: %s [flags] [arguments]\n", ahoy_std_flags_prog());
-	for (i = 0; i < ahoy_std_flag_count; i++) {
-		AhoyStdFlag* f = &ahoy_std_flags[i];
+	for (i = 0; i < st->count; i++) {
+		AhoyStdFlag* f = &st->flags[i];
 		switch (f->kind) {
 		case 1: snprintf(valbuf, sizeof(valbuf), "%d", f->ival); break;
 		case 2: snprintf(valbuf, sizeof(valbuf), "%s", f->ival ? "true" : "false"); break;
@@ -29104,18 +29163,20 @@ static void ahoy_std_flags_print_usage(void) {
 }
 
 static int ahoy_std_flags_bad(const char* msg, const char* name) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	fprintf(stderr, "%s: -%s\n", msg, name ? name : "");
 	ahoy_std_flags_print_usage();
-	ahoy_std_flag_ok = 0;
+	st->ok = 0;
 	return 0;
 }
 
 int ahoy_std_flags_parse(void) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
-	if (ahoy_std_flag_parsed) return ahoy_std_flag_ok;
-	ahoy_std_flag_parsed = 1;
-	ahoy_std_flag_ok = 1;
-	ahoy_std_flag_pos_count = 0;
+	if (st->parsed) return st->ok;
+	st->parsed = 1;
+	st->ok = 1;
+	st->pos_count = 0;
 	for (i = 1; i < __ahoy_argc; i++) {
 		const char* arg = __ahoy_argv ? __ahoy_argv[i] : NULL;
 		const char* body;
@@ -29125,15 +29186,15 @@ int ahoy_std_flags_parse(void) {
 		int idx;
 		if (!arg) continue;
 		if (arg[0] != '-' || arg[1] == '\0') {
-			if (ahoy_std_flag_pos_count < AHOY_FLAGS_POS_MAX) {
-				ahoy_std_flag_pos[ahoy_std_flag_pos_count++] = arg;
+			if (st->pos_count < AHOY_FLAGS_POS_MAX) {
+				st->pos[st->pos_count++] = arg;
 			}
 			continue;
 		}
 		if (strcmp(arg, "--") == 0) {
 			i++;
-			while (i < __ahoy_argc && ahoy_std_flag_pos_count < AHOY_FLAGS_POS_MAX) {
-				ahoy_std_flag_pos[ahoy_std_flag_pos_count++] = __ahoy_argv[i++];
+			while (i < __ahoy_argc && st->pos_count < AHOY_FLAGS_POS_MAX) {
+				st->pos[st->pos_count++] = __ahoy_argv[i++];
 			}
 			break;
 		}
@@ -29152,40 +29213,40 @@ int ahoy_std_flags_parse(void) {
 		}
 		if (strcmp(namebuf, "h") == 0 || strcmp(namebuf, "help") == 0) {
 			ahoy_std_flags_print_usage();
-			ahoy_std_flag_ok = 0;
+			st->ok = 0;
 			return 0;
 		}
 		idx = ahoy_std_flags_find(namebuf);
 		if (idx < 0) return ahoy_std_flags_bad("flag provided but not defined", namebuf);
-		if (ahoy_std_flags[idx].kind == 2 && !eq) {
-			ahoy_std_flags[idx].ival = 1;
+		if (st->flags[idx].kind == 2 && !eq) {
+			st->flags[idx].ival = 1;
 			continue;
 		}
 		if (!value) {
 			if (i + 1 >= __ahoy_argc) return ahoy_std_flags_bad("flag needs an argument", namebuf);
 			value = __ahoy_argv[++i];
 		}
-		switch (ahoy_std_flags[idx].kind) {
+		switch (st->flags[idx].kind) {
 		case 0:
-			free((void*)ahoy_std_flags[idx].sval);
-			ahoy_std_flags[idx].sval = strdup(value);
+			free((void*)st->flags[idx].sval);
+			st->flags[idx].sval = strdup(value);
 			break;
 		case 1: {
 			char* end = NULL;
 			long v = strtol(value, &end, 10);
 			if (end == value) return ahoy_std_flags_bad("invalid int value for", namebuf);
-			ahoy_std_flags[idx].ival = (int)v;
+			st->flags[idx].ival = (int)v;
 			break;
 		}
 		case 2:
-			ahoy_std_flags[idx].ival = (strcmp(value, "1") == 0 || strcmp(value, "t") == 0 ||
+			st->flags[idx].ival = (strcmp(value, "1") == 0 || strcmp(value, "t") == 0 ||
 				strcmp(value, "true") == 0 || strcmp(value, "yes") == 0);
 			break;
 		default: {
 			char* end = NULL;
 			double v = strtod(value, &end);
 			if (end == value) return ahoy_std_flags_bad("invalid float value for", namebuf);
-			ahoy_std_flags[idx].fval = v;
+			st->flags[idx].fval = v;
 			break;
 		}
 		}
@@ -29194,104 +29255,118 @@ int ahoy_std_flags_parse(void) {
 }
 
 void ahoy_std_flags_str(const char* name, const char* def, const char* usage) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i = ahoy_std_flags_declare(name, usage, 0);
 	if (i < 0) return;
-	free((void*)ahoy_std_flags[i].sval);
-	ahoy_std_flags[i].sval = strdup(def ? def : "");
+	free((void*)st->flags[i].sval);
+	st->flags[i].sval = strdup(def ? def : "");
 }
 
 void ahoy_std_flags_int(const char* name, int def, const char* usage) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i = ahoy_std_flags_declare(name, usage, 1);
-	if (i >= 0) ahoy_std_flags[i].ival = def;
+	if (i >= 0) st->flags[i].ival = def;
 }
 
 void ahoy_std_flags_bool(const char* name, int def, const char* usage) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i = ahoy_std_flags_declare(name, usage, 2);
-	if (i >= 0) ahoy_std_flags[i].ival = def ? 1 : 0;
+	if (i >= 0) st->flags[i].ival = def ? 1 : 0;
 }
 
 void ahoy_std_flags_float(const char* name, double def, const char* usage) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i = ahoy_std_flags_declare(name, usage, 3);
-	if (i >= 0) ahoy_std_flags[i].fval = def;
+	if (i >= 0) st->flags[i].fval = def;
 }
 
 char* ahoy_std_flags_get_str(const char* name) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	ahoy_std_flags_parse();
 	i = ahoy_std_flags_find(name);
 	if (i < 0) return "";
-	return ahoy_std_flags[i].sval ? (char*)ahoy_std_flags[i].sval : "";
+	return st->flags[i].sval ? (char*)st->flags[i].sval : "";
 }
 
 int ahoy_std_flags_get_int(const char* name) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	ahoy_std_flags_parse();
 	i = ahoy_std_flags_find(name);
-	return i < 0 ? 0 : ahoy_std_flags[i].ival;
+	return i < 0 ? 0 : st->flags[i].ival;
 }
 
 int ahoy_std_flags_get_bool(const char* name) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	ahoy_std_flags_parse();
 	i = ahoy_std_flags_find(name);
-	return i < 0 ? 0 : ahoy_std_flags[i].ival;
+	return i < 0 ? 0 : st->flags[i].ival;
 }
 
 double ahoy_std_flags_get_float(const char* name) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	int i;
 	ahoy_std_flags_parse();
 	i = ahoy_std_flags_find(name);
-	return i < 0 ? 0.0 : ahoy_std_flags[i].fval;
+	return i < 0 ? 0.0 : st->flags[i].fval;
 }
 
 char* ahoy_std_flags_arg(int i) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	ahoy_std_flags_parse();
-	if (i < 0 || i >= ahoy_std_flag_pos_count) return "";
-	return (char*)ahoy_std_flag_pos[i];
+	if (i < 0 || i >= st->pos_count) return "";
+	return (char*)st->pos[i];
 }
 
 int ahoy_std_flags_narg(void) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	ahoy_std_flags_parse();
-	return ahoy_std_flag_pos_count;
+	return st->pos_count;
 }
 
+
+char* ahoy_std_flags_usage(void) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
+	size_t total = 256;
+	size_t used;
+	char* out;
+	int i;
+	for (i = 0; i < st->count; i++) {
+		total += strlen(st->flags[i].name) + strlen(st->flags[i].usage) + 64;
+	}
+	out = (char*)malloc(total);
+	if (!out) return strdup("");
+	used = (size_t)snprintf(out, total, "Usage: %s [flags] [arguments]\n", ahoy_std_flags_prog());
+	for (i = 0; i < st->count && used < total; i++) {
+		used += (size_t)snprintf(out + used, total - used, "  -%s: %s\n",
+			st->flags[i].name, st->flags[i].usage);
+	}
+	return out;
+}
+`
+
+const flagsArgsRuntimeC = `
 AhoyArray* ahoy_std_flags_args(void) {
+	AhoyStdFlagsState* st = ahoy_std_flags_state();
 	AhoyArray* arr = (AhoyArray*)calloc(1, sizeof(AhoyArray));
 	int i;
 	if (!arr) return NULL;
 	ahoy_std_flags_parse();
 	arr->length = 0;
-	arr->capacity = ahoy_std_flag_pos_count > 0 ? ahoy_std_flag_pos_count : 4;
+	arr->capacity = st->pos_count > 0 ? st->pos_count : 4;
 	arr->data = (intptr_t*)malloc((size_t)arr->capacity * sizeof(intptr_t));
 	arr->types = (AhoyValueType*)malloc((size_t)arr->capacity * sizeof(AhoyValueType));
 	arr->is_typed = 1;
 	arr->element_type = AHOY_TYPE_STRING;
-	for (i = 0; i < ahoy_std_flag_pos_count; i++) {
-		arr->data[i] = (intptr_t)strdup(ahoy_std_flag_pos[i]);
+	for (i = 0; i < st->pos_count; i++) {
+		arr->data[i] = (intptr_t)strdup(st->pos[i]);
 		arr->types[i] = AHOY_TYPE_STRING;
 		arr->length++;
 	}
 	return arr;
 }
-
-char* ahoy_std_flags_usage(void) {
-	size_t total = 256;
-	size_t used;
-	char* out;
-	int i;
-	for (i = 0; i < ahoy_std_flag_count; i++) {
-		total += strlen(ahoy_std_flags[i].name) + strlen(ahoy_std_flags[i].usage) + 64;
-	}
-	out = (char*)malloc(total);
-	if (!out) return strdup("");
-	used = (size_t)snprintf(out, total, "Usage: %s [flags] [arguments]\n", ahoy_std_flags_prog());
-	for (i = 0; i < ahoy_std_flag_count && used < total; i++) {
-		used += (size_t)snprintf(out + used, total - used, "  -%s: %s\n",
-			ahoy_std_flags[i].name, ahoy_std_flags[i].usage);
-	}
-	return out;
-}
-
 `
 
 // writeSbStdlibHelpers emits the growable text-builder runtime behind the

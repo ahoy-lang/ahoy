@@ -46,6 +46,8 @@ $
 		"void ahoy_std_flags_str(const char* name, const char* def, const char* usage) {",
 		"char* ahoy_std_flags_get_str(const char* name) {",
 		"AhoyArray* ahoy_std_flags_args(void) {",
+		"AhoyStdFlagsState* ahoy_std_flags_state(void) {",
+		"pthread_key_create(&ahoy_std_flags_key",
 		"flag provided but not defined",
 	} {
 		if !strings.Contains(out, want) {

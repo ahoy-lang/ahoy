@@ -40,6 +40,52 @@ $
 	if !strings.Contains(library, "if (ahoy_check_reload()) break;") {
 		t.Fatal("hot reload library has no typed-IR loop hook")
 	}
+	if !strings.Contains(library, "void ahoy_runtime_shutdown(void) {") {
+		t.Fatal("typed-IR hot reload library is missing ahoy_runtime_shutdown")
+	}
+	if !strings.Contains(library, "__attribute__((visibility(\"default\")))\nvoid ahoy_runtime_shutdown(void) {") {
+		t.Fatal("typed-IR hot reload library does not export ahoy_runtime_shutdown")
+	}
+}
+
+// TestTypedIRHotReloadTaskRuntimeEmitsShutdown verifies the task-worker
+// runtime branch of the typed-IR emitter also exports ahoy_runtime_shutdown
+// (it stops and joins the typed task workers; a task-free module gets a
+// no-op in TestTypedIRHotReloadLibraryUsesC11Entry).
+func TestTypedIRHotReloadTaskRuntimeEmitsShutdown(t *testing.T) {
+	oldUse, oldDefines, oldPackages := hotReloadUseTypedIR, hotReloadDefines, hotReloadPackageASTs
+	defer func() {
+		hotReloadUseTypedIR, hotReloadDefines, hotReloadPackageASTs = oldUse, oldDefines, oldPackages
+	}()
+	hotReloadUseTypedIR = true
+	hotReloadDefines = nil
+	hotReloadPackageASTs = nil
+
+	src := `program reload_tasks
+
+@ sq |n:int| int do
+    return n * n
+$
+
+@ main || do
+    r: ahoy sq(5)
+    print(r)
+$
+`
+	ast := ahoy.Parse(ahoy.Tokenize(src))
+	library, _ := GenerateCWithHotReload(ast, "reload_tasks.ahoy", false, "")
+	if !strings.Contains(library, "static int ahoy_task_stop;") {
+		t.Fatal("typed-IR task runtime does not track its shutdown flag")
+	}
+	if !strings.Contains(library, "ahoy_task_workers--") {
+		t.Fatal("typed-IR task workers do not exit on shutdown")
+	}
+	if !strings.Contains(library, "__attribute__((visibility(\"default\")))\nvoid ahoy_runtime_shutdown(void) {") {
+		t.Fatal("typed-IR task hot reload library does not export ahoy_runtime_shutdown")
+	}
+	if !strings.Contains(library, "while (ahoy_task_workers > 0) pthread_cond_wait") {
+		t.Fatal("typed-IR runtime shutdown does not wait for worker exit")
+	}
 }
 
 // TestTypedIRBellHotReloadLibrary checks the real 28-file Atoy editor: the
